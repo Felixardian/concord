@@ -275,7 +275,8 @@ struct CountingMmapOpener;
 #[cfg(unix)]
 impl GeoOpener for CountingMmapOpener {
     fn open_bytes(&self, path: &Path) -> std::io::Result<Box<dyn AsRef<[u8]> + Send + Sync>> {
-        let file = concord_platform::mmap::MappedFile::open(path)?;
+        let file = std::fs::File::open(path)?;
+        let file = concord_platform::mmap::MappedFile::from_file_bounded(&file, u64::MAX)?;
         if file.is_mapped() {
             MAPPED_OPENS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         }
@@ -287,7 +288,9 @@ struct ReadOnlyMmapOpener;
 
 impl GeoOpener for ReadOnlyMmapOpener {
     fn open_bytes(&self, path: &Path) -> std::io::Result<Box<dyn AsRef<[u8]> + Send + Sync>> {
-        concord_platform::mmap::open_read_only(path)
+        let file = std::fs::File::open(path)?;
+        let file = concord_platform::mmap::MappedFile::from_file_bounded(&file, u64::MAX)?;
+        Ok(Box::new(file))
     }
 }
 

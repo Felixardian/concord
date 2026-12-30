@@ -3,30 +3,24 @@
 
 mod udp;
 
-use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
 
-use base64::Engine;
-use base64::engine::general_purpose::STANDARD;
 use concord_common::serve::{
     HANDSHAKE_TIMEOUT, InboundCx, OnUdp, Peer, Protocol, ServeFuture, StreamService,
 };
-use concord_common::{Address, InboundKind, basic};
+use concord_common::{Address, InboundKind};
 use concord_config::listener::TrustTunnelServer;
-use concord_tls::server::TlsServer;
-use concord_transport::connect::{ConnectLimits, Responder, serve_h2};
+use concord_transport::connect::{ConnectLimits, Responder};
 use concord_transport::server::MAX_REQUEST_HEAD;
 use http::header::{PROXY_AUTHENTICATE, PROXY_AUTHORIZATION};
 use http::{HeaderMap, HeaderValue, Method, Request, StatusCode};
-use sha2::{Digest, Sha256};
 use tokio::io::AsyncWriteExt;
 use tokio::net::TcpStream;
 
-use super::certs::CertificateWatches;
-use super::connect::{ConnectServer, Quic, Session};
+use super::connect::{self, BasicUsers as Users, ConnectServer, Quic, Session, TcpFront};
 use super::mux::Mux;
-use super::{ServerEnv, ServerError, TlsSetup, flows, quic, user};
+use super::{ServerEnv, ServerError, TlsSetup, flows, quic};
 use crate::quic::controller;
 use crate::trusttunnel::QUIC_IDLE;
 use crate::trusttunnel::wire::server::ICMP_HOST;
@@ -34,24 +28,6 @@ use crate::trusttunnel::wire::{CHECK_HOST, UDP_HOST};
 
 const IDLE: Duration = Duration::from_secs(30);
 const CHALLENGE: HeaderValue = HeaderValue::from_static("Basic realm=Authorization Required");
-
-/// By the digest of its Basic token, so that a lookup tells nothing of how much of a guess fits.
-struct Users(HashMap<[u8; 32], Option<Arc<str>>>);
-
-impl Users {
-    fn new(server: &TrustTunnelServer) -> Self {
-        let entry = |(name, password): (&String, &String)| {
-            let token = STANDARD.encode(format!("{name}:{password}"));
-            (Sha256::digest(token).into(), user(name))
-        };
-        Users(server.users.iter().map(entry).collect())
-    }
-
-    fn check(&self, headers: &HeaderMap) -> Option<&Option<Arc<str>>> {
-        let token = basic::token(headers.get(PROXY_AUTHORIZATION)?.as_bytes())?;
-        self.0.get::<[u8; 32]>(&Sha256::digest(token).into())
-    }
-}
 
 enum Service {
     Check,
@@ -61,7 +37,9 @@ enum Service {
 
 impl Session<Users> {
     fn judge(&self, request: &Request<()>) -> Result<(Option<Arc<str>>, Service), StatusCode> {
-        let user = self.server.check(request.headers());
+        let user = self
+            .server
+            .check(request.headers().get(PROXY_AUTHORIZATION));
         let user = user.ok_or(StatusCode::PROXY_AUTHENTICATION_REQUIRED)?;
         self.authed.mark();
         if request.method() != Method::CONNECT {
@@ -82,9 +60,11 @@ impl ConnectServer for Users {
     const LIMITS: ConnectLimits = ConnectLimits {
         idle: IDLE,
         max_head: MAX_REQUEST_HEAD as u32,
+        protocol: None,
     };
     const QUIC_IDLE: Duration = QUIC_IDLE;
     const AUTH_LIMIT: Option<Duration> = Some(HANDSHAKE_TIMEOUT);
+    type Shared = ();
 
     async fn answer(session: Session<Self>, request: Request<()>, responder: Responder) {
         let (user, service) = match session.judge(&request) {
@@ -121,19 +101,22 @@ pub(super) fn build(
     server: &TrustTunnelServer,
     env: &mut ServerEnv<'_>,
 ) -> Result<Protocol, ServerError> {
-    let users = Arc::new(Users::new(server));
+    let users = Arc::new(Users::new(&server.users));
     let mut protocol = Protocol {
         kind: InboundKind::TrustTunnel,
         stream: None,
         udp: None,
     };
     if server.networks.tcp {
-        protocol.stream = Some(Arc::new(Tcp::new(server, users.clone(), env)?));
+        protocol.stream = Some(Arc::new(Tcp {
+            users: users.clone(),
+            front: TcpFront::new(Some(&server.tls), vec![b"h2".to_vec()], env)?,
+        }));
     }
     if server.networks.udp {
         let kept = env.kept();
         let tls = TlsSetup::new(&server.tls.tls, &kept.self_signed, env)?;
-        let controller = controller(&server.congestion, &server.bbr_profile, server.cwnd);
+        let controller = controller(server.congestion, server.bbr_profile, server.cwnd);
         let service = Quic::new(users, tls, controller)?;
         protocol.udp = Some(OnUdp::Endpoint(quic::endpoint(service)));
     }
@@ -142,48 +125,14 @@ pub(super) fn build(
 
 struct Tcp {
     users: Arc<Users>,
-    tls: TlsServer,
-    _cert_watches: CertificateWatches,
-}
-
-impl Tcp {
-    fn new(
-        server: &TrustTunnelServer,
-        users: Arc<Users>,
-        env: &ServerEnv<'_>,
-    ) -> Result<Self, ServerError> {
-        let setup = TlsSetup::new_tcp(&server.tls, env)?;
-        Ok(Tcp {
-            users,
-            tls: TlsServer::new(&setup.options(vec![b"h2".to_vec()]))?,
-            _cert_watches: setup.watches,
-        })
-    }
+    front: TcpFront,
 }
 
 impl StreamService for Tcp {
-    /// Lasts until the client authenticates: the listener bounds it, and with it the connection.
     fn serve(self: Arc<Self>, stream: TcpStream, peer: Peer, cx: Arc<InboundCx>) -> ServeFuture {
         Box::pin(async move {
-            let Ok(stream) = self.tls.accept(stream).await else {
-                return;
-            };
-            let session = Session::new(&self.users, peer, &cx);
-            let authed = session.authed.clone();
-            let stop = cx.tasks.child_token();
-            let tasks = cx.tasks.with_stop(stop.clone());
-            let stranger = stop.drop_guard();
-            let requests = tasks.clone();
-            let connection = tasks.spawn(async move {
-                let answer =
-                    |request, responder| Users::answer(session.clone(), request, responder);
-                serve_h2(Box::new(stream), Users::LIMITS, &requests, answer).await;
-            });
-            tokio::select! {
-                () = authed.wait() => {
-                    stranger.disarm();
-                }
-                _ = connection => {}
+            if let Some(stream) = self.front.accept(stream).await {
+                connect::h2(stream, Session::new(&self.users, peer, &cx)).await;
             }
         })
     }

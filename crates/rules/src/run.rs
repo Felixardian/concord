@@ -1,9 +1,11 @@
 use std::sync::atomic::Ordering;
 
 use concord_common::{FlowMeta, RouteState};
+use indexmap::IndexMap;
 use smallvec::SmallVec;
 
 use crate::eval::{Ev, Names, Node, Yield};
+use crate::need::{Need, Needs, Undecided};
 use crate::observed::Observed;
 use crate::prog::{Op, Prog, host_holds};
 use crate::program::{MatchCtx, RouteProgram, RuleRef, Step};
@@ -61,6 +63,8 @@ pub struct Run<'p> {
     now_encoded: u32,
     /// Pending encoded-timestamp hit on top-level `SUB-RULE` `root` (0 = none).
     pending_sub_hit: u32,
+    /// `Some` in a trial.
+    undecided: Option<Box<IndexMap<RuleRef, Needs>>>,
 }
 
 impl<'p> Run<'p> {
@@ -82,7 +86,49 @@ impl<'p> Run<'p> {
             seg_start: 0,
             now_encoded: 0,
             pending_sub_hit: 0,
+            undecided: None,
         }
+    }
+
+    pub(crate) fn on_trial(mut self) -> Self {
+        self.undecided = Some(Box::default());
+        self
+    }
+
+    /// A rule of a `SUB-RULE` list counts as the main-list rule that entered it.
+    pub fn undecided(&mut self) -> Vec<Undecided> {
+        let rules = self.undecided.take().unwrap_or_default();
+        rules
+            .into_iter()
+            .map(|(rule, needs)| Undecided {
+                rule,
+                needs: needs.list(),
+            })
+            .collect()
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn leave_undecided<T: Tracker>(&mut self, prog: &Prog, op: &Op, ev: &Ev<'_>, track: &T) {
+        let mut needs = ev.needs;
+        if matches!(op, Op::Url(_)) {
+            needs.add(Need::Http);
+        } else if !ev.unknown {
+            return;
+        }
+        let (Some(&frame), Some(mut undecided)) = (self.frames.last(), self.undecided.take())
+        else {
+            return;
+        };
+        let (start, end) = op_bounds(prog, op)
+            .filter(|_| !needs.is_empty())
+            .unwrap_or_default();
+        let main = self.frames.len() == 1 && frame.prog == 0;
+        for idx in (frame.pos.max(start)..end).filter(|idx| !main || !track.is_disabled(*idx)) {
+            let rule = self.rule_ref(idx);
+            undecided.entry(rule).or_default().merge(needs);
+        }
+        self.undecided = Some(undecided);
     }
 
     #[cfg(test)]
@@ -243,13 +289,13 @@ impl<'p> Run<'p> {
             state,
             &names,
             ctx.geo,
-            ctx.dscp,
             std::mem::take(&mut self.replay),
             std::mem::take(&mut self.observed),
             ctx.network,
             &program.url_set,
             std::mem::take(&mut self.url_hits),
         );
+        ev.trial = self.undecided.is_some();
         let step = loop {
             let Some(&frame) = self.frames.last() else {
                 break Step::Done;
@@ -270,6 +316,9 @@ impl<'p> Run<'p> {
             match outcome {
                 Outcome::Yield(step) => break step,
                 Outcome::Next => {
+                    if ev.trial {
+                        self.leave_undecided(prog, op, &ev, track);
+                    }
                     ev.reset_op();
                     if let Some(top) = self.frames.last_mut() {
                         top.op += 1;

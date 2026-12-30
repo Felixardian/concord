@@ -2,14 +2,14 @@ use std::collections::BTreeMap;
 
 use base64::Engine as _;
 use concord_engine::mitm_types::{
-    Action as MitmAction, AnsweredBy, App as MitmApp, Body as EngineBody, CertificateInfo,
-    ConnectionExchanges, ContentKind, Exchange as EngineExchange, ExchangeSummary,
-    Facets as EngineFacets, QueryAnswer, RateBucket, RouteNote, StatusClass,
+    Action as MitmAction, App as MitmApp, Body as EngineBody, CertificateInfo, ConnectionExchanges,
+    Exchange as EngineExchange, ExchangeSummary, Facets as EngineFacets, QueryAnswer, RateBucket,
+    RouteNote,
 };
 use concord_proto::types::{
-    MitmAction as WireAction, MitmAnswer, MitmApp as WireApp, MitmBody, MitmCertificateInfo,
-    MitmExchange, MitmExchangeList, MitmExchangeSummary, MitmFacets, MitmKind, MitmQueryAnswer,
-    MitmRateBucket, MitmRouteNote, MitmStatus,
+    MitmAction as WireAction, MitmApp as WireApp, MitmBody, MitmCertificateInfo, MitmExchange,
+    MitmExchangeList, MitmExchangeSummary, MitmFacets, MitmQueryAnswer, MitmRateBucket,
+    MitmRouteNote,
 };
 use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
@@ -23,22 +23,6 @@ fn count(value: usize) -> u64 {
     u64::try_from(value).unwrap_or(u64::MAX)
 }
 
-project_enum! {
-    pub fn status_class(MitmStatus) -> StatusClass, fn mitm_status {
-        Informational, Success, Redirect, ClientError, ServerError, Failed, Pending,
-    }
-}
-
-project_enum! {
-    pub fn content_kind(MitmKind) -> ContentKind, fn mitm_kind {
-        Json, Html, Script, Css, Image, Font, Media, Text, Other,
-    }
-}
-
-project_enum! {
-    fn answer(AnsweredBy) -> MitmAnswer { Reject, Redirect, MapLocal, Script }
-}
-
 project_struct! {
     fn app(MitmApp) -> WireApp { process, process_path, uid }
 }
@@ -49,11 +33,11 @@ project_struct! {
         start: rfc3339(start),
         pending, duration, method, url, status, request_size, response_size, error, host, path,
         content_type,
-        status_class: mitm_status(status_class),
-        kind: mitm_kind(kind),
+        status_class,
+        kind,
         rewritten,
         action_kinds: action_kinds.into_iter().map(str::to_owned).collect(),
-        answer: answer.map(self::answer),
+        answer,
         connection_id,
         app: app.map(self::app),
     }
@@ -99,6 +83,7 @@ project_struct! {
 
 project_struct! {
     pub fn body(EngineBody) -> MitmBody {
+        size: (data.len() < size).then_some(count(size)),
         data: base64::engine::general_purpose::STANDARD.encode(data),
         truncated, encoding,
     }
@@ -153,7 +138,7 @@ project_struct! {
 
 #[cfg(test)]
 mod tests {
-    use concord_engine::mitm_types::ExchangeList;
+    use concord_engine::mitm_types::{AnsweredBy, ContentKind, ExchangeList, StatusClass};
     use serde::Serialize;
     use serde_json::{Value, json};
     use time::macros::datetime;
@@ -231,22 +216,6 @@ mod tests {
     }
 
     #[test]
-    fn filters_and_summaries_use_the_same_classifications() {
-        for name in ["1xx", "2xx", "3xx", "4xx", "5xx", "failed", "pending"] {
-            let class = status_class(serde_json::from_value(json!(name)).unwrap());
-            assert_eq!(class.name(), name);
-            assert_eq!(wire(mitm_status(class)), name);
-        }
-        for name in [
-            "json", "html", "script", "css", "image", "font", "media", "text", "other",
-        ] {
-            let kind = content_kind(serde_json::from_value(json!(name)).unwrap());
-            assert_eq!(kind.name(), name);
-            assert_eq!(wire(mitm_kind(kind)), name);
-        }
-    }
-
-    #[test]
     fn zeroes_and_empty_bodies_survive_the_capture_projection() {
         let mut entry = summary_with(true);
         entry.app.as_mut().unwrap().uid = Some(0);
@@ -262,6 +231,7 @@ mod tests {
         for (data, expected) in [(vec![], ""), (vec![0xff], "/w==")] {
             assert_eq!(
                 wire(body(EngineBody {
+                    size: data.len(),
                     data,
                     truncated: false,
                     encoding: String::new()
@@ -365,6 +335,7 @@ mod tests {
         for full in [true, false] {
             let kept = EngineBody {
                 data: b"/page|yes".to_vec(),
+                size: 9,
                 truncated: full,
                 encoding: if full { "gzip".into() } else { String::new() },
             };
@@ -375,6 +346,13 @@ mod tests {
             };
             assert_eq!(wire(body(kept)), expected);
         }
+        let page = EngineBody {
+            data: b"page".to_vec(),
+            size: 9,
+            truncated: false,
+            encoding: String::new(),
+        };
+        assert_eq!(wire(body(page)), json!({"data": "cGFnZQ==", "size": 9}));
     }
 
     #[test]

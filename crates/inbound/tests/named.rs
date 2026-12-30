@@ -36,6 +36,7 @@ fn named(name: &str, bind: SocketAddr, service: Service) -> NamedListener {
         routing_mark: 0,
         special: None,
         shown: None,
+        settings: Default::default(),
         service,
     }
 }
@@ -85,8 +86,7 @@ async fn a_named_listener_takes_its_new_service_on_the_socket_it_kept() {
             .await
             .is_empty()
     );
-    live.write_all(b"still").await.unwrap();
-    assert_eq!(read_exact(&mut live, 5).await, b"still");
+    assert!(read_to_close(&mut live).await.is_empty());
     let mut fresh = connect(addr).await;
     fresh
         .write_all(b"CONNECT next.test:80 HTTP/1.1\r\nHost: next.test:80\r\n\r\n")
@@ -159,6 +159,7 @@ impl UdpEndpoint for EchoEndpoint {
     fn start(
         self: Arc<Self>,
         socket: StdUdpSocket,
+        _port: Arc<InboundCx>,
         cx: Arc<InboundCx>,
     ) -> io::Result<StartedUdp<UdpReload<Self>>> {
         self.starts.fetch_add(1, Ordering::Relaxed);
@@ -207,6 +208,7 @@ impl UdpEndpoint for AltEndpoint {
     fn start(
         self: Arc<Self>,
         socket: StdUdpSocket,
+        _port: Arc<InboundCx>,
         _cx: Arc<InboundCx>,
     ) -> io::Result<StartedUdp<UdpReload<Self>>> {
         self.starts.fetch_add(1, Ordering::Relaxed);

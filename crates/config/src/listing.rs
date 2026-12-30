@@ -1,6 +1,5 @@
 //! The groups and nodes a profile has, as the core shows them and as an app can while no core runs it.
 
-use std::collections::hash_map::Entry;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 
@@ -12,7 +11,7 @@ use crate::error::Result;
 use crate::group::{GroupDef, GroupKind};
 use crate::members::{Candidate, Emptiness, Selection, selected};
 use crate::provider::{ProxyProviderDef, ProxySource, parse_provider_content_bounded};
-use crate::proxy::{Capabilities, ProxyDef, ProxyParse, parse_proxy};
+use crate::proxy::{Capabilities, ProxyDef, ProxyKind, ProxyParse, parse_proxy};
 use crate::{Map, Profile};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -20,6 +19,7 @@ pub struct NodeView {
     pub name: Arc<str>,
     pub kind: &'static str,
     pub provider: Option<Arc<str>>,
+    pub dialer_proxy: Option<Arc<str>>,
 }
 
 /// `now` is `None` where no single member is known to be used, and `all` where a load balancer
@@ -30,6 +30,8 @@ pub struct GroupView {
     pub kind: GroupKind,
     pub now: Option<String>,
     pub all: Option<Vec<Arc<str>>>,
+    /// How many members an excerpt leaves out of `all`.
+    pub more: Option<u32>,
     pub test_url: String,
     pub expected_status: Option<String>,
     pub fixed: Option<String>,
@@ -84,34 +86,11 @@ impl ProxyViews {
     }
 }
 
-/// The names that lead to a provider's node, which wins a name it shares with a node or a
-/// group of the profile.
-#[derive(Default)]
-pub struct Provided(HashMap<Arc<str>, bool>);
-
-impl Provided {
-    /// Whether the name leads to this node. The first provider that has the name takes it, even
-    /// if the core dropped its node.
-    pub fn takes(&mut self, name: &Arc<str>, dropped: bool) -> bool {
-        match self.0.entry(name.clone()) {
-            Entry::Occupied(_) => false,
-            Entry::Vacant(slot) => !*slot.insert(dropped),
-        }
-    }
-
-    pub fn has(&self, name: &str) -> bool {
-        self.0.contains_key(name)
-    }
-
-    pub fn has_dropped(&self, name: &str) -> bool {
-        self.0.get(name) == Some(&true)
-    }
-}
-
 #[derive(Clone)]
 struct Listed {
     name: Arc<str>,
     kind: Kind,
+    dialer_proxy: Option<Arc<str>>,
 }
 
 #[derive(Clone)]
@@ -139,6 +118,7 @@ impl Listed {
         Listed {
             name: name.into(),
             kind: Kind::Live(kind),
+            dialer_proxy: None,
         }
     }
 
@@ -147,7 +127,13 @@ impl Listed {
     }
 
     fn node(def: &ProxyDef) -> Listed {
-        Listed::live(&def.name, def.kind.outbound_kind().wire_name())
+        let dialer = def.common.dialer_proxy.as_str();
+        // The running node has no `underlay` to report, though it dials through the proxy.
+        let is_reported = def.uses_dialer() && !matches!(def.kind, ProxyKind::EasyTier(_));
+        Listed {
+            dialer_proxy: (is_reported && !dialer.is_empty()).then(|| dialer.into()),
+            ..Listed::live(&def.name, def.kind.outbound_kind().wire_name())
+        }
     }
 
     fn is_live(&self) -> bool {
@@ -210,24 +196,24 @@ impl Listing {
             .map(|def| table.group(profile, def, options));
         let groups = groups.collect::<Result<Vec<_>>>()?;
 
-        let mut provided = Provided::default();
+        let mut taken: HashSet<_> = table.nodes.keys().copied().collect();
         let mut from_providers = Vec::new();
         for Provider { name, items } in &providers {
             let (live, dropped): (Vec<_>, Vec<_>) = items.iter().partition(|item| item.is_live());
             for item in live.into_iter().chain(dropped) {
-                if provided.takes(&item.name, !item.is_live()) {
+                if taken.insert(&item.name) {
                     from_providers.extend(node_view(item, Some(name)));
                 }
             }
         }
         let all = ProxyViews::order(groups.iter().map(|group| &group.name), builtin_global);
-        let own = own.iter().filter(|item| !provided.has(&item.name));
-        let own = own.filter_map(|item| node_view(item, None));
+        let own = own.iter().filter_map(|item| node_view(item, None));
         let mut proxies: Vec<_> = own.chain(from_providers).collect();
-        let groups = groups
-            .into_iter()
-            .filter(|group| !provided.has(&group.name));
-        proxies.extend(groups.map(|group| (group.name.clone(), ProxyView::Group(group))));
+        proxies.extend(
+            groups
+                .into_iter()
+                .map(|group| (group.name.clone(), ProxyView::Group(group))),
+        );
         Ok(Listing {
             views: ProxyViews { all, proxies },
             providers: contents,
@@ -243,6 +229,7 @@ fn node_view(item: &Listed, provider: Option<&Arc<str>>) -> Option<(Arc<str>, Pr
         name: item.name.clone(),
         kind,
         provider: provider.cloned(),
+        dialer_proxy: item.dialer_proxy.clone(),
     };
     Some((item.name.clone(), ProxyView::Node(view)))
 }
@@ -270,6 +257,7 @@ fn nodes_of(
                 ProxyParse::Quarantined { name, kind, .. } => Listed {
                     name: name.into(),
                     kind: Kind::Dropped(kind.into()),
+                    dialer_proxy: None,
                 },
             })
         });
@@ -371,6 +359,7 @@ impl<'a> Table<'a> {
             kind: def.kind,
             now,
             all: Some(all),
+            more: None,
             test_url: url.to_string(),
             expected_status: Some(def.expected_status.clone()),
             fixed: Some(fixed),

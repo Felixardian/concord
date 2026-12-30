@@ -1,6 +1,7 @@
 use serde_json::{Value, json};
 
 use super::{error, load, one, skipped};
+use crate::congestion::{BbrProfile, Congestion};
 use crate::listener::{ClientAuth, ListenerKind, Networks, ServerTls, TcpTls, TrustTunnelServer};
 
 fn listener(extra: Value) -> Value {
@@ -44,18 +45,18 @@ fn the_defaults_and_every_option_are_read() {
             tcp: true,
             udp: false,
         },
-        congestion: String::new(),
+        congestion: Congestion::default(),
         cwnd: 0,
-        bbr_profile: String::new(),
+        bbr_profile: BbrProfile::default(),
     };
     assert_eq!(read(json!({})), expected);
 
     expected.tls.tls.client_auth = ClientAuth::RequireAndVerify;
     expected.tls.tls.client_auth_cert = "ca".into();
     expected.networks.udp = true;
-    expected.congestion = "bbr".into();
+    expected.congestion = Congestion::Bbr;
     expected.cwnd = 64;
-    expected.bbr_profile = "aggressive".into();
+    expected.bbr_profile = BbrProfile::Aggressive;
     let every = read(json!({
         "client-auth-cert": "ca",
         "network": ["TCP", "udp4"],

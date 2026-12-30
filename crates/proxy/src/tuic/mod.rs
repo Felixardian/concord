@@ -3,12 +3,15 @@ mod stream;
 pub(crate) mod udp;
 pub(crate) mod wire;
 
+use std::any::Any;
 use std::io;
 use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
-use concord_common::{Address, BoxStream, DialCx, Outbound, OutboundInfo, PacketSession};
+use concord_common::{
+    Address, BoxStream, DialCx, IdleConnections, Outbound, OutboundInfo, PacketSession,
+};
 use concord_config::proxy::{ProxyDef, TuicOpts};
 use concord_quic::{
     CONN_WINDOW, MAX_IDLE, ObfsSpec, QuicStream, STREAM_WINDOW, Transport, io_error, or_default,
@@ -25,7 +28,7 @@ use crate::node::Egress;
 use crate::quic::{LinkTransport, QuicLink, controller, node_crypto};
 use crate::uot;
 
-const MAX_FRAME: usize = 1400;
+pub(crate) const MAX_FRAME: usize = 1400;
 const UDP_PACKET: usize = 1252;
 const MAX_OPEN_STREAMS: u32 = 100;
 pub(crate) const MAX_FRAG_V5: usize = 1200 - wire::V5_OVERHEAD - 3;
@@ -124,6 +127,23 @@ impl Outbound for Tuic {
         self.tcp.close();
         self.udp.close();
     }
+
+    fn idle(&self) -> Option<&dyn IdleConnections> {
+        Some(self)
+    }
+}
+
+impl IdleConnections for Tuic {
+    fn keep(&self, keep: bool) {
+        self.tcp.keep(keep);
+        self.udp.keep(keep);
+    }
+
+    fn hold(&self) -> Option<Arc<dyn Any + Send + Sync>> {
+        let held = [self.tcp.held(), self.udp.held()];
+        let open = held.iter().any(|conns| !conns.is_empty());
+        open.then(|| Arc::new(held) as _)
+    }
 }
 
 fn transport(
@@ -143,8 +163,8 @@ fn transport(
         streams: Some(u64::from(max_open + max_open.div_ceil(10))),
         mtu_discovery: !opts.disable_mtu_discovery,
         congestion: Some(controller(
-            &opts.congestion_controller,
-            &opts.bbr_profile,
+            opts.congestion_controller,
+            opts.bbr_profile,
             opts.cwnd,
         )),
         limit,
@@ -213,16 +233,12 @@ pub(crate) fn build(
         max_packet = max_packet.min(MAX_FRAG_V5);
     }
 
-    let stream_version = match opts.udp_over_stream_version {
-        0 | uot::LEGACY_VERSION => uot::LEGACY_VERSION,
-        2 => 2,
-        other => {
-            return Err(BuildError::invalid(format!(
-                "tuic {} unknown udp over stream protocol version: {other}",
-                opts.server
-            )));
-        }
-    };
+    let stream_version = uot::version(
+        opts.udp_over_stream_version,
+        uot::LEGACY_VERSION,
+        &format!("tuic {}", opts.server),
+        "stream",
+    )?;
     let uot = opts.udp_over_stream.then_some(stream_version);
 
     let host = if opts.ip.is_empty() {

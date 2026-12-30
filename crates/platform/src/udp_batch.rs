@@ -103,7 +103,7 @@ fn plan<const PARTS: usize>(
 }
 
 #[cfg(any(target_os = "linux", target_os = "android", target_os = "macos"))]
-fn source(name: &libc::sockaddr_storage) -> Option<SocketAddr> {
+pub(crate) fn source(name: &libc::sockaddr_storage) -> Option<SocketAddr> {
     use std::net::{Ipv4Addr, Ipv6Addr, SocketAddrV6};
 
     match i32::from(name.ss_family) {
@@ -140,6 +140,7 @@ mod sys {
     use std::io;
     use std::mem::zeroed;
     use std::net::SocketAddr;
+    use std::ops::DerefMut;
     use std::os::fd::{AsRawFd, RawFd};
     use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -217,7 +218,7 @@ mod sys {
     }
 
     pub fn recv_udp_batch_fd(fd: RawFd, batch: &mut RecvBatch) -> io::Result<()> {
-        recv(batch, |headers| recvmmsg(fd, headers))
+        recv(batch, no_heads(), |headers| recvmmsg(fd, headers))
     }
 
     /// `udp(7)`: FIONREAD gives the payload length of the next queued datagram, or 0 when
@@ -250,16 +251,24 @@ mod sys {
         }
     }
 
-    pub fn recv_udp_batch(socket: &UdpSocket, batch: &mut RecvBatch) -> io::Result<()> {
+    pub fn no_heads() -> &'static mut [&'static mut [u8]] {
+        &mut []
+    }
+
+    pub fn recv_udp_batch(
+        socket: &UdpSocket,
+        batch: &mut RecvBatch,
+        heads: &mut [impl DerefMut<Target = [u8]>],
+    ) -> io::Result<()> {
         let fd = socket.as_raw_fd();
         socket.try_io(Interest::READABLE, || {
-            recv(batch, |headers| recvmmsg(fd, headers))
+            recv(batch, heads, |headers| recvmmsg(fd, headers))
         })
     }
 
     fn recvmmsg(fd: RawFd, headers: &mut [libc::mmsghdr]) -> io::Result<usize> {
-        // SAFETY: each header points at a name and an iovec the caller keeps alive across
-        // the call, and the iovec at a slot of `RECV_SLOT` writable bytes.
+        // SAFETY: each header points at a name and iovecs the caller keeps alive across the
+        // call, and each iovec at as many writable bytes as it says.
         let received = unsafe {
             libc::syscall(
                 libc::SYS_recvmmsg,
@@ -277,24 +286,35 @@ mod sys {
         }
     }
 
-    /// `call` receives into the headers it is given and returns how many it filled.
+    /// `call` receives into the headers it is given and returns how many it filled. A datagram
+    /// fills its buffer of `heads` before its slot; without any, all of it goes to the slot.
     fn recv(
         batch: &mut RecvBatch,
+        heads: &mut [impl DerefMut<Target = [u8]>],
         mut call: impl FnMut(&mut [libc::mmsghdr]) -> io::Result<usize>,
     ) -> io::Result<()> {
         let slots = batch.prepare();
-        let count = (slots.len() / RECV_SLOT).min(RECV_MAX);
+        let mut count = (slots.len() / RECV_SLOT).min(RECV_MAX);
+        let skipped = usize::from(heads.is_empty());
+        if skipped == 0 {
+            count = count.min(heads.len());
+        }
         let base = slots.as_mut_ptr();
         // SAFETY: plain data for which all zeroes is valid; every entry used below is
         // filled in first.
         let (mut headers, mut iovecs, mut names): (
             [libc::mmsghdr; RECV_MAX],
-            [libc::iovec; RECV_MAX],
+            [[libc::iovec; 2]; RECV_MAX],
             [libc::sockaddr_storage; RECV_MAX],
         ) = unsafe { (zeroed(), zeroed(), zeroed()) };
-        for (index, iovec) in iovecs.iter_mut().enumerate().take(count) {
-            iovec.iov_base = base.wrapping_add(index * RECV_SLOT).cast();
-            iovec.iov_len = RECV_SLOT;
+        for (index, [head, slot]) in iovecs.iter_mut().enumerate().take(count) {
+            if let Some(own) = heads.get_mut(index) {
+                let own: &mut [u8] = own;
+                head.iov_base = own.as_mut_ptr().cast();
+                head.iov_len = own.len();
+            }
+            slot.iov_base = base.wrapping_add(index * RECV_SLOT).cast();
+            slot.iov_len = RECV_SLOT;
         }
         let iov = iovecs.as_mut_ptr();
         let name_at = names.as_mut_ptr();
@@ -302,8 +322,11 @@ mod sys {
             let msg = &mut header.msg_hdr;
             msg.msg_name = name_at.wrapping_add(index).cast();
             msg.msg_namelen = size_of::<libc::sockaddr_storage>() as _;
-            msg.msg_iov = iov.wrapping_add(index);
-            msg.msg_iovlen = 1;
+            msg.msg_iov = iov
+                .wrapping_add(index)
+                .cast::<libc::iovec>()
+                .wrapping_add(skipped);
+            msg.msg_iovlen = (2 - skipped) as _;
         }
         let received = loop {
             match call(headers.get_mut(..count).unwrap_or_default()) {
@@ -699,7 +722,7 @@ mod sys {
             let mut batch = RecvBatch::default();
             while got.len() < payloads.len() {
                 socket.readable().await.unwrap();
-                match recv_udp_batch(&socket, &mut batch) {
+                match recv_udp_batch(&socket, &mut batch, no_heads()) {
                     Ok(()) => got.extend(batch.iter().map(|(p, from)| match from {
                         Address::Socket(from) => (p.to_vec(), *from),
                         Address::Domain(..) => panic!("a socket names no domain"),
@@ -744,6 +767,34 @@ mod sys {
             assert_eq!(got, payloads);
         }
 
+        #[allow(clippy::disallowed_methods, reason = "a loopback test pair")]
+        #[tokio::test]
+        async fn a_datagram_fills_the_buffer_given_before_its_slot() {
+            let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            let peer = StdSocket::bind("127.0.0.1:0").unwrap();
+            let lens = [3, 1000, 1001, 65_000];
+            let datagram = |len: usize| (0..len).map(|at| at as u8).collect::<Vec<u8>>();
+            for len in lens {
+                peer.send_to(&datagram(len), socket.local_addr().unwrap())
+                    .unwrap();
+            }
+            let mut batch = RecvBatch::default();
+            let mut heads = vec![vec![0xff_u8; 1000]; 8];
+
+            socket.readable().await.unwrap();
+            recv_udp_batch(&socket, &mut batch, &mut heads).unwrap();
+
+            let got: Vec<_> = batch
+                .split_iter(1000)
+                .map(|(index, len, rest, _)| {
+                    let (own, untouched) = heads[index].split_at(len.min(1000));
+                    assert!(untouched.iter().all(|&byte| byte == 0xff));
+                    [own, rest].concat()
+                })
+                .collect();
+            assert_eq!(got, lens.map(datagram));
+        }
+
         #[allow(clippy::disallowed_methods, reason = "probes for a v6 loopback")]
         #[tokio::test]
         async fn a_v6_source_is_read_back() {
@@ -763,7 +814,7 @@ mod sys {
         fn an_interrupted_receive_is_retried_and_a_truncated_datagram_is_skipped() {
             let mut batch = RecvBatch::default();
             let mut calls = 0;
-            recv(&mut batch, |headers| {
+            recv(&mut batch, no_heads(), |headers| {
                 calls += 1;
                 if calls == 1 {
                     return Err(io::Error::from_raw_os_error(libc::EINTR));
@@ -871,6 +922,16 @@ impl UdpBatch {
         let fd = std::os::fd::AsRawFd::as_raw_fd(socket);
         sys::send_udp_batch_fd(fd, batch, &self.gso)
     }
+
+    /// Each datagram fills the buffer of `heads` at its index first; `batch` takes what is past
+    /// that, for [`split_iter`](concord_common::RecvBatch::split_iter).
+    pub fn recv_split(
+        socket: &tokio::net::UdpSocket,
+        batch: &mut concord_common::RecvBatch,
+        heads: &mut [impl std::ops::DerefMut<Target = [u8]>],
+    ) -> std::io::Result<()> {
+        sys::recv_udp_batch(socket, batch, heads)
+    }
 }
 
 #[cfg(any(target_os = "linux", target_os = "android", target_os = "macos"))]
@@ -882,7 +943,10 @@ impl UdpBatch {
         socket: &tokio::net::UdpSocket,
         batch: &mut concord_common::RecvBatch,
     ) -> std::io::Result<()> {
-        sys::recv_udp_batch(socket, batch)
+        #[cfg(target_os = "macos")]
+        return sys::recv_udp_batch(socket, batch);
+        #[cfg(not(target_os = "macos"))]
+        sys::recv_udp_batch(socket, batch, sys::no_heads())
     }
 
     /// [`recv`](Self::recv) for a socket whose readiness the caller tracks itself.
@@ -942,6 +1006,14 @@ impl UdpBatch {
     ) -> std::io::Result<usize> {
         Err(std::io::ErrorKind::Unsupported.into())
     }
+
+    pub fn recv_split(
+        _socket: &tokio::net::UdpSocket,
+        _batch: &mut concord_common::RecvBatch,
+        _heads: &mut [impl std::ops::DerefMut<Target = [u8]>],
+    ) -> std::io::Result<()> {
+        Err(std::io::ErrorKind::Unsupported.into())
+    }
 }
 
 #[cfg(not(any(target_os = "linux", target_os = "android", target_os = "macos")))]
@@ -970,6 +1042,16 @@ mod tests {
     use std::net::SocketAddr;
 
     use super::*;
+
+    #[cfg(any(target_os = "linux", target_os = "android", target_os = "macos"))]
+    #[test]
+    fn a_link_local_sender_keeps_the_interface_it_is_on() {
+        let sender = std::net::SocketAddrV6::new("fe80::1".parse().unwrap(), 53, 0, 7);
+        let name = socket2::SockAddr::from(sender);
+        // SAFETY: socket2 keeps every address in a `sockaddr_storage`.
+        let name = unsafe { &*name.as_ptr().cast::<libc::sockaddr_storage>() };
+        assert_eq!(source(name), Some(sender.into()));
+    }
 
     #[cfg(any(target_os = "linux", target_os = "android", target_os = "macos"))]
     #[tokio::test]

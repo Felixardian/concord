@@ -2,7 +2,6 @@ mod abort;
 mod arrival;
 #[cfg(any(test, feature = "fuzzing"))]
 mod audit;
-mod inline;
 #[cfg(test)]
 mod tests;
 
@@ -24,10 +23,9 @@ use crate::readiness::SocketOwner;
 use crate::seq::Seq;
 use crate::stream::{ConnId, NetStream, Notifier, Shared};
 use crate::tcp::{Egress, Output, Tcb, TcpConfig, Wakes};
-use crate::wire::{DropReason, IpView, TcpSegment, parse_tcp};
+use crate::wire::{DropReason, IpView, TcpSegment};
 
 pub use arrival::TcpArrival;
-use inline::InlineSlot;
 
 /// What the host decides for a new connection's SYN.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -35,7 +33,6 @@ pub enum Admit {
     /// Accept, remembering `tag` for when the handshake completes.
     Accept(u32),
     Reject,
-    Drop,
 }
 
 /// A host registration kept until a connection leaves the TCP stack.
@@ -97,7 +94,6 @@ struct Conn {
     shared: Arc<Shared>,
     tag: u32,
     passive: bool,
-    receiving: bool,
     touched: bool,
     sched_at: Option<u64>,
     socket: Option<Box<Attachment>>,
@@ -141,12 +137,9 @@ pub struct TcpStack {
     secret: RandomState,
     live: usize,
     evict_cursor: usize,
-    receiving: usize,
-    receive_epoch: u64,
     batch_now: Option<u64>,
     resets_left: u32,
     flow_owner: Option<Arc<dyn FlowOwner>>,
-    inline: InlineSlot,
 }
 
 impl TcpStack {
@@ -169,12 +162,9 @@ impl TcpStack {
             secret: RandomState::new(),
             live: 0,
             evict_cursor: 0,
-            receiving: 0,
-            receive_epoch: 0,
             batch_now: None,
             resets_left: RESET_BURST,
             flow_owner: None,
-            inline: InlineSlot::default(),
         }
     }
 
@@ -207,11 +197,6 @@ impl TcpStack {
 
     pub fn len(&self) -> usize {
         self.live
-    }
-
-    /// Changes when the last connection stops receiving payload, before TIME_WAIT expires.
-    pub fn receive_epoch(&self) -> u64 {
-        self.receive_epoch
     }
 
     pub fn owns(&self, local: SocketAddr, remote: SocketAddr) -> bool {
@@ -251,18 +236,15 @@ impl TcpStack {
             id,
             Arc::clone(&self.notifier),
             Arc::clone(&self.pool),
-            0,
         ));
         self.by_addr.insert((tcb.local, tcb.remote), index);
         self.live += 1;
-        self.receiving += 1;
         if let Some(slot) = self.slots.get_mut(index as usize) {
             slot.conn = Some(Box::new(Conn {
                 tcb,
                 shared: Arc::clone(&shared),
                 tag,
                 passive,
-                receiving: true,
                 touched: false,
                 sched_at: None,
                 socket: None,
@@ -338,17 +320,7 @@ impl TcpStack {
         }
     }
 
-    fn stop_receiving(&mut self, receiving: &mut bool) {
-        if std::mem::take(receiving) {
-            self.receiving -= 1;
-            if self.receiving == 0 {
-                self.receive_epoch = self.receive_epoch.wrapping_add(1);
-            }
-        }
-    }
-
-    fn remove(&mut self, id: ConnId, mut conn: Box<Conn>) {
-        self.stop_receiving(&mut conn.receiving);
+    fn remove(&mut self, id: ConnId, conn: Box<Conn>) {
         if self.by_addr.get(&(conn.tcb.local, conn.tcb.remote)) == Some(&id.index) {
             self.by_addr.remove(&(conn.tcb.local, conn.tcb.remote));
         }
@@ -358,9 +330,9 @@ impl TcpStack {
             let result = state.error.map_or(Ok(()), Err);
             let unclaimed = state.attach.take();
             if let Some(socket) = conn.socket.as_deref() {
-                socket.close(&mut state, result);
+                socket.finish(result);
             } else if let Some(socket) = unclaimed.as_deref() {
-                socket.close(&mut state, result);
+                socket.finish(result);
             }
             state.passthrough = None;
             state.write_closed = true;
@@ -438,7 +410,6 @@ impl TcpStack {
         let Some((error, quoted)) = crate::icmp::parse_error(view) else {
             return false;
         };
-        self.flush_inline(egress);
         let Some(&index) = self.by_addr.get(&(quoted.local, quoted.remote)) else {
             return true;
         };
@@ -452,19 +423,6 @@ impl TcpStack {
         true
     }
 
-    pub(super) fn lookup_tcp<'a>(
-        &self,
-        src: IpAddr,
-        dst: IpAddr,
-        l4: &'a [u8],
-    ) -> Result<(SocketAddr, SocketAddr, TcpSegment<'a>, Option<u32>), DropReason> {
-        let seg = parse_tcp(l4)?;
-        let remote = SocketAddr::new(src, seg.src_port);
-        let local = SocketAddr::new(dst, seg.dst_port);
-        let index = self.by_addr.get(&(local, remote)).copied();
-        Ok((local, remote, seg, index))
-    }
-
     fn segment<'a>(
         &mut self,
         conn: &mut Conn,
@@ -472,36 +430,12 @@ impl TcpStack {
         now: u64,
         gather: &mut Gather<'a>,
     ) {
-        self.segment_with(
-            conn,
-            seg,
-            crate::tcp::RecvPayload::raw(seg.payload),
-            now,
-            gather,
-        );
-    }
-
-    fn segment_with<'a>(
-        &mut self,
-        conn: &mut Conn,
-        seg: &TcpSegment<'a>,
-        payload: crate::tcp::RecvPayload<'a>,
-        now: u64,
-        gather: &mut Gather<'a>,
-    ) {
         let established = {
             let mut state = conn.shared.lock();
-            let established = conn.tcb.input(
-                seg,
-                payload,
-                now,
-                &mut state,
-                &self.pool,
-                &mut self.wakes,
-                gather,
-            );
+            let established =
+                conn.tcb
+                    .input(seg, now, &mut state, &self.pool, &mut self.wakes, gather);
             if state.recv_eof || state.error.is_some() || conn.tcb.is_closed() {
-                self.stop_receiving(&mut conn.receiving);
                 gather.write(&mut state, &self.pool);
             }
             established
@@ -571,7 +505,6 @@ impl TcpStack {
     /// when to call again at the latest, in the stack's clock.
     pub fn poll(&mut self, egress: &mut dyn Egress) -> Option<u64> {
         self.resets_left = RESET_BURST;
-        self.flush_inline(egress);
         let now = self.now();
         self.run_dirty(now, egress);
         self.run_timers(now, egress);
@@ -594,6 +527,7 @@ impl TcpStack {
                     match socket.activate(self.socket_owner.as_deref()) {
                         Ok(socket) => {
                             state.passthrough = Some(socket.socket());
+                            state.link = Some(socket.link());
                             conn.socket = Some(Box::new(socket));
                         }
                         Err(error) => {
@@ -731,8 +665,6 @@ impl TcpStack {
     /// Closes every connection and resets its peer unless it is in TIME_WAIT; their streams
     /// fail with `ConnectionReset`.
     pub fn shutdown(&mut self, egress: &mut dyn Egress) {
-        self.claim_pending_inline_for_shutdown();
-        self.inline.disable();
         let kind = io::ErrorKind::ConnectionReset;
         for index in 0..self.slots.len() {
             let Some(mut conn) = self.slots.get_mut(index).and_then(|slot| slot.conn.take()) else {
@@ -741,9 +673,9 @@ impl TcpStack {
             let mut state = conn.shared.lock();
             let unclaimed = state.attach.take();
             if let Some(socket) = conn.socket.as_deref() {
-                socket.close(&mut state, Err(kind));
+                socket.finish(Err(kind));
             } else if let Some(socket) = unclaimed.as_deref() {
-                socket.close(&mut state, Err(kind));
+                socket.finish(Err(kind));
             }
             state.passthrough = None;
             if conn.tcb.is_time_wait() {
@@ -765,10 +697,6 @@ impl TcpStack {
         self.accepted.clear();
         self.live = 0;
         self.evict_cursor = 0;
-        if self.receiving != 0 {
-            self.receiving = 0;
-            self.receive_epoch = self.receive_epoch.wrapping_add(1);
-        }
         self.wakes.wake();
         self.pool.trim();
     }

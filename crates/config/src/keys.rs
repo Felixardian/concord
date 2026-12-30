@@ -512,7 +512,7 @@ pub(crate) const FIELD_SECTIONS: [(&str, IsField); 3] = [
 ];
 
 /// The keys a derived `Deserialize` struct reads, aliases included, as serde lists them.
-fn struct_fields<T: serde::de::DeserializeOwned>() -> &'static [&'static str] {
+pub(crate) fn struct_fields<T: serde::de::DeserializeOwned>() -> &'static [&'static str] {
     use serde::de::{Error, Visitor, value};
     struct Fields<'a>(&'a mut &'static [&'static str]);
     impl<'de> serde::Deserializer<'de> for Fields<'_> {

@@ -3,7 +3,8 @@
 Concord is measured against upstream mihomo (and against `sing-box` or SFA on TUN paths), both acting as the client in
 front of the same proxy server, starting with five representative cases: `direct` (no proxy protocol), `ss-aes128`
 (Shadowsocks AES-128-GCM), `trojan-tls`, `vmess-grpc-tls` and `hysteria2`. Every figure is Concord relative to that
-section's reference core (mihomo unless noted), as a percentage.
+section's reference core (mihomo unless noted), as a percentage. The Shadowsocks server section compares servers
+instead, against both mihomo and `sing-box` behind the same Concord client.
 
 ## How It Is Measured
 
@@ -154,6 +155,33 @@ above. Positive figures on CPU or latency rows mean Concord is slower or uses mo
 | UDP request/response, round-trip p50 | +6.7% [+3.0%, +11.6%] (trails) |
 | UDP request/response, round-trip p99 | tie (+5.6%) |
 | Peak memory across workloads | -63.6% to -67.0% |
+
+### Shadowsocks server
+
+Concord as a Shadowsocks server (`ss-aes128`, AES-128-GCM) is measured on the same 8-vCPU Linux arm64 VM with a later
+pre-release build of 0.1.0 against mihomo `v1.19.33` and `sing-box` `v1.15.0-alpha.13` behind the same Concord client,
+over an unshaped veth link (`--link ts=usec`) with 4 CPUs for the client core, 1 CPU for the server, 1 for the origin
+and 2 for the load generator (`--cpus core=0-3,server=4,origin=5,client=6-7`). Each workload runs five fresh rounds of
+8 s after 1 s of warm-up with rotating arm order, judged as above (ratio of medians with a 95% bootstrap interval and
+Mann-Whitney p < 0.05). Four-flow download and upload saturate the single server CPU (1.00 CPU) in every arm;
+single-flow download is limited by the single-flow client (1.00 CPU, servers at 0.74 to 0.80 CPU). Positive figures on
+CPU rows mean Concord spends more server CPU per GB than the reference.
+
+| Metric | Against mihomo `v1.19.33` | Against `sing-box` `v1.15.0-alpha.13` |
+|---|---|---|
+| Four-flow download, Gbit/s | +12.9% [+11.4%, +14.1%] | +6.0% [+3.5%, +7.0%] |
+| Four-flow download, server CPU per GB | -11.5% [-12.4%, -10.2%] | -5.7% [-6.5%, -3.4%] |
+| Four-flow download, Jain fairness | 0.999 against 0.982 | 0.999 against 0.995 |
+| Single-flow download, Gbit/s (client-bound) | +7.4% [+1.0%, +9.3%] | tie (+1.7%) |
+| Single-flow download, server CPU per GB | tie (+0.7%) | tie (+4.5%) |
+| Upload, Gbit/s | +34.3% [+27.7%, +36.7%] | +35.2% [+28.5%, +58.6%] |
+| Upload, server CPU per GB | -25.6% [-26.9%, -21.7%] | -26.1% [-37.0%, -22.3%] |
+| Server peak memory across workloads | -49.7% to -49.8% | -70.7% to -70.9% |
+
+Compared with the build just before Concord began sealing Shadowsocks server writes in place in the same run, four-flow
+download moved +22.8% [+21.2%, +24.0%] in throughput and -18.6% [-19.3%, -17.5%] in server CPU per GB, single-flow
+download moved +7.3% [+1.0%, +9.2%] in throughput with server CPU per GB tied (-6.6%), upload tied in throughput
+(-1.9%) and server CPU per GB (+1.9%), and server peak memory was unchanged (+0.2%, tie).
 
 ## macOS
 
@@ -340,36 +368,9 @@ in both apps. In this setup the TUN queue drops about one packet per MB of uploa
 reassembly; before reassembly stopped copying a whole out-of-order range for each segment, Concord's upload at MTU 1500
 was 17% below SFA's at 29% more CPU per GB.
 
-## Tailscale Node Connections
-
-When a Tailscale node has a dialer-proxy, Concord carries the node's TCP connections (control and DERP). A carried
-connection that has to wait for Concord parks a goroutine rather than holding a thread. Unlike the rest of this page,
-these figures compare Concord with its build from just before that change, both from a time when the dialer-proxy also
-carried WireGuard's UDP. Each figure
-is the mean over rounds, which alternate the builds, of the change within the round, with a 95% t interval; it counts
-only when the interval excludes no change, and is a tie otherwise. The download, upload and request/response run
-through a node whose dialer-proxy goes direct. Linux is the VM above. Windows is a Windows 11 ARM64 VM on the same
-machine, over 14 rounds.
-
-| Metric | Linux | Windows |
-|---|---|---|
-| Download, throughput | +2.8% | tie (+1.0%) |
-| Download, CPU per MiB | -4.3% | tie (-0.2%) |
-| Upload, throughput | +37.3% | tie (-1.3%) |
-| Upload, CPU per MiB | -21.2% | +5.2% |
-| Request/response, transactions/s | +6.3% | tie (+8.0%) |
-| Request/response, p50 latency | -6.1% | -3.5% |
-| Request/response, CPU per transaction | -8.7% | -8.2% |
-
-Windows upload costs more CPU per MiB than before. When a carried connection can go on, Concord calls into the
-Tailscale library from one of its own threads, and on Windows Go attaches a runtime thread on every such call and
-detaches it afterwards (about 4.5 µs a call on this VM). An upload makes about 106 of these calls per MiB, about
-0.5 ms of the 0.6 ms per MiB it gained. Before, the same upload woke a blocked thread 430 to 475 times per MiB. Every
-call finds a goroutine waiting, so calling only when one waits would save none of them.
-
 ## Not Covered Yet
 
-- Windows, apart from TUN and the Tailscale node connections above.
+- Windows, apart from TUN.
 - TUN: on Linux anything but `direct`; on macOS and Windows several flows at once, new connections, UDP
   request/response, the proxy server's CPU, and proxy protocols other than Shadowsocks 2022 and SOCKS5.
 - The other protocols and workloads (several flows at once on the SOCKS5 set, idle connections, large profiles), and

@@ -1,6 +1,7 @@
 use serde_json::{Value, json};
 
 use super::{error, load, one, skipped};
+use crate::congestion::{BbrProfile, Congestion};
 use crate::listener::{ClientAuth, ListenerKind, Networks};
 
 fn naive(extra: Value) -> Value {
@@ -43,8 +44,8 @@ fn a_naive_listener_names_its_networks_and_congestion() {
         udp: true,
     };
     assert_eq!(server.networks, both);
-    assert_eq!((server.congestion.as_str(), server.cwnd), ("bbr", 64));
-    assert_eq!(server.bbr_profile, "aggressive");
+    assert_eq!((server.congestion, server.cwnd), (Congestion::Bbr, 64));
+    assert_eq!(server.bbr_profile, BbrProfile::Aggressive);
 
     let (defs, report) = load(json!([naive(json!({"congestion-controller": "vegas"}))]));
     assert_eq!(defs.listeners.len(), 1);

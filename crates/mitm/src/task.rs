@@ -57,6 +57,7 @@ impl ScriptDial for TaskDial {
             .dial(UpstreamRequest {
                 flow: task_flow(host, port),
                 hold: false,
+                retry: false,
                 http: None,
             })
             .await

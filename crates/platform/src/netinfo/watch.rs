@@ -18,8 +18,6 @@ pub fn epoch() -> u64 {
 
 #[cfg(any(linux_host, target_os = "android"))]
 use netlink::start;
-#[cfg(windows)]
-use notify::start;
 #[cfg(target_os = "macos")]
 use route_socket::start;
 
@@ -201,117 +199,10 @@ mod route_socket {
 /// tables hold it. All three stay registered for the life of the process, as the watching thread
 /// does elsewhere.
 #[cfg(windows)]
-mod notify {
-    use std::ffi::c_void;
-    use std::io;
-    use std::ptr::{null, null_mut};
-    use std::sync::atomic::Ordering;
-
-    use windows_sys::Win32::Foundation::{HANDLE, NO_ERROR};
-    use windows_sys::Win32::NetworkManagement::IpHelper::{
-        CancelMibChangeNotify2, MIB_IPFORWARD_ROW2, MIB_IPINTERFACE_ROW, MIB_NOTIFICATION_TYPE,
-        MIB_UNICASTIPADDRESS_ROW, NotifyIpInterfaceChange, NotifyRouteChange2,
-        NotifyUnicastIpAddressChange,
+fn start() -> std::io::Result<()> {
+    let changed = || {
+        EPOCH.fetch_add(1, Ordering::Release);
     };
-    use windows_sys::Win32::Networking::WinSock::AF_UNSPEC;
-
-    use super::EPOCH;
-
-    fn check(code: u32) -> io::Result<()> {
-        if code == NO_ERROR {
-            Ok(())
-        } else {
-            Err(io::Error::from_raw_os_error(code as i32))
-        }
-    }
-
-    unsafe extern "system" fn interface_changed(
-        _context: *const c_void,
-        _row: *const MIB_IPINTERFACE_ROW,
-        _kind: MIB_NOTIFICATION_TYPE,
-    ) {
-        EPOCH.fetch_add(1, Ordering::Release);
-    }
-
-    unsafe extern "system" fn route_changed(
-        _context: *const c_void,
-        _row: *const MIB_IPFORWARD_ROW2,
-        _kind: MIB_NOTIFICATION_TYPE,
-    ) {
-        EPOCH.fetch_add(1, Ordering::Release);
-    }
-
-    unsafe extern "system" fn address_changed(
-        _context: *const c_void,
-        _row: *const MIB_UNICASTIPADDRESS_ROW,
-        _kind: MIB_NOTIFICATION_TYPE,
-    ) {
-        EPOCH.fetch_add(1, Ordering::Release);
-    }
-
-    fn register(handles: &mut Vec<HANDLE>) -> io::Result<()> {
-        let mut handle: HANDLE = null_mut();
-        // SAFETY: the callbacks read no context, and `handle` is a writable handle slot.
-        check(unsafe {
-            NotifyIpInterfaceChange(
-                AF_UNSPEC,
-                Some(interface_changed),
-                null(),
-                false,
-                &mut handle,
-            )
-        })?;
-        handles.push(handle);
-        // SAFETY: as above.
-        check(unsafe {
-            NotifyRouteChange2(AF_UNSPEC, Some(route_changed), null(), false, &mut handle)
-        })?;
-        handles.push(handle);
-        // SAFETY: as above.
-        check(unsafe {
-            NotifyUnicastIpAddressChange(
-                AF_UNSPEC,
-                Some(address_changed),
-                null(),
-                false,
-                &mut handle,
-            )
-        })?;
-        handles.push(handle);
-        Ok(())
-    }
-
-    pub(super) fn start() -> io::Result<()> {
-        let mut handles = Vec::with_capacity(3);
-        let registered = register(&mut handles);
-        if registered.is_err() {
-            for handle in handles {
-                // SAFETY: each handle came from a registration above and is cancelled once.
-                unsafe { CancelMibChangeNotify2(handle) };
-            }
-        }
-        registered
-    }
-
-    #[cfg(test)]
-    mod tests {
-        use super::*;
-
-        #[test]
-        fn every_callback_moves_the_epoch() {
-            let calls: [fn(); 3] = [
-                // SAFETY: no callback reads its arguments.
-                || unsafe { interface_changed(null(), null(), 0) },
-                // SAFETY: as above.
-                || unsafe { route_changed(null(), null(), 0) },
-                // SAFETY: as above.
-                || unsafe { address_changed(null(), null(), 0) },
-            ];
-            for call in calls {
-                let before = EPOCH.load(Ordering::Acquire);
-                call();
-                assert!(EPOCH.load(Ordering::Acquire) > before);
-            }
-        }
-    }
+    std::mem::forget(super::NetworkChanges::watch(changed)?.with_addresses()?);
+    Ok(())
 }

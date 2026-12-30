@@ -258,7 +258,6 @@ impl State {
     /// - `frame`: the received RST_STREAM frame.
     /// - `queued`: true if this stream has frames in the pending send queue.
     pub fn recv_reset(&mut self, frame: frame::Reset, queued: bool) {
-        let recv_end_stream = self.is_recv_end_stream();
         match self.inner {
             // If the stream is already in a `Closed` state, do nothing,
             // provided that there are no frames still in the send queue.
@@ -285,12 +284,7 @@ impl State {
                     queued
                 );
                 let error = Error::remote_reset(frame.stream_id(), frame.reason());
-                // Preserve the received EOS while retaining the reset for the send half.
-                self.inner = Closed(if recv_end_stream {
-                    Cause::ErrorAfterEndStream(error)
-                } else {
-                    Cause::Error(error)
-                });
+                self.close_with(error);
             }
         }
     }
@@ -301,9 +295,19 @@ impl State {
             Closed(..) => {}
             _ => {
                 tracing::trace!("handle_error; err={:?}", err);
-                self.inner = Closed(Cause::Error(err.clone()));
+                self.close_with(err.clone());
             }
         }
+    }
+
+    // Concord: preserves the received EOS while retaining the error for the send half, for a
+    // lost connection as upstream does for a reset.
+    fn close_with(&mut self, error: Error) {
+        self.inner = Closed(if self.is_recv_end_stream() {
+            Cause::ErrorAfterEndStream(error)
+        } else {
+            Cause::Error(error)
+        });
     }
 
     pub fn recv_eof(&mut self) {
@@ -311,13 +315,13 @@ impl State {
             Closed(..) => {}
             ref state => {
                 tracing::trace!("recv_eof; state={:?}", state);
-                self.inner = Closed(Cause::Error(
+                self.close_with(
                     io::Error::new(
                         io::ErrorKind::BrokenPipe,
                         "stream closed because of a broken pipe",
                     )
                     .into(),
-                ));
+                );
             }
         }
     }
@@ -518,5 +522,24 @@ mod tests {
             state.ensure_reason(PollReset::Streaming).unwrap(),
             Some(Reason::NO_ERROR)
         );
+    }
+
+    #[test]
+    fn a_lost_connection_preserves_received_end_stream() {
+        let mut headers =
+            frame::Headers::new(StreamId::from(1), Default::default(), HeaderMap::new());
+        headers.set_end_stream();
+        let losses: [fn(&mut State); 2] = [State::recv_eof, |state| {
+            state.handle_error(&Error::from(io::Error::from(
+                io::ErrorKind::ConnectionReset,
+            )))
+        }];
+        for lose in losses {
+            let mut state = State::default();
+            state.recv_open(&headers).unwrap();
+            lose(&mut state);
+            assert_eq!(state.ensure_recv_open().unwrap(), false);
+            assert!(state.ensure_reason(PollReset::Streaming).is_err());
+        }
     }
 }

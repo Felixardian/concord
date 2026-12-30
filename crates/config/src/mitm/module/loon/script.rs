@@ -5,7 +5,7 @@ use serde_json::{Map, Value};
 
 use super::lexer::{Part, Token};
 use super::{Cursor, Refusal, Scope, condition, unreadable};
-use crate::mitm::script::EVENT_NETWORK_CHANGED;
+use crate::mitm::script::{EVENT_NETWORK_CHANGED, is_timeout};
 use crate::mitm::{HeadConditionsDef, ScriptBodyMode, ScriptDef, ScriptKind};
 
 /// `None` when the line's arguments turn it off.
@@ -200,7 +200,7 @@ fn timeout(scope: &Scope<'_>, value: &Token) -> Result<Option<f64>, Refusal> {
         _ => None,
     };
     seconds
-        .filter(|seconds| *seconds > 0.0 && seconds.is_finite())
+        .filter(is_timeout)
         .map(Some)
         .ok_or_else(|| unreadable("timeout is a positive number of seconds"))
 }

@@ -80,6 +80,9 @@ dto! {
         /// only opens and closes, each close still with its final totals.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pub counters: Option<bool>,
+        /// List only this many in the snapshot, the newest. Absent lists every one.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub limit: Option<u32>,
         #[serde(flatten)]
         pub watch: WatchOptions,
     }
@@ -206,6 +209,10 @@ dto! {
 
     pub struct ConnectionSnapshot {
         pub connections: Vec<ConnectionInfo>,
+        /// How many older open connections the `limit` left out. The deltas never have them in
+        /// `opened`, only in `counters` and `closed`, by an id the client was not given.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub more: Option<u32>,
     }
 
     pub struct ConnectionCounter {
@@ -417,6 +424,15 @@ dto! {
         /// nothing is known. Absent leaves the last report in force.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pub network: Option<NetworkIdentityParams>,
+        /// The name of the default network's interface, empty when there is none. Only an Android or
+        /// HarmonyOS host gives it. The joined networks take its presence for a change of link, also
+        /// without `interfaceChanged`; the name itself is not read.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub default_interface: Option<String>,
+        /// The IPv4 address of the default network's router, empty when there is none. Only an
+        /// Android or HarmonyOS host gives it: a Tailscale node asks that router to map its port.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub gateway: Option<String>,
     }
 
     /// The device's current default network, as the host knows it. Every
@@ -600,9 +616,8 @@ pub enum CoreEvent {
     },
 }
 
-/// One entry of `delay.run`: a result for each proxy, then `done`.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
-#[serde(tag = "type", rename_all = "camelCase")]
+/// A result for each proxy tested, then `Done`.
+#[derive(Clone, Debug, PartialEq)]
 pub enum DelayRunEvent {
     Result {
         name: String,

@@ -6,18 +6,18 @@ use std::time::{Duration, Instant};
 
 use concord_common::scripts::{DnsScriptAnswer, ScriptHooks};
 use concord_common::sync::lock;
-use concord_common::{Address, Initiator, IpVersion, LookupIps};
+use concord_common::{Initiator, IpVersion, LookupIps};
 use hickory_proto::op::{Message, ResponseCode};
 use hickory_proto::rr::RecordType;
 use tokio::sync::OnceCell;
 
 use crate::client::ClientRef;
-use crate::dialer::{Connector, Cx, Via};
+use crate::dialer::Cx;
 use crate::engine::Resolver;
 use crate::lru::LruCache;
 use crate::msg;
-use crate::plain::{PlainClient, Transport};
 use crate::resolver::batch_exchange;
+use crate::system::udp_client;
 
 const SCRIPT_CACHE_SIZE: usize = 4096;
 
@@ -36,8 +36,14 @@ struct RunningSlot {
     waiters: usize,
 }
 
-struct Kept {
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Era {
     generation: u64,
+    resets: u64,
+}
+
+struct Kept {
+    era: Era,
     running: HashMap<(Arc<str>, String), RunningSlot>,
     answers: LruCache<(Arc<str>, String), (DnsScriptAnswer, Instant)>,
     replies: LruCache<(Arc<str>, String, RecordType), (Message, Instant)>,
@@ -46,7 +52,10 @@ struct Kept {
 impl Kept {
     fn new(generation: u64) -> Self {
         Kept {
-            generation,
+            era: Era {
+                generation,
+                resets: 0,
+            },
             running: HashMap::new(),
             answers: LruCache::new(SCRIPT_CACHE_SIZE),
             replies: LruCache::new(SCRIPT_CACHE_SIZE),
@@ -55,9 +64,14 @@ impl Kept {
 
     /// Forgets everything once the scripts are no longer `generation`.
     fn follow(&mut self, generation: u64) {
-        if self.generation != generation {
+        if self.era.generation != generation {
             *self = Kept::new(generation);
         }
+    }
+
+    fn forget_running(&mut self) {
+        self.era.resets += 1;
+        self.running.clear();
     }
 
     fn finish_running(
@@ -121,8 +135,21 @@ impl ScriptAnswers {
         }
     }
 
-    pub(crate) fn generation(&self) -> u64 {
-        self.hooks.generation()
+    pub(crate) fn era(&self) -> Era {
+        let mut kept = lock(&self.kept);
+        kept.follow(self.hooks.generation());
+        kept.era
+    }
+
+    pub(crate) fn clear(&self) {
+        let mut kept = lock(&self.kept);
+        kept.forget_running();
+        kept.answers.clear();
+        kept.replies.clear();
+    }
+
+    pub(crate) fn forget_running(&self) {
+        lock(&self.kept).forget_running();
     }
 
     #[cfg(test)]
@@ -161,14 +188,8 @@ impl ScriptAnswers {
     }
 
     /// Keeps `reply` to a question about `domain` from `script`'s servers, unless it is an
-    /// error, has no record with a TTL to keep it by, or the scripts changed since `generation`.
-    pub(crate) fn keep_reply(
-        &self,
-        script: &Arc<str>,
-        domain: &str,
-        generation: u64,
-        reply: &Message,
-    ) {
+    /// error, has no record with a TTL to keep it by, or `era` is over.
+    pub(crate) fn keep_reply(&self, script: &Arc<str>, domain: &str, era: Era, reply: &Message) {
         let Some(qtype) = reply.queries.first().map(|query| query.query_type) else {
             return;
         };
@@ -178,7 +199,7 @@ impl ScriptAnswers {
         }
         let mut kept = lock(&self.kept);
         kept.follow(self.hooks.generation());
-        if kept.generation != generation {
+        if kept.era != era {
             return;
         }
         let until = Instant::now() + Duration::from_secs(u64::from(ttl));
@@ -245,33 +266,33 @@ impl Resolver {
         let wanted: &[RecordType] = match version {
             IpVersion::Ipv4 => &BOTH[..1],
             IpVersion::Ipv6 => &BOTH[1..],
-            _ => &BOTH,
+            _ if self.dial.ipv6() => &BOTH,
+            _ => &BOTH[..1],
         };
         let kept: Option<Vec<Message>> = wanted
             .iter()
             .map(|qtype| self.scripts.kept_reply(script, host, *qtype))
             .collect();
-        let generation = self.scripts.generation();
+        let era = self.scripts.era();
         let ips = match kept {
             Some(replies) => replies.iter().flat_map(msg::answer_ips).collect(),
             None => match self.scripts.answer(script, host).await {
                 DnsScriptAnswer::Addresses { ips, .. } => ips,
                 DnsScriptAnswer::Servers(servers) => {
-                    let mut ips = Vec::new();
-                    for qtype in BOTH {
-                        let Some(query) = msg::build_query(host, qtype) else {
-                            continue;
-                        };
-                        let asked = self
-                            .ask_script_servers(
-                                script, host, generation, &servers, &query, initiator,
-                            )
-                            .await;
-                        if let Ok(answer) = asked {
-                            ips.extend(msg::answer_ips(&answer));
+                    let servers = servers.as_slice();
+                    let ask = |qtype| async move {
+                        if !wanted.contains(&qtype) {
+                            return Vec::new();
                         }
-                    }
-                    ips
+                        let Some(query) = msg::build_query(host, qtype) else {
+                            return Vec::new();
+                        };
+                        self.ask_script_servers(script, host, era, servers, &query, initiator)
+                            .await
+                            .map_or_else(|_| Vec::new(), |answer| msg::answer_ips(&answer))
+                    };
+                    let (v4, v6) = tokio::join!(ask(RecordType::A), ask(RecordType::AAAA));
+                    [v4, v6].concat()
                 }
                 DnsScriptAnswer::Resolve => return Ok(None),
             },
@@ -286,19 +307,17 @@ impl Resolver {
         })
     }
 
-    /// As [Resolver::ask_servers] for the servers `script` named for `host` under the scripts
-    /// of `generation`, keeping the reply for [ScriptAnswers::kept_reply].
     pub(crate) async fn ask_script_servers(
         &self,
         script: &Arc<str>,
         host: &str,
-        generation: u64,
+        era: Era,
         servers: &[SocketAddr],
         req: &Message,
         initiator: Initiator,
     ) -> io::Result<Message> {
         let reply = self.ask_servers(servers, req, initiator).await?;
-        self.scripts.keep_reply(script, host, generation, &reply);
+        self.scripts.keep_reply(script, host, era, &reply);
         Ok(reply)
     }
 
@@ -311,14 +330,7 @@ impl Resolver {
     ) -> io::Result<Message> {
         let clients: Vec<ClientRef> = servers
             .iter()
-            .map(|server| {
-                let connector = Connector::new(self.dial.clone(), Via::Direct, None);
-                Arc::new(PlainClient::new(
-                    Transport::Udp,
-                    Address::Socket(*server),
-                    Arc::new(connector),
-                )) as ClientRef
-            })
+            .map(|server| udp_client(&self.dial, *server))
             .collect();
         Ok(batch_exchange(&clients, req, Cx::new(initiator)).await?.msg)
     }

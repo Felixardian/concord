@@ -8,10 +8,8 @@ use super::server_hello::ServerHelloMsg;
 use crate::error::invalid_data;
 use crate::tls13::finish::FinishedDue;
 use crate::tls13::flight::ServerFlight;
-use crate::tls13::schedule::{CT_APPLICATION_DATA, CT_CHANGE_CIPHER_SPEC, CT_HANDSHAKE, Suite};
+use crate::tls13::schedule::{CHANGE_CIPHER_SPEC, CT_APPLICATION_DATA, CT_HANDSHAKE, Suite};
 use crate::tls13::share::server_share;
-
-const CHANGE_CIPHER_SPEC: [u8; 6] = [CT_CHANGE_CIPHER_SPEC, 3, 3, 0, 1, 1];
 
 /// What the server writes in `dest`'s place: `realityServerHandshakeStateTLS13.handshake`
 /// (`reality.go:217-310`), each record padded to the length of `dest`'s

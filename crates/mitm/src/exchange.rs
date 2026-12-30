@@ -1,5 +1,6 @@
 use std::borrow::Cow;
 use std::io;
+use std::ops::ControlFlow;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -65,19 +66,24 @@ pub(crate) struct Answer {
     pub body: Bytes,
 }
 
+pub(crate) enum Verdict {
+    Send,
+    Answer(Answer),
+    Abort,
+}
+
+type LocalAnswer = (StatusCode, HeaderMap, LocalBody);
+
 /// One exchange as it passes the rules.
 pub(crate) struct Target {
     /// As the client asked, whatever the rules make of the request that is sent.
     pub method: Method,
     pub url: TargetUrl,
-    pub rewritten: bool,
     /// An upgrade, a WebSocket, which HTTP/2 cannot carry upstream.
     pub http1: bool,
     /// The version the client spoke, as a head's first line writes it.
     pub version: &'static str,
     pub id: String,
-    pub answer: Option<Answer>,
-    pub abort: bool,
     /// Set once a request body a rewrite limits proves longer than the limit.
     pub over_limit: Option<Arc<AtomicBool>>,
     pub cap: Cap,
@@ -397,6 +403,7 @@ impl Session {
         let request = UpstreamRequest {
             flow: flow.clone(),
             hold: false,
+            retry: false,
             http: Some(http.clone()),
         };
         let route = match dialer.route(&request).await {
@@ -456,34 +463,36 @@ impl Session {
         out: &mut OutRequest,
         target: &mut Target,
         scan: &mut RequestScan,
-    ) -> Option<(StatusCode, HeaderMap, LocalBody)> {
+    ) -> Option<LocalAnswer> {
         if self.rewrite_request_headers(out, target, scan) {
             *scan = self.core.config.rules.scan_request(&out.url.raw);
             target.url = out.url.clone();
         }
-        let answer = if scan.url_rewrites.is_empty() && scan.map_locals.is_empty() {
-            None
-        } else {
-            let version = target.version;
-            let head = || request_text(out, version);
-            self.answer_locally(&Heads::new(Some(&head), None), target, scan)
-        };
-        if answer.is_none() && target.rewritten {
-            out.url = target.url.clone();
-            out.host = None;
+        if scan.url_rewrites.is_empty() && scan.map_locals.is_empty() {
+            return None;
         }
-        answer
+        let version = target.version;
+        let head = || request_text(out, version);
+        match self.answer_locally(&Heads::new(Some(&head), None), target, scan) {
+            ControlFlow::Break(answer) => return Some(answer),
+            ControlFlow::Continue(false) => {}
+            ControlFlow::Continue(true) => {
+                out.url = target.url.clone();
+                out.host = None;
+            }
+        }
+        None
     }
 
-    /// The answer a URL rewrite or Map Local gives in place of the server's, or `None` when
-    /// the request goes on, perhaps to the URL a rewrite moved it to.
+    /// Continues with whether a rewrite moved the request to another URL.
     fn answer_locally(
         &self,
         heads: &Heads<'_>,
         target: &mut Target,
         scan: &mut RequestScan,
-    ) -> Option<(StatusCode, HeaderMap, LocalBody)> {
+    ) -> ControlFlow<LocalAnswer, bool> {
         let rules = &self.core.config.rules;
+        let mut moved = false;
         if let Some((rule, replaced)) = rules.rewrite_url_from(scan, &target.url.raw, heads) {
             match rule.action {
                 UrlAction::Redirect302 | UrlAction::Redirect307 => {
@@ -513,7 +522,7 @@ impl Session {
                     } else {
                         StatusCode::FOUND
                     };
-                    return Some((status, headers, LocalBody::Bytes(Bytes::new())));
+                    return ControlFlow::Break((status, headers, LocalBody::Bytes(Bytes::new())));
                 }
                 UrlAction::Header => match TargetUrl::parse_http(&replaced) {
                     Some(rewritten) => {
@@ -525,7 +534,7 @@ impl Session {
                         );
                         tracing::info!("[MITM] rewrite {} --> {}", target.url.raw, rewritten.raw);
                         target.url = rewritten;
-                        target.rewritten = true;
+                        moved = true;
                         *scan = rules.scan_request(&target.url.raw);
                     }
                     None => tracing::warn!(
@@ -540,15 +549,17 @@ impl Session {
                     self.answered(target, AnsweredBy::Reject, RULE_URL_REWRITE, rule.source());
                     tracing::info!("[MITM] {} {}", action.name(), target.url.raw);
                     let (status, headers, data) = reject_response(action);
-                    return Some((status, headers, LocalBody::Bytes(data.into())));
+                    return ControlFlow::Break((status, headers, LocalBody::Bytes(data.into())));
                 }
             }
         }
-        let rule = rules.map_local_from(scan, &target.url.raw, heads)?;
+        let Some(rule) = rules.map_local_from(scan, &target.url.raw, heads) else {
+            return ControlFlow::Continue(moved);
+        };
         target.cap.note("map-local", "", "", rule.module.as_deref());
         self.answered(target, AnsweredBy::MapLocal, RULE_MAP_LOCAL, rule.source());
         tracing::info!("[MITM] map local {}", target.url.raw);
-        Some((rule.status, rule.header.clone(), rule.body.clone()))
+        ControlFlow::Break((rule.status, rule.header.clone(), rule.body.clone()))
     }
 
     pub(crate) async fn handle(
@@ -588,12 +599,9 @@ impl Session {
         let mut target = Target {
             method: parts.method.clone(),
             url,
-            rewritten: false,
             http1: upgrading,
             version: version_text(parts.version),
             id: String::new(),
-            answer: None,
-            abort: false,
             over_limit: None,
             cap: cap.clone(),
         };
@@ -619,11 +627,13 @@ impl Session {
             .await);
         }
         tracing::debug!("[MITM] {} {}", out.method, target.url.host);
-        let resp_plan = self.rewrite_request(&mut out, &mut target, &scan).await;
-        if target.abort || target.past_limit() {
-            return Err(aborted(&cap, "aborted while rewriting the request"));
-        }
-        let (response, upgrades) = if let Some(answer) = target.answer.take() {
+        let (verdict, resp_plan) = self.rewrite_request(&mut out, &mut target, &scan).await;
+        let answer = match verdict {
+            Verdict::Send if !target.past_limit() => None,
+            Verdict::Answer(answer) if !target.past_limit() => Some(answer),
+            _ => return Err(aborted(&cap, "aborted while rewriting the request")),
+        };
+        let (response, upgrades) = if let Some(answer) = answer {
             drop(out);
             let carried =
                 has_response_body(&parts.method, answer.status).then(|| full(answer.body));

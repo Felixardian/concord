@@ -106,18 +106,6 @@ fn expression(text: &str) -> Option<(&str, &str)> {
     (!expression.is_empty()).then_some((expression, rest))
 }
 
-/// Without one pair of surrounding double or single quotes.
-pub(super) fn unquote(text: &str) -> &str {
-    for mark in ['"', '\''] {
-        if text.len() >= 2
-            && let Some(inner) = text.strip_prefix(mark).and_then(|t| t.strip_suffix(mark))
-        {
-            return inner;
-        }
-    }
-    text
-}
-
 /// `text` split on the commas outside double quotes, each part trimmed; empty parts are kept.
 pub(super) fn split_commas(text: &str) -> Vec<&str> {
     let mut parts = Vec::new();

@@ -1,4 +1,4 @@
-//! `xtask module-corpus`: downloads the modules the `remote.json` of the private corpus that
+//! `xtask module-corpus`: downloads the modules the `remote.json` of the corpus that
 //! `CONCORD_MODULE_CORPUS` names lists into that directory, and keeps each only when its SHA-256
 //! matches.
 

@@ -1,10 +1,11 @@
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::future::{Future, poll_fn};
 use std::io;
 use std::net::SocketAddr;
+use std::ops::Range;
 use std::pin::Pin;
 use std::sync::{Mutex, OnceLock};
-use std::task::{Context, Poll};
+use std::task::{Context, Poll, ready};
 
 /// Boxed future returned by async send / write-back overrides.
 pub type SendFuture<'a> = Pin<Box<dyn Future<Output = io::Result<()>> + Send + 'a>>;
@@ -18,7 +19,7 @@ const SLAB_LIMIT: usize = 64;
 
 /// Tokio worker threads, read once from the runtime that first returns a buffer. Each worker
 /// can release a full batch, so the shared overflow holds one batch per worker.
-pub(crate) fn workers() -> usize {
+pub fn workers() -> usize {
     static WORKERS: OnceLock<usize> = OnceLock::new();
     match WORKERS.get() {
         Some(workers) => *workers,
@@ -77,8 +78,9 @@ pub struct PacketBuf {
 
 impl PacketBuf {
     pub const CAPACITY: usize = u16::MAX as usize + Self::DEFAULT_HEADROOM;
-    /// The longest header a protocol writes in front of a datagram: a Shadowsocks 2022 UDP
-    /// header to a 255-byte domain (`proxy::ss::udp`, 24 + 16 + 11 + 259 + 32).
+    /// The longest header a protocol writes in front of a datagram: a Shadowsocks 2022 UDP header
+    /// to a 255-byte domain without padding or identity headers (`proxy::ss::udp`,
+    /// 24 + 16 + 11 + 259 + 32).
     pub const DEFAULT_HEADROOM: usize = 342;
 
     pub fn take() -> Self {
@@ -92,6 +94,13 @@ impl PacketBuf {
             start,
             end: start,
         }
+    }
+
+    /// `with_headroom` for a payload of `len`. One too long for that much gets less, down to the
+    /// default, so that it still fits with a tail behind it.
+    pub fn with_headroom_for(headroom: usize, len: usize) -> Self {
+        let most = (Self::CAPACITY - Self::DEFAULT_HEADROOM).saturating_sub(len);
+        Self::with_headroom(headroom.min(most.max(Self::DEFAULT_HEADROOM)))
     }
 
     pub fn shared_bytes() -> Option<u64> {
@@ -238,6 +247,9 @@ impl<T> From<T> for UdpTarget<T> {
     }
 }
 
+pub type Take<'a> =
+    dyn FnMut(&mut Context<'_>, UdpPayload<'_>, Address) -> Result<(), Address> + 'a;
+
 /// Synchronous poll methods produce no future, so a session costs nothing per packet.
 pub trait PacketSession: Send + Sync {
     /// One attempt to send `pkt`. A call that returns `Ready` may rewrite `pkt` in place and
@@ -274,7 +286,49 @@ pub trait PacketSession: Send + Sync {
         self.poll_send_with(cx, ticket, pkt, &Address::Socket(target.addr))
     }
 
+    /// [`poll_send_with`](Self::poll_send_with) for a payload the caller keeps. After `Pending`
+    /// the caller passes the same `payload` and `copy` again.
+    fn poll_send_slice(
+        &self,
+        cx: &mut Context<'_>,
+        ticket: Option<&mut Ticket>,
+        copy: &mut Option<PacketBuf>,
+        payload: &[u8],
+        dst: &Address,
+    ) -> Poll<io::Result<()>> {
+        let pkt = copy.get_or_insert_with(|| {
+            let mut pkt = PacketBuf::with_headroom(self.headroom());
+            pkt.extend_from_slice(payload);
+            pkt
+        });
+        self.poll_send_with(cx, ticket, pkt, dst)
+    }
+
+    fn poll_target_slice(
+        &self,
+        cx: &mut Context<'_>,
+        ticket: Option<&mut Ticket>,
+        copy: &mut Option<PacketBuf>,
+        payload: &[u8],
+        target: UdpTarget,
+    ) -> Poll<io::Result<()>> {
+        if target.exit {
+            return self.poll_send_slice(cx, ticket, copy, payload, &Address::Socket(target.addr));
+        }
+        let pkt = copy.get_or_insert_with(|| PacketBuf::from_slice(payload));
+        self.poll_target_with(cx, ticket, pkt, target)
+    }
+
     fn poll_recv(&self, cx: &mut Context<'_>, buf: &mut PacketBuf) -> Poll<io::Result<Address>>;
+
+    /// A borrowed datagram `take` refuses stays here to be lent again; `take` arranges the wake.
+    fn poll_lend(&self, cx: &mut Context<'_>, take: &mut Take<'_>) -> Poll<io::Result<()>> {
+        let mut buf = PacketBuf::take();
+        let from = ready!(self.poll_recv(cx, &mut buf))?;
+        let taken = take(cx, UdpPayload::Owned(buf), from);
+        debug_assert!(taken.is_ok(), "an owned datagram was refused");
+        Poll::Ready(Ok(()))
+    }
 
     fn headroom(&self) -> usize {
         0
@@ -297,6 +351,21 @@ pub trait PacketSession: Send + Sync {
         &self,
         _cx: &mut Context<'_>,
         _batch: &[Datagram<'_>],
+    ) -> Poll<io::Result<usize>> {
+        Poll::Ready(Err(io::Error::from(io::ErrorKind::Unsupported)))
+    }
+
+    /// Front room, fixed for a session, for a batch that goes to `poll_send_in_place` and not
+    /// `poll_send_batch`, as [`PacketBuf::with_headroom_for`] gives it.
+    fn batch_room(&self) -> Option<usize> {
+        None
+    }
+
+    /// After `Pending` each datagram is the payload again, or stays `framed` when it is lost.
+    fn poll_send_in_place(
+        &self,
+        _cx: &mut Context<'_>,
+        _batch: &mut [HeldDatagram],
     ) -> Poll<io::Result<usize>> {
         Poll::Ready(Err(io::Error::from(io::ErrorKind::Unsupported)))
     }
@@ -348,13 +417,32 @@ impl<T: PacketSession + ?Sized> PacketSessionExt for T {}
 /// reader gives away. The handler copies a borrowed one only if it keeps it.
 pub enum UdpPayload<'a> {
     Borrowed(&'a [u8]),
+    Round(RoundPayload<'a>),
     Owned(PacketBuf),
+}
+
+pub struct RoundPayload<'a> {
+    bytes: &'a [u8],
+    start: usize,
+    kept: &'a Cell<bool>,
+}
+
+impl<'a> RoundPayload<'a> {
+    pub fn new(bytes: &'a [u8], start: usize, kept: &'a Cell<bool>) -> Self {
+        RoundPayload { bytes, start, kept }
+    }
+
+    pub fn keep(&self) -> Range<usize> {
+        self.kept.set(true);
+        self.start..self.start + self.bytes.len()
+    }
 }
 
 impl UdpPayload<'_> {
     pub fn as_slice(&self) -> &[u8] {
         match self {
             UdpPayload::Borrowed(bytes) => bytes,
+            UdpPayload::Round(payload) => payload.bytes,
             UdpPayload::Owned(packet) => packet.as_slice(),
         }
     }
@@ -369,8 +457,8 @@ impl UdpPayload<'_> {
 
     pub fn into_packet(self) -> PacketBuf {
         match self {
-            UdpPayload::Borrowed(bytes) => PacketBuf::from_slice(bytes),
             UdpPayload::Owned(packet) => packet,
+            borrowed => PacketBuf::from_slice(borrowed.as_slice()),
         }
     }
 }
@@ -379,6 +467,13 @@ impl UdpPayload<'_> {
 pub struct Datagram<'a> {
     pub payload: &'a [u8],
     pub dst: SocketAddr,
+}
+
+pub struct HeldDatagram {
+    pub packet: PacketBuf,
+    pub payload_len: usize,
+    pub dst: SocketAddr,
+    pub framed: bool,
 }
 
 /// Room for one datagram of any size.
@@ -421,6 +516,10 @@ impl Default for RecvBatch {
 }
 
 impl RecvBatch {
+    pub fn want(&self) -> usize {
+        self.want.min(self.cap)
+    }
+
     /// Empties the batch and returns the slots the next receive may fill, `RECV_SLOT`
     /// bytes each.
     pub fn prepare(&mut self) -> &mut [u8] {
@@ -430,7 +529,7 @@ impl RecvBatch {
             self.slots = vec![0u8; RECV_MAX * RECV_SLOT].into_boxed_slice();
         }
         self.filled = 0;
-        self.prepared = self.want.min(self.cap);
+        self.prepared = self.want();
         self.slots
             .get_mut(..self.prepared * RECV_SLOT)
             .unwrap_or_default()
@@ -497,6 +596,21 @@ impl RecvBatch {
         }
     }
 
+    /// For datagrams whose first `head` bytes went to buffers of the caller's: the buffer's
+    /// index, the whole length, the bytes past `head`, and the source.
+    pub fn split_iter(
+        &self,
+        head: usize,
+    ) -> impl Iterator<Item = (usize, usize, &[u8], &Address)> + '_ {
+        (0..self.filled).filter_map(move |index| {
+            let from = self.from.get(index)?.as_ref()?;
+            let len = *self.lens.get(index)?;
+            let start = index * RECV_SLOT;
+            let rest = self.slots.get(start..start + len.saturating_sub(head))?;
+            Some((index, len, rest, from))
+        })
+    }
+
     pub fn iter(&self) -> impl Iterator<Item = (&[u8], &Address)> + '_ {
         (0..self.filled).filter_map(|index| {
             let from = self.from.get(index)?.as_ref()?;
@@ -523,6 +637,37 @@ pub async fn send_packet(
     session.send(pkt, dst).await
 }
 
+/// [`send_packet`] for a payload the caller keeps, which the session copies where it frames it.
+pub async fn send_slice(
+    session: &dyn PacketSession,
+    payload: &[u8],
+    dst: &Address,
+) -> io::Result<()> {
+    let (mut ticket, mut copy) = (Ticket::default(), None);
+    let first = {
+        let mut cx = Context::from_waker(std::task::Waker::noop());
+        session.poll_send_slice(&mut cx, None, &mut copy, payload, dst)
+    };
+    if let Poll::Ready(sent) = first {
+        return sent;
+    }
+    poll_fn(|cx| session.poll_send_slice(cx, Some(&mut ticket), &mut copy, payload, dst)).await
+}
+
+pub fn poll_recv_lent(
+    session: &impl PacketSession,
+    cx: &mut Context<'_>,
+    buf: &mut PacketBuf,
+) -> Poll<io::Result<Address>> {
+    let mut source = None;
+    ready!(session.poll_lend(cx, &mut |_, payload, from| {
+        buf.extend_from_slice(payload.as_slice());
+        source = Some(from);
+        Ok(())
+    }))?;
+    Poll::Ready(source.ok_or_else(|| io::Error::other("the session lent no datagram")))
+}
+
 /// The buffer is taken only for each poll, so an idle session holds none.
 pub async fn recv_packet(session: &dyn PacketSession) -> io::Result<(PacketBuf, Address)> {
     poll_fn(|cx| {
@@ -539,6 +684,48 @@ pub async fn recv_packet(session: &dyn PacketSession) -> io::Result<(PacketBuf, 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[derive(Default)]
+    struct Second(Mutex<Vec<(usize, Vec<u8>)>>);
+
+    impl PacketSession for Second {
+        fn poll_send_with(
+            &self,
+            _cx: &mut Context<'_>,
+            _ticket: Option<&mut Ticket>,
+            pkt: &mut PacketBuf,
+            _dst: &Address,
+        ) -> Poll<io::Result<()>> {
+            let mut seen = lock(&self.0);
+            seen.push((pkt.as_slice().as_ptr().addr(), pkt.as_slice().to_vec()));
+            if seen.len() < 2 {
+                return Poll::Pending;
+            }
+            Poll::Ready(Ok(()))
+        }
+
+        fn poll_recv(
+            &self,
+            _cx: &mut Context<'_>,
+            _buf: &mut PacketBuf,
+        ) -> Poll<io::Result<Address>> {
+            Poll::Pending
+        }
+    }
+
+    #[test]
+    fn a_slice_that_waits_is_copied_once() {
+        let session = Second::default();
+        let dst = Address::new("203.0.113.9", 53);
+        let cx = &mut Context::from_waker(std::task::Waker::noop());
+        let mut copy = None;
+        let mut send = || session.poll_send_slice(cx, None, &mut copy, b"reply", &dst);
+        assert!(send().is_pending());
+        assert!(matches!(send(), Poll::Ready(Ok(()))));
+        let seen = lock(&session.0);
+        assert_eq!(seen[0], seen[1]);
+        assert_eq!(seen[0].1, b"reply");
+    }
 
     #[test]
     fn storage_past_a_full_slab_reaches_a_shared_pool_a_holder_poisoned() {

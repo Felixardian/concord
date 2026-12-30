@@ -5,7 +5,7 @@ use std::sync::Arc;
 use std::task::{Context, Poll, ready};
 
 use concord_common::stream_buffer::{self, BufferRequirements, OwnedDrain, StreamBuffer};
-use concord_common::{BoxRead, BoxStream, BoxWrite, Stream};
+use concord_common::{BoxRead, BoxStream, BoxWrite, PacketBuf, Stream};
 use concord_transport::Outgoing;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
@@ -101,7 +101,7 @@ fn body_stage(decoder: BodyDecoder) -> ReadStage {
 
 #[derive(Default)]
 struct ReadBufState {
-    buf: Vec<u8>,
+    buf: StreamBuffer,
     start: usize,
     end: usize,
     deciphered: usize,
@@ -112,7 +112,7 @@ struct ReadBufState {
 
 impl ReadBufState {
     fn slice_mut(&mut self, range: Range<usize>) -> io::Result<&mut [u8]> {
-        self.buf.get_mut(range).ok_or_else(eof)
+        self.buf.as_mut_slice().get_mut(range).ok_or_else(eof)
     }
 
     fn release(&mut self) {
@@ -155,20 +155,27 @@ impl ReadBufState {
         while self.end - self.start < need {
             if self.buf.len() - self.end < need - (self.end - self.start) {
                 if self.start > 0 {
-                    self.buf.copy_within(self.start..self.end, 0);
+                    self.buf.as_mut_slice().copy_within(self.start..self.end, 0);
                     self.end -= self.start;
                     self.deciphered = self.deciphered.saturating_sub(self.start);
                     self.start = 0;
                 }
                 let wanted = (self.start + need).max(MIN_BUFFER);
                 if self.buf.len() < wanted {
-                    self.buf.resize(wanted, 0);
+                    let mut grown = StreamBuffer::stale(wanted);
+                    let (held, _) = grown.as_mut_slice().split_at_mut(self.buf.len());
+                    held.copy_from_slice(self.buf.as_slice());
+                    self.buf = grown;
                 }
             }
-            let tail = self.buf.get_mut(self.end..).unwrap_or_default();
-            let mut read = ReadBuf::new(tail);
-            ready!(Pin::new(&mut *io).poll_read(cx, &mut read))?;
+            let tail = self.buf.as_mut_slice().get_mut(self.end..);
+            let mut read = ReadBuf::new(tail.unwrap_or_default());
+            let polled = Pin::new(&mut *io).poll_read(cx, &mut read);
             let n = read.filled().len();
+            if polled.is_pending() && self.end == 0 {
+                self.buf = StreamBuffer::default();
+            }
+            ready!(polled)?;
             if n == 0 {
                 if matches!(eof_policy, EofPolicy::Clean) && self.end == self.start {
                     return Poll::Ready(Ok(false));
@@ -180,7 +187,7 @@ impl ReadBufState {
         let upto = self.start + need;
         if let Some(cfb) = self.cfb.as_mut()
             && self.deciphered < upto
-            && let Some(region) = self.buf.get_mut(self.deciphered..upto)
+            && let Some(region) = self.buf.as_mut_slice().get_mut(self.deciphered..upto)
         {
             cfb.decrypt(region)?;
             self.deciphered = upto;
@@ -201,6 +208,7 @@ impl ReadBufState {
         ready!(self.poll_fill_exact(cx, io, 4))?;
         let command_len = self
             .buf
+            .as_slice()
             .get(self.start..self.start + 4)
             .and_then(|head| head.first_chunk::<4>().copied())
             .ok_or_else(eof)?;
@@ -271,11 +279,13 @@ impl Reader {
     }
 
     /// The next chunk's plaintext as a range of `self.io_buf.buf`, or `None` at the end.
+    /// The range is empty when `out` had room for the whole chunk, which is then in `out`.
     fn poll_chunk<S: AsyncRead + Unpin>(
         &mut self,
         cx: &mut Context<'_>,
         io: &mut S,
         request: &Request,
+        out: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<Option<Range<usize>>>> {
         self.io_buf.release();
         loop {
@@ -303,7 +313,11 @@ impl Reader {
                         ready!(self.io_buf.poll_fill_exact(cx, io, total))?;
                         let begin = self.io_buf.start + head;
                         let region = self.io_buf.slice_mut(begin..begin + sealed)?;
-                        let chunk = decoder.open(region)?;
+                        let chunk = if decoder.open_to(region, out)? {
+                            Chunk::Data(0..0)
+                        } else {
+                            decoder.open(region)?
+                        };
                         self.io_buf.pending = total;
                         match chunk {
                             Chunk::Data(range) => {
@@ -333,7 +347,12 @@ impl Reader {
     ) -> Poll<io::Result<()>> {
         loop {
             if let Some(range) = self.io_buf.serve.clone() {
-                let data = self.io_buf.buf.get(range.clone()).unwrap_or_default();
+                let data = self
+                    .io_buf
+                    .buf
+                    .as_slice()
+                    .get(range.clone())
+                    .unwrap_or_default();
                 let take = copy_out(data, out);
                 self.io_buf.serve = (take < data.len()).then(|| range.start + take..range.end);
                 return Poll::Ready(Ok(()));
@@ -343,15 +362,18 @@ impl Reader {
                     let data = self
                         .io_buf
                         .buf
+                        .as_slice()
                         .get(self.io_buf.start..self.io_buf.end)
                         .unwrap_or_default();
                     self.io_buf.pending = copy_out(data, out);
                     self.io_buf.release();
                     return Poll::Ready(Ok(()));
                 }
+                self.io_buf.buf = StreamBuffer::default();
                 return Pin::new(io).poll_read(cx, out);
             }
-            match ready!(self.poll_chunk(cx, io, request))? {
+            match ready!(self.poll_chunk(cx, io, request, out))? {
+                Some(range) if range.is_empty() => return Poll::Ready(Ok(())),
                 Some(range) => self.io_buf.serve = Some(range),
                 None if matches!(self.stage, ReadStage::Raw) => continue,
                 None => return Poll::Ready(Ok(())),
@@ -498,7 +520,7 @@ impl Writer {
         io: &mut W,
     ) -> Poll<io::Result<()>> {
         ready!(self.poll_drain_handshake(cx, io))?;
-        Pin::new(io).poll_flush(cx)
+        self.out.poll_flush(io, cx)
     }
 
     fn poll_shutdown<W: AsyncWrite + Unpin>(
@@ -554,9 +576,7 @@ impl<S> VmessStream<S> {
         let cfb = (request.security == Security::Legacy)
             .then(|| legacy_response_decryptor(&request.key, &request.nonce))
             .transpose()?;
-        let handshake = (!response_head.is_empty())
-            .then_some(response_head)
-            .map_or(OutboundHandshake::Staged, OutboundHandshake::Response);
+        let handshake = OutboundHandshake::Response(response_head);
         Ok(VmessStream {
             io,
             writer: Writer::new(handshake, BodyEncoder::new(&request, key, iv)?),
@@ -626,10 +646,30 @@ pub(crate) struct ReadHalf {
 }
 
 impl ReadHalf {
-    pub(crate) fn poll_chunk(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<Option<&[u8]>>> {
-        let range = ready!(self.reader.poll_chunk(cx, &mut self.io, &self.request))?;
-        let slice = range.map(|r| self.reader.io_buf.buf.get(r).unwrap_or_default());
-        Poll::Ready(Ok(slice))
+    pub(crate) fn poll_datagram(
+        &mut self,
+        cx: &mut Context<'_>,
+        packet: &mut PacketBuf,
+    ) -> Poll<io::Result<bool>> {
+        let mut out = ReadBuf::new(packet.spare_mut());
+        let chunk = self
+            .reader
+            .poll_chunk(cx, &mut self.io, &self.request, &mut out);
+        let Some(range) = ready!(chunk)? else {
+            return Poll::Ready(Ok(false));
+        };
+        copy_out(
+            self.reader
+                .io_buf
+                .buf
+                .as_slice()
+                .get(range)
+                .unwrap_or_default(),
+            &mut out,
+        );
+        let len = out.filled().len();
+        packet.advance(len);
+        Poll::Ready(Ok(true))
     }
 }
 
@@ -676,7 +716,7 @@ impl AsyncWrite for WriteHalf {
 
 impl<S: Stream> Stream for VmessStream<S> {
     concord_common::stream_policy!(io;
-        forward: peer_addr;
+        forward: peer_addr, write_closed;
         own: into_split, write_requirements, poll_write_buffer;
         default: read_requirements, poll_read_buffer, tcp, needs_handshake, direct,
             into_tcp);
@@ -739,6 +779,10 @@ impl<S: Stream> Stream for VmessStream<S> {
 pub(crate) type BoxedVmess = VmessStream<BoxStream>;
 
 #[cfg(test)]
+#[path = "open_tests.rs"]
+mod open_tests;
+
+#[cfg(test)]
 pub(super) mod tests {
     use std::time::SystemTime;
 
@@ -747,6 +791,9 @@ pub(super) mod tests {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     use super::*;
+    use crate::testing::{
+        Gate, assert_flush_frees, assert_shutdown_resumes, pattern, poll_write, wait_for_read,
+    };
     use crate::vmess::crypto::{kdf, one_shot_seal};
     use crate::vmess::header::RequestOptions;
 
@@ -784,11 +831,11 @@ pub(super) mod tests {
         &wire[42 + header_len + OVERHEAD..]
     }
 
-    async fn body_writer(
+    async fn body_writer<S: Stream>(
         security: Security,
         authenticated_length: bool,
-        near: tokio::io::DuplexStream,
-    ) -> (VmessStream<tokio::io::DuplexStream>, BodyEncoder, [u8; 16]) {
+        near: S,
+    ) -> (VmessStream<S>, BodyEncoder, [u8; 16]) {
         let target = RequestTarget::Tcp(Address::new("example.com", 443));
         let options = RequestOptions {
             global_padding: false,
@@ -954,15 +1001,21 @@ pub(super) mod tests {
                 let mut cx = Context::from_waker(std::task::Waker::noop());
                 for part in [&head[..17], &head[17..18], &head[18..19]] {
                     far.write_all(part).await.unwrap();
-                    assert!(reader.poll_chunk(&mut cx, &mut near, &request).is_pending());
+                    assert!(
+                        reader
+                            .poll_chunk(&mut cx, &mut near, &request, &mut ReadBuf::new(&mut []))
+                            .is_pending()
+                    );
                 }
                 far.write_all(&head[19..]).await.unwrap();
                 far.write_all(&body).await.unwrap();
-                match reader.poll_chunk(&mut cx, &mut near, &request) {
-                    Poll::Ready(Ok(Some(range))) => assert_eq!(&reader.io_buf.buf[range], b"hello"),
+                match reader.poll_chunk(&mut cx, &mut near, &request, &mut ReadBuf::new(&mut [])) {
+                    Poll::Ready(Ok(Some(range))) => {
+                        assert_eq!(&reader.io_buf.buf.as_slice()[range], b"hello")
+                    }
                     Poll::Ready(Ok(None)) if matches!(reader.stage, ReadStage::Raw) => {
                         assert_eq!(
-                            &reader.io_buf.buf[reader.io_buf.start..reader.io_buf.end],
+                            &reader.io_buf.buf.as_slice()[reader.io_buf.start..reader.io_buf.end],
                             b"hello"
                         );
                         continue;
@@ -970,7 +1023,7 @@ pub(super) mod tests {
                     other => panic!("response body lost its saved header state: {other:?}"),
                 }
                 assert!(matches!(
-                    reader.poll_chunk(&mut cx, &mut near, &request),
+                    reader.poll_chunk(&mut cx, &mut near, &request, &mut ReadBuf::new(&mut [])),
                     Poll::Ready(Ok(None))
                 ));
             }
@@ -1103,7 +1156,7 @@ pub(super) mod tests {
         concord_common::stream_policy!(
             own: write_requirements, poll_write_buffer;
             default: into_split, read_requirements, poll_read_buffer, tcp, peer_addr,
-                needs_handshake, direct, into_tcp);
+                needs_handshake, direct, into_tcp, write_closed);
 
         fn write_requirements(&self) -> BufferRequirements {
             self.requirements
@@ -1126,9 +1179,9 @@ pub(super) mod tests {
     #[tokio::test]
     async fn none_tcp_passes_writes_through_without_chunking_and_keeps_handshake_coalescing() {
         let inner_req = BufferRequirements {
-            mtu: 0,
             front: 16,
             rear: 8,
+            ..BufferRequirements::default()
         };
         let mut inner = RecordingStream::new(inner_req);
         inner.pending_once = true;
@@ -1509,5 +1562,106 @@ pub(super) mod tests {
             decode_aead_body(&cmd_key, &req, &concord_common::sync::lock(&state).written);
         assert_eq!(got, b"AAAABBBB");
         assert_eq!(trailing, 0);
+    }
+
+    #[tokio::test]
+    async fn an_idle_stream_holds_no_write_buffer_and_loses_no_sealed_byte() {
+        let gate = Gate::new();
+        let (mut stream, mut encoder, _) =
+            body_writer(Security::Aes128Gcm, false, gate.clone()).await;
+        gate.written();
+        let data = pattern(8000);
+        let mut expected = Vec::new();
+        for flushed in [true, false] {
+            gate.set(100, true);
+            let written = poll_write(&mut stream, &data);
+            assert!(matches!(written, Poll::Ready(Ok(8000))));
+            encoder.seal(&data, &mut expected).unwrap();
+            if flushed {
+                assert_flush_frees(&gate, &mut stream, data.len());
+            } else {
+                assert_shutdown_resumes(&gate, &mut stream, data.len());
+            }
+        }
+        encoder.seal(&[], &mut expected).unwrap();
+        assert!(gate.written() == expected);
+    }
+
+    #[tokio::test]
+    async fn an_idle_stream_holds_no_read_buffer_and_half_a_chunk_stays() {
+        for security in [Security::Aes128Gcm, Security::None] {
+            let cfg = Arc::new(VmessCfg::new(
+                "00000000-0000-0000-0000-000000000001",
+                0,
+                security,
+                RequestOptions::default(),
+                Arc::new(SystemTime::now),
+            ));
+            let target = RequestTarget::Tcp(Address::new("example.com", 443));
+            let (near, mut far) = tokio::io::duplex(1 << 16);
+            let mut stream = VmessStream::new(near, cfg, target).unwrap();
+            let (key, nonce) = stream.request.response_aead_keys();
+            let mut encoder = BodyEncoder::new(&stream.request, &key, &nonce).unwrap();
+            let mut seal = |data: &[u8]| {
+                let mut wire = Vec::new();
+                if security == Security::None {
+                    wire.extend_from_slice(data);
+                } else {
+                    encoder.seal(data, &mut wire).unwrap();
+                }
+                wire
+            };
+            let data = pattern(3000);
+            let first = [stream.test_response_head(), seal(&data)].concat();
+            far.write_all(&first).await.unwrap();
+            let mut got = vec![0; data.len()];
+            for part in got.chunks_mut(700) {
+                stream.read_exact(part).await.unwrap();
+            }
+            assert!(got == data);
+            wait_for_read(&mut stream);
+            assert!(stream.reader.io_buf.buf.is_empty(), "{security:?}");
+            let again = seal(b"again");
+            if security != Security::None {
+                for part in [&again[..1], &again[1..10]] {
+                    far.write_all(part).await.unwrap();
+                    wait_for_read(&mut stream);
+                    assert!(!stream.reader.io_buf.buf.is_empty());
+                }
+                far.write_all(&again[10..]).await.unwrap();
+            } else {
+                far.write_all(&again).await.unwrap();
+            }
+            let mut got = [0; 5];
+            stream.read_exact(&mut got).await.unwrap();
+            assert_eq!(&got, b"again");
+        }
+    }
+
+    #[tokio::test]
+    async fn the_read_buffer_keeps_its_bytes_when_it_moves_them_and_when_it_grows() {
+        let (mut near, mut far) = tokio::io::duplex(1 << 16);
+        let mut cx = Context::from_waker(std::task::Waker::noop());
+        let mut state = ReadBufState::default();
+        let data = pattern(50_000);
+        far.write_all(&data[..20_000]).await.unwrap();
+        assert!(state.poll_fill_exact(&mut cx, &mut near, 4).is_ready());
+        assert_eq!(state.end, MIN_BUFFER);
+        state.start = 4;
+        assert!(
+            state
+                .poll_fill_exact(&mut cx, &mut near, MIN_BUFFER - 2)
+                .is_ready()
+        );
+        assert_eq!((state.start, state.buf.len()), (0, MIN_BUFFER));
+        assert!(
+            state
+                .poll_fill_exact(&mut cx, &mut near, 40_000)
+                .is_pending()
+        );
+        assert_eq!((state.end, state.buf.len()), (19_996, 40_000));
+        far.write_all(&data[20_000..]).await.unwrap();
+        assert!(state.poll_fill_exact(&mut cx, &mut near, 40_000).is_ready());
+        assert!(state.buf.as_slice()[..40_000] == data[4..40_004]);
     }
 }

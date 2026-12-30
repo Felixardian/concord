@@ -4,15 +4,7 @@ use std::collections::HashMap;
 
 use serde::Serialize;
 
-use super::IgnoreReason;
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "kebab-case")]
-pub enum ResourceKind {
-    Script,
-    MapLocal,
-    Jq,
-}
+use super::{IgnoreReason, ResourceKind};
 
 /// A remote file the module's definitions read. Until it is stored they name it by its URL:
 /// `ScriptDef::path` and `MapLocalDef::data` hold the URL, which the store maps to its file.

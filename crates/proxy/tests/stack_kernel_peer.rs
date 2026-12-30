@@ -84,7 +84,6 @@ impl Fixture {
             &StackConfig {
                 addrs,
                 mtu: mtu.into(),
-                gso: false,
             },
             None,
             &Tasks::current(Default::default(), Default::default()),
@@ -104,9 +103,9 @@ impl Fixture {
         });
         let outbound = tokio::spawn(async move {
             let mut batch = Vec::new();
-            while recv.recv_many_gso(&mut batch, BATCH).await.is_ok() {
-                for outbound in batch.drain(..) {
-                    let _ = device.send(&outbound.packet).await;
+            while recv.recv_many(&mut batch, BATCH).await.is_ok() {
+                for packet in batch.drain(..) {
+                    let _ = device.send(&packet).await;
                 }
             }
         });

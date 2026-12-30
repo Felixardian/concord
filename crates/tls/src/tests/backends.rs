@@ -6,7 +6,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::task::JoinHandle;
 
 use super::support::{Ca, Leaf, Seen, ServerSpec, echo_server, server_config};
-use crate::{Backend, ClientFingerprint, TlsConn, TlsConnector, TlsOptions, TrustStore};
+use crate::{ClientFingerprint, TlsConn, TlsConnector, TlsOptions, TrustStore};
 
 const BACKENDS: [Option<ClientFingerprint>; 3] = [
     None,
@@ -71,23 +71,19 @@ async fn every_backend_handshakes_and_echoes_with_alpn() {
 async fn backend_choice_follows_the_options() {
     let ca = Ca::new();
     let plain = TlsConnector::new(options(None, "a.test"), ca.trust()).unwrap();
-    assert_eq!(plain.backend(), Backend::Rustls);
-    let none =
-        TlsConnector::new(options(Some(ClientFingerprint::None), "a.test"), ca.trust()).unwrap();
-    assert_eq!(none.backend(), Backend::Rustls);
+    assert_eq!(plain.fingerprint(), None);
     let chrome = TlsConnector::new(
         options(Some(ClientFingerprint::Chrome), "a.test"),
         ca.trust(),
     )
     .unwrap();
-    assert_eq!(chrome.backend(), Backend::Boring);
     assert_eq!(chrome.fingerprint(), Some(ClientFingerprint::Chrome));
     let random = TlsConnector::new(
         options(Some(ClientFingerprint::Random), "a.test"),
         ca.trust(),
     )
     .unwrap();
-    assert_eq!(random.backend(), Backend::Boring);
+    assert!(random.fingerprint().is_some());
 }
 
 #[tokio::test]

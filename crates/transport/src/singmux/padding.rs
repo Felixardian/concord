@@ -50,6 +50,10 @@ impl ReadLayer for Passthrough {
     ) -> Poll<io::Result<()>> {
         Pin::new(io).poll_read(cx, buf)
     }
+
+    fn finished(&self) -> bool {
+        true
+    }
 }
 
 struct RequestFirst {
@@ -73,8 +77,7 @@ impl WriteLayer for RequestFirst {
         io: &mut W,
         cx: &mut Context<'_>,
     ) -> Poll<io::Result<()>> {
-        ready!(self.out.poll_drain(io, cx))?;
-        Pin::new(io).poll_flush(cx)
+        self.out.poll_flush(io, cx)
     }
 
     fn poll_shutdown<W: AsyncWrite + Unpin + ?Sized>(
@@ -245,9 +248,7 @@ impl WriteLayer for PaddedWrite {
         io: &mut W,
         cx: &mut Context<'_>,
     ) -> Poll<io::Result<()>> {
-        let this = self;
-        ready!(this.out.poll_drain(io, cx))?;
-        Pin::new(io).poll_flush(cx)
+        self.out.poll_flush(io, cx)
     }
 
     fn poll_shutdown<W: AsyncWrite + Unpin + ?Sized>(
@@ -287,6 +288,7 @@ mod tests {
             write.poll_flush(&mut io, &mut cx),
             Poll::Ready(Ok(()))
         ));
+        assert_eq!(write.out.capacity(), 0);
         assert_eq!(io.written, b"REQ:FIRST-LONGHI");
     }
 
@@ -312,6 +314,7 @@ mod tests {
             write.poll_flush(&mut io, &mut cx),
             Poll::Ready(Ok(()))
         ));
+        assert_eq!(write.out.capacity(), 0);
 
         let raw = &io.written;
         let d1 = usize::from(u16::from_be_bytes([raw[0], raw[1]]));

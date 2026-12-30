@@ -9,6 +9,7 @@ use concord_common::mesh::MeshClaims;
 use concord_common::{ClockOffset, CoreOptions, EventSink, SockOpts};
 use concord_config::general::General;
 use concord_config::geox::GeoConfig;
+use concord_config::group::GroupKind;
 use concord_config::ntp::NtpConfig;
 use concord_config::sniffer::{SniffProtocol, SnifferConfig};
 use concord_config::tun::TunConfig;
@@ -37,6 +38,7 @@ use crate::fake_ip_store::FakeIpStore;
 use crate::ops::on_parse_stack;
 use crate::resources::{Identity, RuleProviders, TunnelFetcher};
 use crate::route::RouteCounters;
+use crate::smart_store::SmartStore;
 use crate::trust::TrustCache;
 use crate::views::{ConfigWarnings, log_warnings};
 
@@ -351,6 +353,7 @@ pub(crate) struct BuildEnv {
     pub events: Arc<dyn EventSink>,
     pub dns_endpoint: crate::dns_server::Endpoint,
     pub fake_ip_store: Arc<FakeIpStore>,
+    pub smart_store: Arc<SmartStore>,
     pub host: crate::HostProfile,
     pub proxy_tasks: Arc<crate::proxy_tasks::ProxyTasks>,
     pub scripts: Arc<concord_common::scripts::ScriptSlot>,
@@ -491,6 +494,7 @@ pub(crate) async fn build(
         .for_custom(profile.tls.custom_certificates.clone());
     let (staged_mesh, mesh_claims) = stage_mesh(env, home, &profile, &trust).await?;
     let globals = Globals::of(&profile, home.clone(), options, &trust, mesh_claims);
+    let pinned = crate::references::pinned(&profile);
 
     let store = Arc::new(RuleSetStore::new());
     let rule_providers = rule_providers_of(env, resources, home, &mut profile, &store)?;
@@ -525,7 +529,7 @@ pub(crate) async fn build(
     )
     .await?;
     let nodes = outbounds.env().nodes.clone();
-    let mesh_spec = tailscale_spec(env, home, &profile, staged_mesh, &dns, nodes)?;
+    let mesh_spec = tailscale_spec(env, home, &profile, staged_mesh, &dns, nodes, &trust)?;
 
     let warnings = ConfigWarnings::new(&profile, &outbounds);
     log_warnings(&warnings.read());
@@ -546,6 +550,7 @@ pub(crate) async fn build(
             find_process_mode: profile.general.find_process_mode,
         },
         refuse_all: profile.refuse_all,
+        pinned,
     });
     let (inbounds, carried) = build_inbounds(env, previous, home, &trust, dns, &profile.inbounds);
     let applied = Applied {
@@ -596,6 +601,11 @@ fn build_inbounds(
     Arc<crate::inbounds::Inbounds>,
     Arc<crate::inbounds::Carried>,
 ) {
+    let tunnels: Arc<dyn concord_proxy::server::TunnelStacks> = Arc::new(crate::tunnels::Stacks {
+        sockets: env.sockets.clone(),
+        dns: dns.clone(),
+        limits: env.host.resources.stack_limits(),
+    });
     let resolver: Arc<dyn concord_common::HostResolver> = dns;
     let proxy_tasks = env.proxy_tasks.tasks();
     let none = crate::inbounds::Carried::default();
@@ -610,6 +620,7 @@ fn build_inbounds(
             tasks: &proxy_tasks,
             resolver: &resolver,
             trust,
+            tunnels: &tunnels,
         },
     );
     (Arc::new(inbounds), Arc::new(carried))
@@ -710,8 +721,21 @@ async fn build_outbounds(
     ctx.h2_windows = env.host.resources.h2_windows;
     ctx.tcp_buffers = env.host.resources.tcp_buffers;
     let extra_builtins: Vec<_> = mesh_outbound.into_iter().collect();
+    let has_smart = profile
+        .groups
+        .iter()
+        .any(|group| group.kind == GroupKind::Smart);
+    let memory = if has_smart {
+        let (smart_store, of) = (env.smart_store.clone(), home.clone());
+        tokio::task::spawn_blocking(move || smart_store.open(&of))
+            .await
+            .map_err(ApplyError::OutboundsTask)?
+    } else {
+        Arc::default()
+    };
     let deps = GroupDeps {
         selections,
+        memory,
         env: env_factory,
         fetcher,
         events: env.events.clone(),

@@ -21,4 +21,4 @@ pub(crate) mod testkit;
 pub use concord_dns::{DomainMatch, IpMatch};
 pub(crate) use dispatcher::QuicPlan;
 pub use dispatcher::{Dispatcher, DispatcherConfig, SniffTarget, SnifferEntry, SnifferKind};
-pub(crate) use quic::{QUIC_WAIT, QuicSniffer, SniffOutcome};
+pub(crate) use quic::{QUIC_WAIT, QuicSniffer, SniffOutcome, opens_quic};

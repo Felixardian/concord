@@ -27,6 +27,7 @@ mod module_view;
 mod pattern;
 #[cfg(feature = "script")]
 mod quickjs;
+mod regexes;
 #[cfg(test)]
 mod reload_tests;
 mod rewrite;
@@ -40,6 +41,8 @@ mod rules;
 mod script;
 #[cfg(test)]
 mod script_tests;
+#[cfg(test)]
+mod server_name_tests;
 mod session;
 mod session_script;
 mod shortage;
@@ -54,21 +57,22 @@ mod target;
 mod task;
 #[cfg(test)]
 mod testing;
+mod undecrypted;
 mod view;
 #[cfg(test)]
 mod view_tests;
 
 pub use ca::{Authority, Ca, CaError, CertificateInfo};
 pub use capture::{
-    Action, AnsweredBy, App, Body, ContentKind, Exchange, ExchangeFilter, ExchangeList,
-    ExchangeQuery, ExchangeSummary, Facets, QueryAnswer, RateBucket, RouteNote, StatusClass,
+    Action, AnsweredBy, App, Body, BodyPart, ContentKind, Exchange, ExchangeFilter, ExchangeList,
+    ExchangeQuery, ExchangeSummary, Facets, MemoryShort, QueryAnswer, RateBucket, RouteNote,
+    StatusClass,
 };
 pub use concord_config::mitm::{IssueKind, LineError};
 pub use config::{Issue, LineEntry, RawConfig, SectionError, Validation};
 pub use cron::{LocalClock, UtcClock};
 pub use facade::{
-    CommitOutcome, MemoryUsage, Mitm, MitmEnv, PoolBudgets, PrepareError, PrepareTarget,
-    PreparedMitm,
+    MemoryUsage, Mitm, MitmEnv, PoolBudgets, PrepareError, PrepareTarget, PreparedMitm,
 };
 pub use limits::{
     HostCeilings, LimitError, Limits, Lowered, PRESSURE_NO_BODIES, PRESSURE_NO_SCRIPTS,
@@ -79,6 +83,7 @@ pub use rules::{PinKey, PinRead, Pins};
 pub use script::{
     EVENT_ENGINE_STARTED, EVENT_NETWORK_CHANGED, EVENT_PROFILE_RELOADED, ScriptError,
 };
+pub use shortage::MemoryLine;
 pub use task::{ScriptOutput, ScriptRunError};
 pub use view::{
     BodyReplacementView, BodyRewriteView, HeaderAction, HeaderRewriteView, HeaderView,

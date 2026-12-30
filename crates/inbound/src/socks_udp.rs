@@ -1,19 +1,19 @@
-use std::io;
+use std::io::{self, IoSlice};
 use std::net::{IpAddr, SocketAddr};
 use std::sync::{Arc, Mutex, MutexGuard, Weak};
 use std::task::{Context, Poll};
 use std::time::Duration;
 
 use concord_common::addr::{unmap, unmap_socket};
-use concord_common::packet::SendFuture;
 use concord_common::sync::lock;
-use concord_common::waiters::{Ticket, Waiters, send_future};
+use concord_common::waiters::{Ticket, Waiters};
 use concord_common::{
     Address, InboundInfo, InboundKind, PacketBuf, UdpAssoc, UdpFlow, UdpPayload, UdpReply,
     next_conn, open_udp_assoc,
 };
 use futures_util::FutureExt;
-use tokio::io::AsyncReadExt;
+use socket2::SockRef;
+use tokio::io::{AsyncReadExt, Interest};
 use tokio::net::{TcpStream, UdpSocket};
 use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore};
 use tokio::task::coop::consume_budget;
@@ -24,7 +24,7 @@ use crate::ctx::{LanCheck, ListenCtx, Peer, Slot};
 use crate::listener::Service;
 use crate::socks5::{
     MAX_UDP_HEADER, REP_ADDRESS_TYPE_NOT_SUPPORTED, REP_COMMAND_NOT_SUPPORTED, REP_GENERAL_FAILURE,
-    REP_NOT_ALLOWED, UdpBindTarget, Writer, addr_len, decode_udp, write_addr,
+    REP_NOT_ALLOWED, UdpBindTarget, decode_udp, write_head,
 };
 use crate::spec::{Authenticated, Policy};
 use crate::udp::{poll_try_send, receive, recv_from};
@@ -129,7 +129,8 @@ impl RelayOut {
         &self,
         cx: &mut Context<'_>,
         ticket: Option<&mut Ticket>,
-        data: &[u8],
+        header: &[u8],
+        payload: &[u8],
     ) -> Poll<io::Result<()>> {
         let Some(mut active) = self.active() else {
             return Poll::Ready(Err(io::ErrorKind::BrokenPipe.into()));
@@ -141,7 +142,11 @@ impl RelayOut {
             return Poll::Ready(Err(io::ErrorKind::BrokenPipe.into()));
         };
         let mut notify_writer = false;
-        let poll = poll_try_send(socket.try_send_to(data, target), || {
+        let sent = socket.try_io(Interest::WRITABLE, || {
+            let parts = [IoSlice::new(header), IoSlice::new(payload)];
+            SockRef::from(&*socket).send_to_vectored(&parts, &target.into())
+        });
+        let poll = poll_try_send(sent, || {
             notify_writer = self.waiters.register(ticket, cx.waker());
         });
         if matches!(poll, Poll::Ready(Ok(()))) {
@@ -175,21 +180,6 @@ impl UdpReply for SocksUdpReply {
     fn poll_write_back(
         &self,
         cx: &mut Context<'_>,
-        payload: &[u8],
-        from: &Address,
-    ) -> Poll<io::Result<()>> {
-        self.poll_with(cx, None, payload, from)
-    }
-
-    fn write_back<'a>(&'a self, payload: &'a [u8], from: &'a Address) -> SendFuture<'a> {
-        send_future(move |cx, ticket| self.poll_with(cx, ticket, payload, from))
-    }
-}
-
-impl SocksUdpReply {
-    fn poll_with(
-        &self,
-        cx: &mut Context<'_>,
         ticket: Option<&mut Ticket>,
         payload: &[u8],
         from: &Address,
@@ -197,16 +187,10 @@ impl SocksUdpReply {
         let Some(out) = self.out.upgrade() else {
             return Poll::Ready(Err(io::ErrorKind::BrokenPipe.into()));
         };
-        let header = match addr_len(from) {
-            Ok(len) => 3 + len,
-            Err(err) => return Poll::Ready(Err(err)),
-        };
-        let mut packet = PacketBuf::with_headroom(header.min(MAX_UDP_HEADER));
-        packet.extend_from_slice(payload);
-        let mut writer = Writer::new(packet.prepend(header));
-        writer.put(&[0, 0, 0]);
-        write_addr(&mut writer, from);
-        out.poll_send(cx, ticket, packet.as_slice())
+        let mut header = [0; MAX_UDP_HEADER];
+        let len = write_head(&mut header, [0, 0, 0], from)?;
+        let header = header.get(..len).unwrap_or_default();
+        out.poll_send(cx, ticket, header, payload)
     }
 }
 
@@ -411,16 +395,16 @@ impl DedicatedRelay {
             .ok_or(OpenAssocError::CapacityReached)?;
         let (socket, relay_local) =
             bind_udp_ephemeral(relay_target, live.mark).map_err(OpenAssocError::Bind)?;
+        let mut inbound =
+            live.udp
+                .inbound_for(InboundKind::Socks5, Some(peer.local), &auth.into_client());
+        inbound.arrived = Some(SocketAddr::new(peer.local.ip(), relay_local.port()));
         Ok(DedicatedRelay {
             assoc: SocksAssoc {
                 port: port.clone(),
                 conn: next_conn(),
                 ctx: live.udp.clone(),
-                inbound: live.udp.inbound_for(
-                    InboundKind::Socks5,
-                    Some(peer.local),
-                    &auth.into_client(),
-                ),
+                inbound,
                 lan,
                 expected,
                 reply: None,
@@ -522,6 +506,7 @@ mod tests {
         });
         let ctx = Arc::new(ListenCtx {
             snapshot: snapshot.clone(),
+            admission: Arc::default(),
             name: Arc::from("test"),
             special: None,
             shown: None,
@@ -548,6 +533,13 @@ mod tests {
     }
 
     fn relay(handler: &Arc<impl FlowHandler + 'static>) -> (DedicatedRelay, AssocGate) {
+        relay_of("127.0.0.1:7890", handler)
+    }
+
+    fn relay_of(
+        listener: &str,
+        handler: &Arc<impl FlowHandler + 'static>,
+    ) -> (DedicatedRelay, AssocGate) {
         let gate = AssocGate::new(1);
         let live = live_with_gate(&ListenSpec::default(), handler.clone(), gate.clone());
         let peer = Peer {
@@ -557,7 +549,7 @@ mod tests {
         let relay = DedicatedRelay::open(
             &live,
             &peer,
-            peer.local,
+            listener.parse().unwrap(),
             &UdpBindTarget::Socket("0.0.0.0:0".parse().unwrap()),
             Authenticated::Unverified(None),
         )
@@ -578,7 +570,7 @@ mod tests {
 
     async fn write_reply(reply: &dyn UdpReply) -> io::Result<()> {
         let from = reply_source();
-        poll_fn(|cx| reply.poll_write_back(cx, b"reply", &from)).await
+        poll_fn(|cx| reply.poll_write_back(cx, None, b"reply", &from)).await
     }
 
     async fn receive_packet(socket: &UdpSocket) -> (PacketBuf, SocketAddr) {
@@ -586,6 +578,19 @@ mod tests {
         let (len, from) = socket.recv_from(packet.spare_mut()).await.unwrap();
         packet.advance(len);
         (packet, from)
+    }
+
+    #[tokio::test]
+    async fn a_datagram_arrives_where_the_socket_of_the_client_is_connected() {
+        for listener in ["127.0.0.1:7890", "0.0.0.0:7890"] {
+            let (relay, _) = relay_of(listener, &Arc::new(Capture::default()));
+            let client = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+            let port = relay.relay_local.port();
+            client.connect(("127.0.0.1", port)).unwrap();
+            let inbound = &relay.assoc.inbound;
+            assert_eq!(inbound.arrived, Some(client.peer_addr().unwrap()));
+            assert_eq!(inbound.addr, Some("127.0.0.1:7890".parse().unwrap()));
+        }
     }
 
     #[tokio::test]
@@ -639,7 +644,7 @@ mod tests {
             .unwrap()
             .unwrap();
         let (packet, _) = timeout(TEST_TIMEOUT, receive_packet(&udp)).await.unwrap();
-        assert!(packet.as_slice().ends_with(b"reply"));
+        assert_eq!(packet.as_slice(), b"\0\0\0\x01\xc0\0\x02\x01\0\x35reply");
 
         drop(control);
         timeout(TEST_TIMEOUT, &mut task).await.unwrap().unwrap();
@@ -691,7 +696,7 @@ mod tests {
             fn close(&self) {
                 let reply = lock(&self.capture.reply).clone().unwrap();
                 assert!(matches!(
-                    reply.poll_write_back(&mut Context::from_waker(Waker::noop()), b"late", &reply_source()),
+                    reply.poll_write_back(&mut Context::from_waker(Waker::noop()), None, b"late", &reply_source()),
                     Poll::Ready(Err(err)) if err.kind() == io::ErrorKind::BrokenPipe
                 ));
                 self.closed.store(true, Ordering::SeqCst);
@@ -729,7 +734,12 @@ mod tests {
             let waker = Waker::from(sender.clone());
             assert!(
                 reply
-                    .poll_write_back(&mut Context::from_waker(&waker), b"park", &reply_source())
+                    .poll_write_back(
+                        &mut Context::from_waker(&waker),
+                        None,
+                        b"park",
+                        &reply_source()
+                    )
                     .is_pending()
             );
         }
@@ -828,7 +838,7 @@ mod tests {
         let from = reply_source();
         let sent = timeout(
             TEST_TIMEOUT,
-            poll_fn(|cx| reply.poll_write_back(cx, &payload, &from)),
+            poll_fn(|cx| reply.poll_write_back(cx, None, &payload, &from)),
         )
         .await
         .unwrap();
@@ -897,7 +907,7 @@ mod tests {
                 let cx = &mut Context::from_waker(Waker::noop());
                 lock(&out.active).client = Some("127.0.0.1:53".parse().unwrap());
                 assert!(matches!(
-                    out.poll_send(cx, None, b"late"),
+                    out.poll_send(cx, None, b"", b"late"),
                     Poll::Ready(Err(err)) if err.kind() == io::ErrorKind::BrokenPipe
                 ));
             }

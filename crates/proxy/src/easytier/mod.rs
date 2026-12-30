@@ -144,7 +144,7 @@ impl Outbound for EasyTier {
             Udp {
                 node,
                 zone: self.zone.clone(),
-                resolver: cx.env.resolver.clone(),
+                resolver: cx.env.session_resolver().clone(),
             },
         );
         if let Address::Domain(host, _) = hint {

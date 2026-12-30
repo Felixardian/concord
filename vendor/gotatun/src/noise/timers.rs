@@ -15,6 +15,8 @@ use crate::noise::Tunn;
 use crate::packet::WgKind;
 
 use std::ops::{Index, IndexMut, RangeInclusive};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use bytes::BytesMut;
@@ -33,12 +35,13 @@ const REJECT_AFTER_TIME: Duration = Duration::from_secs(180);
 const REKEY_ATTEMPT_TIME: Duration = Duration::from_secs(90);
 pub(crate) const REKEY_TIMEOUT: Duration = Duration::from_secs(5);
 const KEEPALIVE_TIMEOUT: Duration = Duration::from_secs(10);
-const COOKIE_EXPIRATION_TIME: Duration = Duration::from_secs(120);
+pub(super) const COOKIE_EXPIRATION_TIME: Duration = Duration::from_secs(120);
 pub(crate) const MAX_JITTER: Duration = Duration::from_millis(333);
 
 #[derive(Debug)]
 pub enum TimerName {
-    /// Current time, updated each call to `update_timers`
+    // Concord: no poll keeps this fresh.
+    /// Current time, as of the last `update_timers`, `read_clock` or `observe_clock`
     TimeCurrent,
     /// Time when last handshake was completed
     TimeSessionEstablished,
@@ -52,8 +55,6 @@ pub enum TimerName {
     TimeLastDataPacketReceived,
     /// Time we last sent a [`crate::packet::WgData`] packet, except keepalives
     TimeLastDataPacketSent,
-    /// Time we last received a cookie
-    TimeCookieReceived,
     /// Time we last sent persistent keepalive
     TimePersistentKeepalive,
     Top,
@@ -105,12 +106,71 @@ impl Default for TimerParams {
     }
 }
 
+// Concord: the device's timer task sleeps until the earliest deadline instead of polling.
+/// The clock the peers of a device share, and the deadline its timer task sleeps until.
+#[derive(Debug)]
+pub(crate) struct TimerWake {
+    epoch: Instant,
+    /// Nanoseconds since `epoch`, or `u64::MAX` while nothing is due or the task visits the peers.
+    until: AtomicU64,
+    notify: tokio::sync::Notify,
+}
+
+impl TimerWake {
+    pub(crate) fn new() -> Arc<Self> {
+        Arc::new(TimerWake {
+            epoch: Instant::now(),
+            until: AtomicU64::new(u64::MAX),
+            notify: tokio::sync::Notify::new(),
+        })
+    }
+
+    /// Read the clock, and wake the timer task if its deadline has passed. tokio's timers stand
+    /// still while the system sleeps and this clock does not.
+    pub(crate) fn now(&self) -> Duration {
+        let now = Instant::now()
+            .checked_duration_since(self.epoch)
+            .unwrap_or(Duration::ZERO);
+        if now.as_nanos() as u64 >= self.until.load(Ordering::Acquire) {
+            self.notify.notify_one();
+        }
+        now
+    }
+
+    pub(crate) fn arm(&self, deadline: Duration) {
+        let deadline = deadline.as_nanos() as u64;
+        if deadline < self.until.load(Ordering::Acquire)
+            && deadline < self.until.fetch_min(deadline, Ordering::AcqRel)
+        {
+            self.notify.notify_one();
+        }
+    }
+
+    /// Wait until the earliest deadline has passed, and forget it. The peers must be visited after
+    /// this: one that changes before its visit is seen by it, and one that changes later finds no
+    /// deadline and sets its own.
+    #[cfg(feature = "device")]
+    pub(crate) async fn expired(&self) {
+        loop {
+            let until = self.until.load(Ordering::Acquire);
+            if until == u64::MAX {
+                self.notify.notified().await;
+                continue;
+            }
+            match Duration::from_nanos(until).saturating_sub(self.epoch.elapsed()) {
+                Duration::ZERO => return self.until.store(u64::MAX, Ordering::Release),
+                left => _ = tokio::time::timeout(left, self.notify.notified()).await,
+            }
+        }
+    }
+}
+
 #[derive(Debug)]
 pub struct Timers {
     /// Is the owner of the timer the initiator or the responder for the last handshake?
     is_initiator: bool,
-    /// Start time of the tunnel
-    time_started: Instant,
+    // Concord: replaces `time_started`; the times below count from its epoch.
+    wake: Arc<TimerWake>,
     timers: [Duration; TimerName::Top as usize],
     pub(super) session_timers: [Duration; super::N_SESSIONS],
     /// Time the first data packet was received without us sending anything back, if any.
@@ -143,7 +203,7 @@ impl Timers {
             .map(|s| Duration::from_secs(s.into()));
         let mut timers = Timers {
             is_initiator: false,
-            time_started: Instant::now(),
+            wake: TimerWake::new(),
             timers: Default::default(),
             session_timers: Default::default(),
             want_keepalive: Default::default(),
@@ -188,14 +248,11 @@ impl Timers {
         self.dangerously_set_params(self.params.clone());
     }
 
-    /// Compute the time elapsed since [`Self::time_started`] based on [`Instant::now`].
+    /// Compute the time elapsed since the epoch of [`TimerWake`] based on [`Instant::now`].
     /// This is guaranteed to be monotonic and no less than `self[TimeCurrent]`.
     /// It never panics.
     fn now(&self) -> Duration {
-        Instant::now()
-            .checked_duration_since(self.time_started)
-            .unwrap_or(Duration::ZERO)
-            .max(self[TimeCurrent])
+        self.wake.now().max(self[TimeCurrent])
     }
 }
 
@@ -215,6 +272,23 @@ impl IndexMut<TimerName> for Timers {
 // Concord: rand 0.10 names `RngCore` `Rng`.
 impl<R: rand::Rng + Send> Tunn<R> {
     pub(super) fn timer_tick(&mut self, timer_name: TimerName) {
+        // Concord: no poll keeps `TimeCurrent` fresh, so a tick that a deadline counts from reads the
+        // clock. Whoever sends data has set it, with `observe_clock` or a tick above.
+        let persistent = self.timers.persistent_keepalive.is_some();
+        let arm = match timer_name {
+            TimeLastDataPacketReceived => self.timers.want_keepalive.is_none(),
+            TimeLastDataPacketSent => self.timers.want_handshake.is_none(),
+            _ => false,
+        };
+        let read_clock = match timer_name {
+            TimeLastPacketReceived => persistent,
+            TimeLastDataPacketReceived => arm && !persistent,
+            TimeLastPacketSent | TimeLastDataPacketSent | TimePersistentKeepalive => false,
+            _ => true,
+        };
+        if read_clock {
+            self.read_clock();
+        }
         let time = self.timers[TimeCurrent];
 
         match timer_name {
@@ -250,6 +324,86 @@ impl<R: rand::Rng + Send> Tunn<R> {
         }
 
         self.timers[timer_name] = time;
+        if arm {
+            self.arm_timers();
+        }
+    }
+
+    // Concord: the methods from here to `sample_timer` serve the device's timer task.
+    /// Count this tunnel's times on the clock of its device, starting now.
+    #[cfg(feature = "device")]
+    pub(crate) fn share_timer_wake(&mut self, wake: Arc<TimerWake>) {
+        self.timers.wake = wake;
+        self.timers.clear();
+        self.arm_timers();
+    }
+
+    pub(crate) fn read_clock(&mut self) {
+        self.timers[TimeCurrent] = self.timers.now();
+    }
+
+    /// Set the current time to one read from [`TimerWake::now`].
+    #[cfg(feature = "device")]
+    pub(crate) fn observe_clock(&mut self, now: Duration) {
+        self.timers[TimeCurrent] = now.max(self.timers[TimeCurrent]);
+    }
+
+    /// Have the timer task wake for this tunnel's next deadline.
+    pub(crate) fn arm_timers(&self) {
+        if let Some(deadline) = self.next_deadline() {
+            self.timers.wake.arm(deadline);
+        }
+    }
+
+    /// The earliest time at which [`Self::update_timers`] has something to do.
+    pub(super) fn next_deadline(&self) -> Option<Duration> {
+        let timers = &self.timers;
+        let established = timers[TimeSessionEstablished];
+        let live = !self.handshake.is_expired();
+        let sent = self.handshake.timer();
+        let settled = live && sent.is_none();
+        let initiator = settled && timers.is_initiator();
+        let sessions = (self.sessions.iter().zip(timers.session_timers))
+            .filter(|(session, _)| session.is_some())
+            .map(|(_, since)| since + REJECT_AFTER_TIME);
+        let others = [
+            live.then(|| established + REJECT_AFTER_TIME * 3),
+            sent.map(|_| timers[TimeLastHandshakeStarted] + REKEY_ATTEMPT_TIME),
+            sent.map(|at| at.duration_since(timers.wake.epoch) + timers.rekey_timeout),
+            (initiator && established < timers[TimeLastDataPacketSent])
+                .then(|| established + timers.rekey_after_time),
+            (initiator && established < timers[TimeLastDataPacketReceived])
+                .then(|| established + REJECT_AFTER_TIME - KEEPALIVE_TIMEOUT - REKEY_TIMEOUT),
+            (timers.want_handshake.filter(|_| settled)).map(|at| at + timers.new_handshake_timeout),
+            (timers.want_keepalive.filter(|_| settled)).map(|at| at + timers.keepalive_timeout),
+            (timers.persistent_keepalive.filter(|_| settled))
+                .filter(|_| !timers.persistent_keepalive_due)
+                .map(|interval| timers[TimePersistentKeepalive] + interval),
+            (settled && timers.persistent_keepalive_due).then_some(Duration::ZERO),
+        ];
+        sessions.chain(others.into_iter().flatten()).min()
+    }
+
+    /// Whether the current session is too old to send on.
+    pub(super) fn current_session_expired(&self) -> bool {
+        let since = self.timers.session_timers[self.current % super::N_SESSIONS];
+        self.timers[TimeCurrent].saturating_sub(since) >= REJECT_AFTER_TIME
+    }
+
+    /// Whether our last handshake initiation has gone unanswered for the retry timeout.
+    pub(super) fn handshake_retry_due(&self) -> bool {
+        let sent = self.handshake.timer();
+        sent.is_some_and(|sent| sent.elapsed() >= self.timers.rekey_timeout)
+    }
+
+    /// Start the time frame of a new handshake: over again if the last one has run out, which the
+    /// timer task may not have got to, and which would otherwise end this handshake.
+    pub(super) fn start_handshake_clock(&mut self) {
+        self.read_clock();
+        let age = self.timers[TimeCurrent] - self.timers[TimeSessionEstablished];
+        if age >= REJECT_AFTER_TIME * 3 || self.handshake.is_expired() {
+            self.timers.clear();
+        }
     }
 
     /// Sample a deadline uniformly from one of the [`TimerParams`] ranges.
@@ -276,6 +430,7 @@ impl<R: rand::Rng + Send> Tunn<R> {
             self.timers[TimeCurrent];
         self.timers.is_initiator = is_initiator;
         self.timers.rekey_after_time = self.sample_timer(|p| &p.rekey_after_time);
+        self.arm_timers();
     }
 
     // We don't really clear the timers, but we set them to the current time to
@@ -294,7 +449,8 @@ impl<R: rand::Rng + Send> Tunn<R> {
         let timers = &mut self.timers;
 
         for (i, t) in timers.session_timers.iter_mut().enumerate() {
-            if time_now - *t > REJECT_AFTER_TIME {
+            // Concord: `>=`, because the timer task wakes at the deadline itself.
+            if time_now - *t >= REJECT_AFTER_TIME {
                 // Forget about expired sesssions
                 if let Some(session) = self.sessions[i].take() {
                     tracing::trace!(
@@ -315,8 +471,6 @@ impl<R: rand::Rng + Send> Tunn<R> {
         let mut handshake_initiation_required = false;
         let mut keepalive_required = false;
 
-        self.rate_limiter.try_reset_count();
-
         // All the times are counted from tunnel initiation, for efficiency our timers are rounded
         // to a second, as there is no real benefit to having highly accurate timers.
         let now = self.timers.now();
@@ -336,13 +490,6 @@ impl<R: rand::Rng + Send> Tunn<R> {
                 return Err(WireGuardError::ConnectionExpired);
             }
 
-            // Clear cookie after COOKIE_EXPIRATION_TIME
-            if self.handshake.has_cookie()
-                && now - self.timers[TimeCookieReceived] >= COOKIE_EXPIRATION_TIME
-            {
-                self.handshake.clear_cookie();
-            }
-
             // All ephemeral private keys and symmetric session keys are zeroed out after
             // (REJECT_AFTER_TIME * 3) ms if no new keys have been exchanged.
             if now - session_established >= REJECT_AFTER_TIME * 3 {
@@ -352,20 +499,20 @@ impl<R: rand::Rng + Send> Tunn<R> {
                 return Err(WireGuardError::ConnectionExpired);
             }
 
-            if let Some(time_init_sent) = self.handshake.timer() {
+            if self.handshake.timer().is_some() {
                 // Handshake Initiation Retransmission
                 if now - handshake_started >= REKEY_ATTEMPT_TIME {
                     // After REKEY_ATTEMPT_TIME ms of trying to initiate a new handshake,
                     // the retries give up and cease, and clear all existing packets queued
-                    // up to be sent. If a packet is explicitly queued up to be sent, then
-                    // this timer is reset.
+                    // up to be sent. A packet that is queued when a retry is due starts the
+                    // handshake anew, and this timer with it.
                     tracing::debug!("CONNECTION_EXPIRED(REKEY_ATTEMPT_TIME)");
                     self.handshake.set_expired();
                     self.clear_all();
                     return Err(WireGuardError::ConnectionExpired);
                 }
 
-                if time_init_sent.elapsed() >= self.timers.rekey_timeout {
+                if self.handshake_retry_due() {
                     // We avoid using `time` here, because it can be earlier than `time_init_sent`.
                     // Once `checked_duration_since` is stable we can use that.
                     // A handshake initiation is retried after the sampled rekey timeout,
@@ -514,7 +661,8 @@ impl<R: rand::Rng + Send> Tunn<R> {
         if self.timers.persistent_keepalive.is_none() {
             self.timers[TimePersistentKeepalive] = Duration::ZERO;
         } else {
-            self.timers[TimePersistentKeepalive] = self.timers[TimeCurrent];
+            // Concord: `TimeCurrent` may be old.
+            self.timers[TimePersistentKeepalive] = self.timers.now();
         }
     }
 }

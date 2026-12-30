@@ -130,18 +130,3 @@ async fn a_profile_that_is_validated() {
             .unwrap();
     assert!(issue.contains(REFUSED), "{issue}");
 }
-
-#[tokio::test]
-#[ignore = "holds a subscription of over 4 GiB in memory"]
-async fn a_subscription_is_not_held_to_the_profile_limit() {
-    let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("subscription.txt");
-    std::fs::write(&path, "trojan://secret@example.com:443#a\n").unwrap();
-    let file = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
-    file.set_len(u64::from(u32::MAX) + 4).unwrap();
-    let path = path.to_str().unwrap().to_string();
-    let proxies = concord_engine::ops::convert_proxies(CallerScope::Standalone, path)
-        .await
-        .unwrap();
-    assert_eq!(proxies.len(), 1);
-}

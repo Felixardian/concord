@@ -9,6 +9,7 @@ mod connected_udp;
 mod cpus;
 mod exhaustion;
 mod home;
+mod hostname;
 mod icmp;
 mod identity;
 mod limits;
@@ -44,7 +45,7 @@ mod watch;
 #[cfg(all(test, target_os = "macos"))]
 pub(crate) static SPAWN_GUARD: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
-use std::net::{IpAddr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::Arc;
 
 use async_trait::async_trait;
@@ -57,20 +58,23 @@ pub use cpus::{assignable_cpus, available_cpus};
 pub use exhaustion::is_local_exhaustion;
 pub use home::{
     CallerScope, HomeDir, HomeEntry, HomeReadDir, ReplaceError, StringMapFile, is_setuid_elevated,
-    is_setuid_elevated_for,
 };
+pub use hostname::hostname;
 pub use icmp::{IcmpSocket, icmp_echo_socket};
 pub use identity::{SocketIdentity, with_same_socket};
 pub use limits::{FdPressure, fd_pressure_ceiling, raise_fd_limit};
 pub use listen::{
-    LISTEN_BACKLOG, accept_loop, bind_wildcard, is_lost_datagram, listen_wildcard, next_backoff,
+    LISTEN_BACKLOG, accept_loop, bind_wildcard, is_lost_datagram, listen_wildcard, listener_socket,
+    next_backoff,
 };
 pub use mem::{
     ProcessMemory, available_memory, disable_thp, process_memory, process_memory_footprint,
     process_memory_reach, release_free_memory, resident_memory,
 };
 pub use native::NativePlatform;
-pub use netinfo::{default_interface, interface_addrs, interface_by_name};
+#[cfg(windows)]
+pub use netinfo::NetworkChanges;
+pub use netinfo::{HostGateway, default_interface, interface_addrs, interface_by_name};
 #[cfg(not(any(target_os = "linux", target_os = "android")))]
 pub use nosplice::SplicePipe;
 pub use observer::SocketObserver;
@@ -83,10 +87,10 @@ pub use sigmask::unblock_control_signals;
 #[cfg(unix)]
 pub use sigpipe::ignore_sigpipe;
 pub use sockopt::{
-    KEEP_ALIVE, KEEP_ALIVE_IDLE, KEEP_ALIVE_INTERVAL, SEND_TCP_VECTORED, TRY_SEND_VECTORED,
-    bind_to_interface, enable_tfo, is_global_unicast, mptcp_protocol, preconnect,
-    prepare_udp_socket, raw_socket_of, send_space, send_tcp_vectored, set_brutal, set_routing_mark,
-    try_send_vectored, with_foreign_socket,
+    BATCH_TCP_COPY, KEEP_ALIVE, KEEP_ALIVE_IDLE, KEEP_ALIVE_INTERVAL, SEND_TCP_VECTORED,
+    TRY_SEND_VECTORED, bind_to_interface, enable_tfo, is_global_unicast, keep_alive_or,
+    mptcp_protocol, preconnect, prepare_udp_socket, raw_socket_of, send_space, send_tcp_vectored,
+    set_brutal, set_routing_mark, try_send_vectored,
 };
 pub use sparse::SparseBuf;
 #[cfg(any(target_os = "linux", target_os = "android"))]
@@ -135,6 +139,21 @@ pub trait Platform: Send + Sync + 'static {
     /// What auto-detect binds a socket for `dest` to.
     fn interface_for(&self, _dest: IpAddr) -> Option<InterfaceInfo> {
         self.default_interface()
+    }
+
+    /// The home router and this device's address on its network, as Go's `LikelyHomeRouterIP`
+    /// gives them: both private.
+    fn gateway(&self) -> Option<(Ipv4Addr, Ipv4Addr)> {
+        None
+    }
+
+    /// The default network's router, from a host whose system does not show it to the core.
+    fn set_gateway(&self, _gateway: Option<Ipv4Addr>) {}
+
+    /// What a socket that dials the loopback address `dest` is bound to, whatever interface its
+    /// options name. `None` leaves it unbound, as mihomo does.
+    fn loopback_interface(&self, _dest: IpAddr) -> Option<InterfaceInfo> {
+        None
     }
 
     fn interface_by_name(&self, name: &str) -> Option<InterfaceInfo> {

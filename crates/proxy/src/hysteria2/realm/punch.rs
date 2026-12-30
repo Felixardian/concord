@@ -164,7 +164,7 @@ pub(super) async fn punch(
     socket: &UdpSocket,
     peers: &[SocketAddr],
     metadata: &Metadata,
-) -> io::Result<(SocketAddr, Kind)> {
+) -> io::Result<SocketAddr> {
     let targets = candidates(peers);
     if targets.is_empty() {
         return Err(io::Error::other("no compatible peer addresses"));
@@ -188,7 +188,7 @@ pub(super) async fn punch(
                 if kind == Kind::Hello {
                     send(socket, from, Kind::Ack, metadata).await;
                 }
-                return Ok((from, kind));
+                return Ok(from);
             }
         }
     }
@@ -314,8 +314,8 @@ mod tests {
         let metadata = Metadata::random();
         let (to_b, to_a) = ([addr_b], [addr_a]);
         let (left, right) = tokio::join!(punch(&a, &to_b, &metadata), punch(&b, &to_a, &metadata));
-        assert_eq!(left.unwrap().0, addr_b);
-        assert_eq!(right.unwrap().0, addr_a);
+        assert_eq!(left.unwrap(), addr_b);
+        assert_eq!(right.unwrap(), addr_a);
     }
 
     #[tokio::test(start_paused = true)]

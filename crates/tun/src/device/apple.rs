@@ -9,6 +9,14 @@ impl Device for TunDevice {
         self.inner.poll_send(cx, packet)
     }
 
+    fn sends_parts(&self, len: usize) -> bool {
+        len > concord_platform::UTUN_BATCH_FRAME
+    }
+
+    fn try_send_parts(&self, parts: &[IoSlice<'_>], _segment: u16) -> io::Result<usize> {
+        self.inner.try_send_parts(parts)
+    }
+
     const BATCH: usize = concord_platform::UTUN_BATCH;
 
     fn poll_recv_batch(
@@ -104,7 +112,30 @@ mod tests {
     async fn within<T>(wait: impl Future<Output = T>) -> T {
         tokio::time::timeout(Duration::from_secs(5), wait)
             .await
-            .expect("the read did not finish")
+            .expect("the device did not get ready")
+    }
+
+    #[tokio::test]
+    async fn a_packet_in_parts_is_written_as_one() {
+        let (device, peer) = device();
+        let mut packet = vec![0x60u8; 40];
+        packet.extend((0..1400).map(|at| at as u8));
+        let (head, payload) = packet.split_at(40);
+        let (first, rest) = payload.split_at(333);
+        let parts = [head, first, rest].map(IoSlice::new);
+
+        let mut read = vec![0u8; 2048];
+        // The reactor reports the descriptor writable first.
+        within(poll_fn(|cx| device.poll_send(cx, head)))
+            .await
+            .unwrap();
+        peer.recv(&mut read).unwrap();
+
+        assert_eq!(device.try_send_parts(&parts, 0).unwrap(), packet.len());
+
+        let n = peer.recv(&mut read).unwrap();
+        assert_eq!(read[..4], [0, 0, 0, libc::AF_INET6 as u8]);
+        assert_eq!(read[4..n], packet);
     }
 
     #[tokio::test]

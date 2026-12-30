@@ -4,10 +4,18 @@
     reason = "tests assert on fixed shapes"
 )]
 
+use std::io;
 use std::sync::Arc;
 use std::time::Duration;
 
-use concord_common::{Address, BoxStream, BoxWrite, DialCx, Initiator, Outbound, PacketBuf};
+use concord_common::linger::until_closed;
+use concord_common::resets::Resets;
+use concord_common::stream_buffer::{
+    BufferRequirements, ReadBufferOptions, ReadRoom, StreamBuffer,
+};
+use concord_common::{
+    Address, BoxStream, BoxWrite, DialCx, Initiator, Outbound, PacketBuf, Stream,
+};
 use concord_config::proxy::ProxyKind;
 use concord_config::{Capabilities, ProxyParse, parse_proxy};
 use concord_tls::TrustStore;
@@ -18,8 +26,9 @@ use super::cipher::{Seal, Sealer, derive_key, hash_password};
 use super::meta::{self, Meta};
 use super::padding::{decode_low, encode_low, encoded_len, new_half_mask};
 use super::pattern::Pattern;
+use super::reader::Reader;
 use super::stream::MieruStream;
-use super::underlay::{Dialed, Reader, Underlay, Wire};
+use super::underlay::{Dialed, Handle, Underlay, Wire};
 use crate::BuildCtx;
 use crate::build_outbound;
 use crate::dgram::{Decoded, Decoder, Encoder};
@@ -28,6 +37,7 @@ use crate::util::lock;
 
 const USER: &str = "mieru-user";
 const PASSWORD: &str = "mieru-pass";
+const PIPE: usize = 1 << 20;
 
 fn key() -> [u8; 32] {
     derive_key(&hash_password(PASSWORD, USER), 1_730_000_000)
@@ -264,6 +274,11 @@ impl Server {
     }
 
     async fn send_data(&mut self, id: u32, payload: &[u8]) {
+        let out = self.sealed_data(id, payload);
+        self.sink.write_all(&out).await.unwrap();
+    }
+
+    fn sealed_data(&mut self, id: u32, payload: &[u8]) -> Vec<u8> {
         let meta = Meta::Data {
             kind: meta::DATA_S2C,
             id,
@@ -281,16 +296,25 @@ impl Server {
         out.extend_from_slice(b"xx");
         self.sealer.seal(&mut out, payload).unwrap();
         out.push(b'z');
-        self.sink.write_all(&out).await.unwrap();
+        out
     }
 }
 
 fn client(pattern: &str, factor: usize) -> (Arc<Underlay<Dialed>>, Server) {
-    let (near, far) = tokio::io::duplex(1 << 20);
+    let (near, far) = tokio::io::duplex(PIPE);
+    client_over(Box::new(near), far, pattern, factor)
+}
+
+fn client_over(
+    near: BoxStream,
+    far: DuplexStream,
+    pattern: &str,
+    factor: usize,
+) -> (Arc<Underlay<Dialed>>, Server) {
     let pattern = Arc::new(Pattern::parse(pattern).unwrap());
     let server = Server::new(far, &pattern);
     let underlay = Underlay::start(
-        Box::new(near),
+        near,
         &key(),
         USER,
         pattern,
@@ -302,7 +326,95 @@ fn client(pattern: &str, factor: usize) -> (Arc<Underlay<Dialed>>, Server) {
 
 fn session(underlay: &Arc<Underlay<Dialed>>, id: u32, request: Vec<u8>) -> MieruStream {
     let events = underlay.open_session(id).unwrap();
-    MieruStream::new(id, underlay.clone(), false, events, meta::MAX_PDU, request)
+    MieruStream::new(id, underlay.clone(), None, events, meta::MAX_PDU, request)
+}
+
+/// A pooled underlay with one session that has sent something.
+async fn uploading() -> (Arc<Underlay<Dialed>>, MieruStream, Server) {
+    let (near, far) = tokio::io::duplex(PIPE);
+    let ticket = Some(Resets::default().ticket());
+    let near = until_closed(Box::new(near), &crate::testing::test_tasks(), ticket);
+    let (underlay, mut server) = client_over(near, far, "", 1);
+    let mut stream = session(&underlay, 1, b"request".to_vec());
+    stream.write_all(b"upload").await.unwrap();
+    server
+        .reader
+        .segment(&ReadRoom::default(), &|| {})
+        .await
+        .unwrap();
+    (underlay, stream, server)
+}
+
+/// Reads the session's close and lets the client's writer finish with it.
+async fn closed(server: &mut Server) {
+    let close = server
+        .reader
+        .segment(&ReadRoom::default(), &|| {})
+        .await
+        .unwrap();
+    assert!(matches!(
+        close.meta,
+        Meta::Session {
+            kind: meta::CLOSE_REQUEST | meta::CLOSE_RESPONSE,
+            id: 1,
+            ..
+        }
+    ));
+    tokio::time::sleep(Duration::from_secs(1)).await;
+}
+
+/// The peer reads the end at once, and what it still sends is read.
+async fn ends_and_reads_on(mut server: Server) {
+    let end = tokio::time::timeout(
+        Duration::from_secs(1),
+        server.reader.segment(&ReadRoom::default(), &|| {}),
+    )
+    .await;
+    assert!(end.expect("the connection was kept").is_err());
+    let late = server.sink.write_all(&[0; PIPE * 2]);
+    let late = tokio::time::timeout(Duration::from_secs(1), late).await;
+    late.expect("the peer was not read on").unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_underlay_retired_before_its_last_close_is_written_ends_after_it() {
+    let (underlay, stream, mut server) = uploading().await;
+    drop(stream);
+    underlay.retire();
+    closed(&mut server).await;
+    ends_and_reads_on(server).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_underlay_retired_after_its_last_close_was_written_ends_the_same() {
+    let (underlay, mut stream, mut server) = uploading().await;
+    stream.shutdown().await.unwrap();
+    closed(&mut server).await;
+    drop(stream);
+    underlay.retire();
+    ends_and_reads_on(server).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_retired_underlay_ends_when_its_last_stream_lets_go() {
+    let (underlay, mut stream, mut server) = uploading().await;
+    stream.shutdown().await.unwrap();
+    closed(&mut server).await;
+    underlay.retire();
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert!(!underlay.is_closed());
+    drop(stream);
+    ends_and_reads_on(server).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_underlay_whose_last_session_the_peer_closed_ends_the_same() {
+    let (underlay, stream, mut server) = uploading().await;
+    server.send_session(meta::CLOSE_REQUEST, 1, &[]).await;
+    closed(&mut server).await;
+    drop(stream);
+    underlay.retire();
+    ends_and_reads_on(server).await;
 }
 
 #[tokio::test]
@@ -312,7 +424,11 @@ async fn the_first_write_carries_the_request_and_the_reply_is_stripped() {
     assert_eq!(stream.write(&[]).await.unwrap(), 0);
     stream.write_all(b"GET /").await.unwrap();
 
-    let opened = server.reader.segment(&|| {}).await.unwrap();
+    let opened = server
+        .reader
+        .segment(&ReadRoom::default(), &|| {})
+        .await
+        .unwrap();
     assert!(matches!(
         opened.meta,
         Meta::Session {
@@ -322,7 +438,7 @@ async fn the_first_write_carries_the_request_and_the_reply_is_stripped() {
         }
     ));
     assert_eq!(
-        opened.payload,
+        opened.payload.as_slice(),
         [
             5, 1, 0, 1, 127, 0, 0, 1, 0, 80, b'G', b'E', b'T', b' ', b'/'
         ]
@@ -337,7 +453,11 @@ async fn the_first_write_carries_the_request_and_the_reply_is_stripped() {
     assert_eq!(&got, b"ok");
 
     stream.write_all(b"more").await.unwrap();
-    let data = server.reader.segment(&|| {}).await.unwrap();
+    let data = server
+        .reader
+        .segment(&ReadRoom::default(), &|| {})
+        .await
+        .unwrap();
     assert!(matches!(
         data.meta,
         Meta::Data {
@@ -346,13 +466,17 @@ async fn the_first_write_carries_the_request_and_the_reply_is_stripped() {
             ..
         }
     ));
-    assert_eq!(data.payload, b"more");
+    assert_eq!(data.payload.as_slice(), b"more");
 
     server.send_session(meta::CLOSE_REQUEST, 9, &[]).await;
     let mut rest = Vec::new();
     stream.read_to_end(&mut rest).await.unwrap();
     assert!(rest.is_empty());
-    let ack = server.reader.segment(&|| {}).await.unwrap();
+    let ack = server
+        .reader
+        .segment(&ReadRoom::default(), &|| {})
+        .await
+        .unwrap();
     assert!(matches!(
         ack.meta,
         Meta::Session {
@@ -381,7 +505,11 @@ async fn sessions_share_one_connection_and_keep_their_own_data() {
     }
     let mut ids = Vec::new();
     for _ in 0..2 {
-        let segment = server.reader.segment(&|| {}).await.unwrap();
+        let segment = server
+            .reader
+            .segment(&ReadRoom::default(), &|| {})
+            .await
+            .unwrap();
         if let Meta::Session { id, .. } = segment.meta {
             ids.push(id);
         }
@@ -403,7 +531,11 @@ async fn sessions_share_one_connection_and_keep_their_own_data() {
     assert_eq!(&got, b"two");
 
     drop(first);
-    let closed = server.reader.segment(&|| {}).await.unwrap();
+    let closed = server
+        .reader
+        .segment(&ReadRoom::default(), &|| {})
+        .await
+        .unwrap();
     assert!(matches!(
         closed.meta,
         Meta::Session {
@@ -422,7 +554,11 @@ async fn a_large_first_write_goes_as_data_after_an_empty_open() {
     let mut stream = session(&underlay, 5, vec![5, 1, 0, 1, 1, 2, 3, 4, 0, 1]);
     let big = vec![7u8; 5000];
     assert_eq!(stream.write(&big).await.unwrap(), 5000);
-    let opened = server.reader.segment(&|| {}).await.unwrap();
+    let opened = server
+        .reader
+        .segment(&ReadRoom::default(), &|| {})
+        .await
+        .unwrap();
     assert!(matches!(
         opened.meta,
         Meta::Session {
@@ -431,9 +567,13 @@ async fn a_large_first_write_goes_as_data_after_an_empty_open() {
             ..
         }
     ));
-    let data = server.reader.segment(&|| {}).await.unwrap();
+    let data = server
+        .reader
+        .segment(&ReadRoom::default(), &|| {})
+        .await
+        .unwrap();
     assert_eq!(data.payload.len(), 5010);
-    assert_eq!(&data.payload[..3], [5, 1, 0]);
+    assert_eq!(&data.payload.as_slice()[..3], [5, 1, 0]);
 }
 
 #[tokio::test]
@@ -447,7 +587,11 @@ async fn a_low_entropy_pattern_sends_low_entropy_data() {
     let (underlay, mut server) = client(&encoded, 1);
     let mut stream = session(&underlay, 4, vec![5, 1, 0, 1, 1, 2, 3, 4, 0, 1]);
     stream.write_all(b"hello low entropy").await.unwrap();
-    let opened = server.reader.segment(&|| {}).await.unwrap();
+    let opened = server
+        .reader
+        .segment(&ReadRoom::default(), &|| {})
+        .await
+        .unwrap();
     assert!(matches!(
         opened.meta,
         Meta::Session {
@@ -456,7 +600,11 @@ async fn a_low_entropy_pattern_sends_low_entropy_data() {
             ..
         }
     ));
-    let data = server.reader.segment(&|| {}).await.unwrap();
+    let data = server
+        .reader
+        .segment(&ReadRoom::default(), &|| {})
+        .await
+        .unwrap();
     assert!(matches!(
         data.meta,
         Meta::Data {
@@ -464,7 +612,7 @@ async fn a_low_entropy_pattern_sends_low_entropy_data() {
             ..
         }
     ));
-    assert_eq!(&data.payload[10..], b"hello low entropy");
+    assert_eq!(&data.payload.as_slice()[10..], b"hello low entropy");
 }
 
 #[tokio::test]
@@ -472,7 +620,11 @@ async fn a_dead_connection_fails_the_read_but_not_the_shutdown() {
     let (underlay, mut server) = client("", 1);
     let mut stream = session(&underlay, 3, vec![5, 1, 0, 1, 1, 2, 3, 4, 0, 1]);
     stream.write_all(b"x").await.unwrap();
-    server.reader.segment(&|| {}).await.unwrap();
+    server
+        .reader
+        .segment(&ReadRoom::default(), &|| {})
+        .await
+        .unwrap();
     server
         .send_data(3, &[5, 0, 0, 1, 0, 0, 0, 0, 0, 0, b'x'])
         .await;
@@ -493,7 +645,11 @@ async fn a_socks_error_reply_fails_the_read() {
     let (underlay, mut server) = client("", 1);
     let mut stream = session(&underlay, 6, vec![5, 1, 0, 1, 1, 2, 3, 4, 0, 1]);
     stream.write_all(b"x").await.unwrap();
-    server.reader.segment(&|| {}).await.unwrap();
+    server
+        .reader
+        .segment(&ReadRoom::default(), &|| {})
+        .await
+        .unwrap();
     server.send_data(6, &[5, 5, 0, 1, 0, 0, 0, 0, 0, 0]).await;
     let mut buf = [0u8; 4];
     let err = stream.read(&mut buf).await.unwrap_err();
@@ -614,6 +770,7 @@ async fn an_underlay_made_across_a_reset_is_not_kept() {
         lock(&node.pool.underlays)
             .live
             .iter()
+            .filter_map(std::sync::Weak::upgrade)
             .all(|underlay| underlay.is_closed()),
         "the underlay made before the reset is still pooled"
     );
@@ -639,6 +796,8 @@ impl Wire for Candidate {
     fn usable(&self) -> bool {
         self.usable
     }
+
+    fn retire(&self) {}
 }
 
 #[test]
@@ -649,8 +808,9 @@ fn the_pool_picks_only_usable_underlays_or_a_new_dial() {
     assert!(pool.pick(1).is_none());
     let add = |closed, usable| {
         let wire: Arc<dyn Wire> = Arc::new(Candidate { closed, usable });
-        assert!(pool.add(wire.clone(), &pool.ticket()));
-        wire
+        let handle = Arc::new(Handle { wire, pooled: true });
+        assert!(pool.add(&handle, &pool.ticket()));
+        handle
     };
     add(true, true);
     let first = add(false, true);
@@ -662,8 +822,8 @@ fn the_pool_picks_only_usable_underlays_or_a_new_dial() {
         let mut seen = [false; 3];
         for _ in 0..1024 {
             match pool.pick(factor) {
-                Some(wire) if Arc::ptr_eq(&wire, &first) => seen[0] = true,
-                Some(wire) if Arc::ptr_eq(&wire, &second) => seen[1] = true,
+                Some(picked) if Arc::ptr_eq(&picked, &first) => seen[0] = true,
+                Some(picked) if Arc::ptr_eq(&picked, &second) => seen[1] = true,
                 Some(_) => panic!("picked a closed underlay"),
                 None => seen[2] = true,
             }
@@ -673,8 +833,76 @@ fn the_pool_picks_only_usable_underlays_or_a_new_dial() {
 
     add(false, false);
     for _ in 0..128 {
-        if let Some(wire) = pool.pick(1) {
-            assert!(wire.usable() && !wire.is_closed());
+        if let Some(picked) = pool.pick(1) {
+            assert!(picked.wire.usable() && !picked.wire.is_closed());
         }
     }
+}
+
+#[test]
+fn a_payload_is_sealed_after_what_is_there_and_refused_once_altered() {
+    let data = crate::testing::pattern(32 * 1024);
+    let pattern = Pattern::parse("").unwrap();
+    let mut sealer = Sealer::new(&key(), USER, pattern.nonce.clone());
+    let mut wire = b"prefix".to_vec();
+    sealer.seal(&mut wire, &data).unwrap();
+    let (nonce, sealed) = wire
+        .strip_prefix(b"prefix")
+        .unwrap()
+        .split_at(meta::NONCE_LEN);
+    assert_eq!(sealed.len(), data.len() + meta::TAG_LEN);
+    let open = |sealed: &[u8]| {
+        let mut opener = super::cipher::Opener::new(&key());
+        opener.start(nonce).unwrap();
+        opener.open(sealed)
+    };
+    assert!(open(sealed).unwrap() == data);
+    let mut altered = sealed.to_vec();
+    altered[9] ^= 1;
+    assert!(open(&altered).is_err());
+    assert!(open(&sealed[..5]).is_err());
+}
+
+/// Takes what arrives next as a relay does.
+async fn take(stream: &mut MieruStream, options: ReadBufferOptions) -> io::Result<StreamBuffer> {
+    let read = std::future::poll_fn(|cx| stream.poll_read_buffer(cx, options));
+    let read = tokio::time::timeout(Duration::from_secs(600), read).await;
+    read.expect("nothing arrived")
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_download_is_opened_where_the_relay_takes_it_and_a_forged_one_never_reaches_it() {
+    let (underlay, mut server) = client("", 1);
+    let mut stream = session(&underlay, 9, vec![5]);
+    stream.write_all(b"x").await.unwrap();
+    server.send_session(meta::OPEN_RESPONSE, 9, &[]).await;
+    server
+        .send_data(9, &[5, 0, 0, 1, 0, 0, 0, 0, 0, 0, b'o', b'k'])
+        .await;
+    let writer = BufferRequirements {
+        front: 20,
+        rear: 16,
+        ..Default::default()
+    };
+    let options = ReadBufferOptions::for_copy(Default::default(), writer).unwrap();
+    let first = take(&mut stream, options).await.unwrap();
+    assert_eq!(first.as_slice(), b"ok");
+
+    let data: Vec<u8> = (0..meta::MAX_PDU).map(|n| (n % 251) as u8).collect();
+    for len in [data.len(), 1] {
+        let (got, ()) = tokio::join!(
+            take(&mut stream, options),
+            server.send_data(9, &data[..len])
+        );
+        let got = got.unwrap();
+        assert!(got.as_slice() == &data[..len]);
+        assert_eq!((got.headroom(), got.tailroom()), (20, 16), "copied");
+    }
+
+    let mut forged = server.sealed_data(9, b"forged");
+    let tag_end = forged.len() - 2;
+    forged[tag_end] ^= 1;
+    server.sink.write_all(&forged).await.unwrap();
+    let got = take(&mut stream, options).await;
+    assert!(got.is_err() || got.is_ok_and(|b| b.is_empty()), "forged");
 }

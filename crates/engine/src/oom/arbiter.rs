@@ -8,6 +8,8 @@ use std::time::Duration;
 use concord_common::Tasks;
 use concord_common::pressure::{MemoryPressure, PressurePublisher};
 use concord_common::sync::lock;
+use concord_mitm::{PRESSURE_NO_BODIES, PRESSURE_NO_SCRIPTS, PRESSURE_NONE, PRESSURE_RELAY};
+use tokio::sync::Notify;
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
@@ -17,17 +19,17 @@ const PRESSURE_HOLD: Duration = Duration::from_secs(60);
 
 fn host_to_pool_pressure(level: u8) -> MemoryPressure {
     match level {
-        0 | 1 => MemoryPressure::None,
-        2 => MemoryPressure::Warning,
-        3..=u8::MAX => MemoryPressure::Critical,
+        PRESSURE_NONE | PRESSURE_NO_SCRIPTS => MemoryPressure::None,
+        PRESSURE_NO_BODIES => MemoryPressure::Warning,
+        PRESSURE_RELAY..=u8::MAX => MemoryPressure::Critical,
     }
 }
 
 fn watchdog_to_mitm_level(level: MemoryPressure) -> u8 {
     match level {
-        MemoryPressure::None => 0,
-        MemoryPressure::Warning => 2,
-        MemoryPressure::Critical => 3,
+        MemoryPressure::None => PRESSURE_NONE,
+        MemoryPressure::Warning => PRESSURE_NO_BODIES,
+        MemoryPressure::Critical => PRESSURE_RELAY,
     }
 }
 
@@ -80,24 +82,54 @@ pub(crate) struct PressureArbiter {
     life: Arc<Lifecycle>,
     levels: Mutex<Levels>,
     publisher: PressurePublisher,
+    /// Has the watchdog sample at once.
+    wake: Arc<Notify>,
     mitm: Arc<MitmService>,
     tasks: Tasks,
+    /// On a host with a memory budget MITM goes on until the watchdog triggers.
+    has_budget: bool,
 }
 
 impl PressureArbiter {
-    pub(crate) fn new(mitm: Arc<MitmService>, tasks: Tasks, life: Arc<Lifecycle>) -> Self {
+    pub(crate) fn new(
+        mitm: Arc<MitmService>,
+        tasks: Tasks,
+        life: Arc<Lifecycle>,
+        has_budget: bool,
+    ) -> Self {
         Self {
             life,
             levels: Mutex::default(),
             publisher: PressurePublisher::new(),
+            wake: Arc::default(),
             mitm,
             tasks,
+            has_budget,
+        }
+    }
+
+    fn mitm_level(&self, levels: &Levels) -> u8 {
+        if self.has_budget && levels.watchdog < MemoryPressure::Critical {
+            return PRESSURE_NONE;
+        }
+        levels.effective_mitm()
+    }
+
+    pub(super) fn wake(&self) -> &Arc<Notify> {
+        &self.wake
+    }
+
+    /// Work that found the process where the watchdog arms. Between two samples of an unarmed
+    /// watchdog it can go far past that; an armed one keeps its own pace.
+    pub(crate) fn line_reached(&self) {
+        if lock(&self.levels).watchdog == MemoryPressure::None {
+            self.wake.notify_one();
         }
     }
 
     fn publish_locked(&self, levels: &Levels) {
         self.publisher.set(levels.effective_pool());
-        self.mitm.apply_effective_pressure(levels.effective_mitm());
+        self.mitm.apply_effective_pressure(self.mitm_level(levels));
     }
 
     /// Claims the lifetime and clears in one hold of `levels`, after any action under way.
@@ -118,7 +150,7 @@ impl PressureArbiter {
     pub(crate) fn install_mitm<T>(&self, swap: impl FnOnce(u8) -> T) -> T {
         let levels = lock(&self.levels);
         self.publisher.set(levels.effective_pool());
-        swap(levels.effective_mitm())
+        swap(self.mitm_level(&levels))
     }
 
     /// The token check and synchronous effects share the lock used by revocation and `clear`.
@@ -150,7 +182,7 @@ impl PressureArbiter {
         level: i32,
         on_high_pressure: impl FnOnce(),
     ) {
-        let level = u8::try_from(level.clamp(0, 3)).unwrap_or(0);
+        let level = u8::try_from(level.clamp(0, PRESSURE_RELAY.into())).unwrap_or(0);
         let held = {
             let mut levels = lock(&self.levels);
             if !self.life.is_open() {
@@ -166,7 +198,7 @@ impl PressureArbiter {
             self.tasks
                 .spawn_to_end(run_host_hold_timer(Arc::downgrade(self), deadline, stop));
         }
-        if level >= 2 {
+        if level >= PRESSURE_NO_BODIES {
             on_high_pressure();
         }
     }

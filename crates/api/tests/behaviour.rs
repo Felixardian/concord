@@ -3,7 +3,7 @@
     reason = "the peers here stand for the outside world, not the core's own sockets"
 )]
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::net::Ipv4Addr;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -15,7 +15,7 @@ use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use concord_api::{
     Control, ControlOptions, ControlService, Delivery, EventBus, EventStream, LogBridge,
 };
-use concord_engine::{Engine, EngineConfig};
+use concord_engine::{DelayTarget, Engine, EngineConfig, StatusRanges};
 use concord_platform::NativePlatform;
 use concord_proto::types::*;
 use concord_proto::{ApiError, ErrorData};
@@ -102,7 +102,10 @@ impl Rig {
     }
 
     async fn groups(&self) -> ProxyGroups {
-        self.control.proxy_groups(Empty {}).await.unwrap()
+        self.control
+            .proxy_groups(ProxyGroupsParams::default())
+            .await
+            .unwrap()
     }
 
     fn profile(&self, name: &str) -> ProfileRef {
@@ -454,7 +457,11 @@ async fn an_apply_leaves_a_config_that_loads_alone() {
     control.config_apply(replay).await.unwrap();
     let general = control.config_general(Empty {}).await.unwrap();
     assert_eq!(general.mode, TunnelMode::Global);
-    let rules = control.rule_list(Empty {}).await.unwrap().rules;
+    let rules = control
+        .rule_list(ListParams::default())
+        .await
+        .unwrap()
+        .rules;
     let kinds: Vec<_> = rules
         .iter()
         .map(|rule| (rule.kind.as_str(), rule.payload.as_str()))
@@ -464,7 +471,10 @@ async fn an_apply_leaves_a_config_that_loads_alone() {
         [("Domain", "first.test"), ("Match", "")],
         "{kinds:?}"
     );
-    let groups = control.proxy_groups(Empty {}).await.unwrap();
+    let groups = control
+        .proxy_groups(ProxyGroupsParams::default())
+        .await
+        .unwrap();
     assert!(groups.nodes.iter().any(|node| node.name == "a"));
     control.shutdown().await;
 
@@ -493,35 +503,49 @@ async fn a_profile_with_a_wrongly_typed_key_is_rejected_when_it_is_read() {
     rig.finish().await;
 }
 
+/// An address rule set of `count` separate /24 networks, stored in one uncompressed zstd block.
+fn address_mrs(count: u32) -> Vec<u8> {
+    let mut body = b"MRS\x01\x01".to_vec();
+    body.extend(i64::from(count).to_be_bytes());
+    body.extend(0i64.to_be_bytes());
+    body.push(1);
+    body.extend(i64::from(count).to_be_bytes());
+    for index in 0..count {
+        let first = 0x0a00_0000 + index * 512;
+        for address in [first, first + 255] {
+            body.extend(Ipv4Addr::from(address).to_ipv6_mapped().octets());
+        }
+    }
+    let size = u32::try_from(body.len()).unwrap();
+    let mut frame = vec![0x28, 0xb5, 0x2f, 0xfd, 0xa0];
+    frame.extend(size.to_le_bytes());
+    frame.extend(&(size << 3 | 1).to_le_bytes()[..3]);
+    frame.extend(body);
+    frame
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_large_result_goes_to_the_file_the_caller_names_and_only_inside_the_home() {
     let rig = Rig::new().await;
-    let mut text = String::from("mode: rule\nrules:\n");
-    for index in 0..40_000 {
-        text.push_str(&format!(
-            "  - DOMAIN-SUFFIX,host-{index}.example.com,DIRECT\n"
-        ));
-    }
-    text.push_str("  - MATCH,DIRECT\n");
-    std::fs::write(rig.home.join("big.yaml"), &text).unwrap();
-    let read = |output| ConfigDecryptParams {
-        profile: rig.profile("big.yaml"),
-        key: String::new(),
+    std::fs::write(rig.home.join("big.mrs"), address_mrs(4000)).unwrap();
+    let read = |output| RuleSetDumpParams {
+        profile: rig.profile("big.mrs"),
         output,
     };
 
     let inline = rig
         .control
-        .config_decrypt(read(Output::default()))
+        .rule_set_dump(read(Output::default()))
         .await
         .unwrap();
-    assert_eq!(inline.text.as_deref(), Some(text.as_str()));
+    let text = inline.text.unwrap();
+    assert_eq!(text.lines().count(), 4000);
     assert!(inline.file.is_none() && inline.size.is_none());
 
-    let target = rig.home.join("out").join("big.yaml");
+    let target = rig.home.join("out").join("big.txt");
     let written = rig
         .control
-        .config_decrypt(read(Output::File {
+        .rule_set_dump(read(Output::File {
             file: target.to_str().unwrap().into(),
         }))
         .await
@@ -534,9 +558,9 @@ async fn a_large_result_goes_to_the_file_the_caller_names_and_only_inside_the_ho
 
     let outside = rig
         .control
-        .config_decrypt(read(Output::File {
+        .rule_set_dump(read(Output::File {
             file: std::env::temp_dir()
-                .join("concord-outside.yaml")
+                .join("concord-outside.txt")
                 .to_str()
                 .unwrap()
                 .into(),
@@ -554,14 +578,14 @@ async fn a_large_result_goes_to_the_file_the_caller_names_and_only_inside_the_ho
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_rule_set_that_does_not_compile_names_its_reason() {
+async fn a_rule_set_that_cannot_be_read_names_its_reason() {
     let rig = Rig::new().await;
     let rules = rig.home.join("providers").join("rules");
     std::fs::create_dir_all(&rules).unwrap();
     std::fs::write(rules.join("broken.mrs"), [0x28, 0xb5, 0x2f, 0xfd, 0, 0]).unwrap();
     let error = rig
         .control
-        .rule_set_compile(RuleSetCompileParams {
+        .rule_set_inspect(RuleSetCompileParams {
             name: "broken.mrs".to_string(),
             url: None,
             refuse_empty: false,
@@ -580,8 +604,9 @@ async fn a_missing_file_is_not_found_and_not_a_bare_message() {
     let rig = Rig::new().await;
     let error = rig
         .control
-        .profile_inspect(ProfileParams {
-            profile: rig.profile("absent.yaml"),
+        .rule_set_dump(RuleSetDumpParams {
+            profile: rig.profile("absent.mrs"),
+            output: Output::Inline { inline: true },
         })
         .await
         .unwrap_err();
@@ -994,6 +1019,138 @@ async fn an_apply_does_not_wait_for_a_provider_download() {
     rig.finish().await;
 }
 
+const LISTS: &str = "proxies:
+  - {name: tokyo-1, type: socks5, server: 192.0.2.1, port: 1}
+  - {name: tokyo-2, type: socks5, server: 192.0.2.2, port: 1}
+  - {name: osaka, type: socks5, server: 192.0.2.3, port: 1}
+proxy-groups:
+  - {name: S, type: select, proxies: [tokyo-1, tokyo-2, osaka]}
+  - {name: O, type: select, proxies: [osaka, S]}
+rules:
+  - DOMAIN,a.test,O
+  - DOMAIN-SUFFIX,Tokyo.test,S
+  - DOMAIN,b.test,O
+  - DOMAIN,tokyo.example,S
+  - MATCH,S
+";
+
+#[tokio::test]
+async fn a_client_that_asks_for_whole_lists_gets_the_answers_it_always_got() {
+    let rig = Rig::new().await;
+    rig.write_config(LISTS);
+    rig.apply().await.unwrap();
+    let whole = || serde_json::from_str::<ListParams>("{}").unwrap();
+
+    let rules = rig.control.rule_list(whole()).await.unwrap();
+    assert_eq!(
+        serde_json::to_string(&rules).unwrap(),
+        concat!(
+            r#"{"rules":[{"type":"Domain","payload":"a.test","target":"O"},"#,
+            r#"{"type":"DomainSuffix","payload":"tokyo.test","target":"S"},"#,
+            r#"{"type":"Domain","payload":"b.test","target":"O"},"#,
+            r#"{"type":"Domain","payload":"tokyo.example","target":"S"},"#,
+            r#"{"type":"Match","payload":"","target":"S"}]}"#,
+        )
+    );
+
+    let groups = rig
+        .control
+        .proxy_groups(serde_json::from_str("{}").unwrap());
+    let groups = groups.await.unwrap();
+    assert_eq!(
+        serde_json::to_string(&groups).unwrap(),
+        concat!(
+            r#"{"order":["GLOBAL","S","O"],"groups":["#,
+            r#"{"name":"S","type":"Selector","now":"tokyo-1","all":["tokyo-1","tokyo-2","osaka"],"testUrl":"","hidden":false,"icon":"","emptyFallback":"COMPATIBLE"},"#,
+            r#"{"name":"O","type":"Selector","now":"osaka","all":["osaka","S"],"testUrl":"","hidden":false,"icon":"","emptyFallback":"COMPATIBLE"},"#,
+            r#"{"name":"GLOBAL","type":"Selector","now":"DIRECT","all":["DIRECT","REJECT","tokyo-1","tokyo-2","osaka","S","O"],"testUrl":"","hidden":true,"icon":"","emptyFallback":"COMPATIBLE"}"#,
+            r#"],"nodes":[{"name":"DIRECT","type":"Direct"},{"name":"REJECT","type":"Reject"},{"name":"REJECT-DROP","type":"RejectDrop"},"#,
+            r#"{"name":"COMPATIBLE","type":"Compatible"},{"name":"PASS","type":"Pass"},{"name":"PASS-RULE","type":"PassRule"},"#,
+            r#"{"name":"tokyo-1","type":"Socks5"},{"name":"tokyo-2","type":"Socks5"},{"name":"osaka","type":"Socks5"}]}"#,
+        )
+    );
+    rig.finish().await;
+}
+
+#[tokio::test]
+async fn part_of_a_list_says_how_much_more_there_is_and_where_a_rule_stands() {
+    let rig = Rig::new().await;
+    rig.write_config(LISTS);
+    rig.apply().await.unwrap();
+    let of = |search: Option<&str>, limit| ListParams {
+        search: search.map(str::to_owned),
+        limit,
+    };
+    let rules = async |of| {
+        let list = rig.control.rule_list(of).await.unwrap();
+        let rules = list.rules.into_iter();
+        let rules = rules.map(|rule| (rule.index, rule.payload));
+        (rules.collect::<Vec<_>>(), list.more)
+    };
+    let row = |index, payload: &str| (Some(index), payload.to_owned());
+    let (first, second) = (row(1, "tokyo.test"), row(3, "tokyo.example"));
+    assert_eq!(
+        rules(of(Some("TOKYO"), None)).await,
+        (vec![first.clone(), second], None)
+    );
+    assert_eq!(
+        rules(of(Some("tokyo"), Some(1))).await,
+        (vec![first], Some(1))
+    );
+    assert_eq!(rules(of(None, Some(0))).await, (vec![], Some(5)));
+
+    let list = rig.control.proxy_groups(ProxyGroupsParams {
+        members: of(Some("Tokyo"), Some(1)),
+        ..Default::default()
+    });
+    let list = list.await.unwrap();
+    assert_eq!(list.order, ["GLOBAL", "S", "O"]);
+    let members = |name: &str| {
+        let group = list.groups.iter().find(|group| group.name == name);
+        let group = group.unwrap();
+        (group.all.clone().unwrap(), group.more)
+    };
+    assert_eq!(members("S"), (vec!["tokyo-1".to_owned()], Some(1)));
+    assert_eq!(members("O"), (vec![], None));
+    let nodes: Vec<_> = list.nodes.iter().map(|node| &node.name).collect();
+    assert_eq!(nodes, ["tokyo-1"], "only those a group still lists");
+    rig.finish().await;
+}
+
+#[tokio::test]
+async fn a_client_that_names_a_group_gets_that_one_alone() {
+    let rig = Rig::new().await;
+    rig.write_config(LISTS);
+    rig.apply().await.unwrap();
+    let listed = async |group: &str, limit| {
+        let members = ListParams {
+            limit,
+            ..Default::default()
+        };
+        let group = Some(group.to_owned());
+        let list = rig
+            .control
+            .proxy_groups(ProxyGroupsParams { group, members });
+        let list = list.await.unwrap();
+        assert_eq!(list.order, ["GLOBAL", "S", "O"]);
+        let nodes: Vec<_> = list.nodes.into_iter().map(|node| node.name).collect();
+        let groups = list.groups.into_iter();
+        let groups = groups.map(|group| (group.name, group.all.unwrap().join(" "), group.more));
+        (groups.collect::<Vec<_>>(), nodes.join(" "))
+    };
+    let of = |name: &str, all: &str, more, nodes: &str| {
+        let group = (name.to_owned(), all.to_owned(), more);
+        (vec![group], nodes.to_owned())
+    };
+    assert_eq!(listed("O", None).await, of("O", "osaka S", None, "osaka"));
+    assert_eq!(
+        listed("S", Some(1)).await,
+        of("S", "tokyo-1", Some(2), "tokyo-1")
+    );
+    assert_eq!(listed("o", None).await, (vec![], String::new()));
+    rig.finish().await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn proxy_groups_have_the_order_the_shape_and_the_literal_names_dart_reads() {
     let rig = Rig::new().await;
@@ -1138,7 +1295,10 @@ async fn a_provider_has_the_subscription_numbers_and_an_update_time_in_milliseco
     assert!((now - updated).abs() < 60_000, "{updated} vs {now}");
     let one = rig
         .control
-        .provider_get(ProviderNameParams { name: "sub".into() })
+        .provider_get(ProviderNameParams {
+            name: "sub".into(),
+            kind: None,
+        })
         .await
         .unwrap();
     assert_eq!(one.count, 1);
@@ -1146,10 +1306,97 @@ async fn a_provider_has_the_subscription_numbers_and_an_update_time_in_milliseco
         .control
         .provider_get(ProviderNameParams {
             name: "nope".into(),
+            kind: None,
         })
         .await
         .unwrap_err();
     assert!(matches!(missing.data, ErrorData::NotFound { .. }));
+    rig.finish().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_kind_reaches_the_one_of_two_providers_with_one_name_and_never_the_other() {
+    const PROXY: Option<ProviderKind> = Some(ProviderKind::Proxy);
+    const RULE: Option<ProviderKind> = Some(ProviderKind::Rule);
+    let node =
+        |name: &str| format!("  - {{name: {name}, type: socks5, server: 192.0.2.1, port: 1}}\n");
+    let nodes = subscription_server(
+        "proxies:\n  - {name: one, type: socks5, server: 192.0.2.1, port: 1}\n",
+    )
+    .await;
+    let rules = subscription_server("payload:\n  - DOMAIN,a.test\n").await;
+    let rig = Rig::new().await;
+    let rule_set = |name: &str| {
+        format!(
+            "  {name}: {{type: http, behavior: classical, url: 'http://127.0.0.1:{rules}/{name}', path: rules/{name}.yaml}}\n"
+        )
+    };
+    rig.write_config(&format!(
+        "proxy-providers:\n  both: {{type: http, url: 'http://127.0.0.1:{nodes}/', path: providers/both.yaml}}\n\
+         rule-providers:\n{}{}\
+         proxy-groups:\n  - {{name: G, type: select, use: [both]}}\n\
+         rules:\n  - RULE-SET,both,REJECT\n  - RULE-SET,alone,REJECT\n  - MATCH,DIRECT\n",
+        rule_set("both"),
+        rule_set("alone"),
+    ));
+    let watched = rig.control.events_watch(EventsWatchParams::default());
+    let mut events = watched.await.unwrap().events;
+    rig.apply().await.unwrap();
+    for _ in 0..3 {
+        eventually(&mut events, |event| {
+            loaded(event, "both") || loaded(event, "alone")
+        })
+        .await;
+    }
+
+    let control = &rig.control;
+    let named = |name: &str, kind| ProviderNameParams {
+        name: name.into(),
+        kind,
+    };
+    let load = |name: &str, kind, data: &str| {
+        control.provider_side_load(ProviderSideLoadParams {
+            name: name.into(),
+            kind,
+            data: data.into(),
+        })
+    };
+    let counts = async || {
+        let proxy = control.provider_get(named("both", PROXY)).await.unwrap();
+        let rule = control.provider_get(named("both", RULE)).await.unwrap();
+        assert_eq!((Some(proxy.kind), Some(rule.kind)), (PROXY, RULE));
+        (proxy.count, rule.count)
+    };
+    assert_eq!(counts().await, (1, 1));
+    let two_nodes = format!("proxies:\n{}{}", node("two"), node("three"));
+    let three_rules = "payload:\n  - DOMAIN,b.test\n  - DOMAIN,c.test\n  - DOMAIN,d.test\n";
+    load("both", PROXY, &two_nodes).await.unwrap();
+    assert_eq!(counts().await, (2, 1));
+    load("both", RULE, three_rules).await.unwrap();
+    assert_eq!(counts().await, (2, 3));
+    let kept = |file: &str| std::fs::read_to_string(rig.home.join(file)).unwrap();
+    assert_eq!(kept("providers/both.yaml"), two_nodes);
+    assert_eq!(kept("rules/both.yaml"), three_rules);
+    let updated = control.provider_update(named("both", PROXY));
+    updated.await.unwrap();
+    assert_eq!(counts().await, (1, 3));
+    load("both", PROXY, &two_nodes).await.unwrap();
+    let updated = control.provider_update(named("both", RULE));
+    updated.await.unwrap();
+    assert_eq!(counts().await, (2, 1));
+
+    let either = control.provider_get(named("both", None)).await.unwrap();
+    assert_eq!(either.kind, ProviderKind::Rule);
+    let missing = [
+        control.provider_get(named("alone", PROXY)).await.err(),
+        control.provider_update(named("alone", PROXY)).await.err(),
+        load("alone", PROXY, three_rules).await.err(),
+    ];
+    for error in missing {
+        assert!(matches!(error.unwrap().data, ErrorData::NotFound { .. }));
+    }
+    let alone = control.provider_get(named("alone", None)).await.unwrap();
+    assert_eq!(alone.count, 1);
     rig.finish().await;
 }
 
@@ -1379,12 +1626,15 @@ async fn a_patch_whose_request_goes_away_still_takes_its_controller_settings() {
     let address = format!("127.0.0.1:{}", port_to_bind_later());
     let mut request = Box::pin(rig.control.config_patch(ConfigPatchParams {
         mode: Some(TunnelMode::Global),
-        external_controller: Some(address.clone()),
-        secret: Some("s3cret".into()),
-        external_controller_cors: Some(ControllerCorsPatch {
-            allow_origins: Some(vec!["https://a.test".into()]),
-            allow_private_network: Some(false),
-        }),
+        host: HostSettings {
+            external_controller: Some(address.clone()),
+            secret: Some("s3cret".into()),
+            external_controller_cors: Some(ControllerCorsPatch {
+                allow_origins: Some(vec!["https://a.test".into()]),
+                allow_private_network: Some(false),
+            }),
+            ..HostSettings::default()
+        },
         ..ConfigPatchParams::default()
     }));
     // On one thread the commit this poll hands over has not run when the request goes away.
@@ -1830,6 +2080,62 @@ async fn connection_close_preserves_empty_unknown_duplicate_and_all_precedence()
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_watch_of_the_newest_connections_counts_the_others_and_tells_their_close() {
+    let rig = Rig::new().await;
+    let proxy = port_to_bind_later();
+    rig.write_config(&format!("mixed-port: {proxy}\nrules:\n  - MATCH,DIRECT\n"));
+    rig.apply().await.unwrap();
+    rig.control.engine_start(Default::default()).await.unwrap();
+    let target_port = echo_target().await;
+    let mut streams = Vec::new();
+    for count in 1..=3 {
+        streams.push(through_the_proxy(proxy, target_port).await);
+        timeout(PATIENCE, async {
+            while rig.engine.connection_count() < count {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("the connection is open");
+    }
+    let of = |limit| ConnectionWatchParams {
+        limit,
+        ..Default::default()
+    };
+    let snapshot = async |limit| {
+        let mut watch = rig.control.connection_watch(of(limit)).await.unwrap();
+        watch.snapshot.take().unwrap()
+    };
+    let ids = |snapshot: &ConnectionSnapshot| {
+        let ids = snapshot.connections.iter().map(|connection| connection.id);
+        ids.collect::<Vec<_>>()
+    };
+
+    for limit in [None, Some(3), Some(4)] {
+        let whole = snapshot(limit).await;
+        assert_eq!((whole.connections.len(), whole.more), (3, None));
+        assert!(!serde_json::to_string(&whole).unwrap().contains("more"));
+    }
+    let mut all = ids(&snapshot(None).await);
+    all.sort_unstable();
+
+    let mut watch = rig.control.connection_watch(of(Some(2))).await.unwrap();
+    let newest = watch.snapshot.take().unwrap();
+    assert_eq!((ids(&newest), newest.more), (all[1..].to_vec(), Some(1)));
+
+    streams.push(through_the_proxy(proxy, target_port).await);
+    let opened = eventually(&mut watch.events, |delta| !delta.opened.is_empty()).await;
+    let opened: Vec<_> = opened.opened.iter().map(|opened| opened.id).collect();
+    assert!(opened.len() == 1 && opened[0] > all[2], "{opened:?}");
+    drop(streams.remove(0));
+    let closed = eventually(&mut watch.events, |delta| !delta.closed.is_empty()).await;
+    assert_eq!(closed.closed, all[..1]);
+    assert_eq!(closed.ended[0].id, all[0]);
+    drop(watch);
+    rig.finish().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_closed_connection_brings_its_final_totals_to_a_watch_without_counters() {
     let rig = Rig::new().await;
     let proxy = port_to_bind_later();
@@ -2244,6 +2550,8 @@ async fn a_network_update_drops_the_dns_connections_of_the_old_network() {
                 dns_servers: None,
                 interface_changed,
                 network: None,
+                default_interface: None,
+                gateway: None,
             })
             .await
             .unwrap();
@@ -2568,12 +2876,120 @@ async fn a_connection_names_the_position_of_the_rule_that_decided_it() {
         );
         streams.push(stream);
     }
-    let rules = rig.control.rule_list(Empty::default()).await.unwrap();
+    let rules = rig.control.rule_list(ListParams::default()).await.unwrap();
     assert_eq!(
         rules.rules[1].kind, "DstPort",
         "the index points into rule.list"
     );
     drop((watch, streams));
+    rig.finish().await;
+}
+
+#[tokio::test]
+async fn a_rule_match_answers_for_a_connection_nobody_made() {
+    let rig = Rig::new().await;
+    let dns = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let dns_port = dns.local_addr().unwrap().port();
+    let answering = tokio::spawn(answer_names(dns));
+    // Never answered, so the health check leaves both of its members alive.
+    let silent = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let silent_port = silent.local_addr().unwrap().port();
+    rig.write_config(&format!(
+        "find-process-mode: always\ndns: {{enable: true, nameserver: ['127.0.0.1:{dns_port}']}}\nproxies:\n  - {{name: a, type: direct}}\n  - {{name: b, type: direct}}\nproxy-groups:\n  - {{name: inner, type: select, proxies: [DIRECT, REJECT]}}\n  - {{name: outer, type: select, proxies: [inner]}}\n  - {{name: sticky, type: load-balance, strategy: sticky-sessions, proxies: [a, b], url: 'http://127.0.0.1:{silent_port}/'}}\nrule-providers:\n  set: {{type: inline, behavior: domain, payload: ['+.set.test']}}\nrules:\n  - DOMAIN,name.test,outer\n  - IP-CIDR,192.0.2.0/24,REJECT,no-resolve\n  - RULE-SET,set,inner\n  - DOMAIN,sticky.test,sticky\n  - PROCESS-NAME,curl,REJECT\n  - NOT,((IN-PORT,1)),REJECT\n  - IP-CIDR,127.0.0.1/32,inner\n"
+    ));
+    rig.apply().await.unwrap();
+    rig.engine.set_rule_stats_enabled(true);
+    let ask = async |host: &str| {
+        let params = serde_json::from_value(json!({ "host": host })).unwrap();
+        let got = rig.control.rule_match(params).await.unwrap();
+        let unknown: Vec<_> = got
+            .unknown
+            .iter()
+            .map(|rule| (rule.index, rule.needs[0]))
+            .collect();
+        let (index, ip) = (got.index, got.ip.unwrap_or_default());
+        let chains = got.chains.join("<");
+        format!("{:?} {index:?} {chains} {ip} {unknown:?}", got.rule)
+    };
+    for (host, answer) in [
+        ("name.test", r#""Domain" Some(0) DIRECT<inner<outer  []"#),
+        ("name.test.", r#""Domain" Some(0) DIRECT<inner<outer  []"#),
+        ("192.0.2.1", r#""IPCIDR" Some(1) REJECT 192.0.2.1 []"#),
+        ("a.set.test", r#""RuleSet" Some(2) DIRECT<inner  []"#),
+        (
+            "looked-up.test",
+            r#""IPCIDR" Some(6) DIRECT<inner 127.0.0.1 [(Some(4), Process), (Some(5), Inbound)]"#,
+        ),
+        (
+            "mapped.test",
+            r#""" None DIRECT 198.51.100.7 [(Some(4), Process), (Some(5), Inbound)]"#,
+        ),
+    ] {
+        assert_eq!(ask(host).await, answer, "{host}");
+    }
+    let mut spread = BTreeSet::new();
+    for _ in 0..64 {
+        spread.insert(ask("sticky.test").await);
+    }
+    assert_eq!(spread.len(), 2, "{spread:?}");
+    let rules = rig.engine.rules();
+    assert!(rules.iter().all(|r| r.hit_count + r.miss_count == 0));
+    for (mode, answer) in [
+        (TunnelMode::Direct, r#""" None DIRECT  []"#),
+        (TunnelMode::Global, r#""" None DIRECT<GLOBAL  []"#),
+    ] {
+        let patch = ConfigPatchParams {
+            mode: Some(mode),
+            ..Default::default()
+        };
+        rig.control.config_patch(patch).await.unwrap();
+        assert_eq!(ask("name.test").await, answer);
+    }
+    answering.abort();
+    rig.finish().await;
+}
+
+#[tokio::test]
+async fn a_typed_name_is_looked_up_as_connections_carry_it() {
+    let rig = Rig::new().await;
+    let dns = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let dns_port = dns.local_addr().unwrap().port();
+    let (sent, mut asked) = tokio::sync::mpsc::unbounded_channel();
+    let answering = tokio::spawn(async move {
+        let mut buf = [0u8; 512];
+        while let Ok((len, from)) = dns.recv_from(&mut buf).await {
+            let _ = sent.send(buf[12..len].to_ascii_lowercase());
+            let _ = dns.send_to(&answer(&buf[..len]).unwrap(), from).await;
+        }
+    });
+    rig.write_config(&format!(
+        "dns: {{enable: true, nameserver: ['127.0.0.1:{dns_port}']}}\nrules:\n  - DOMAIN,中国.test,REJECT\n  - DOMAIN,xn--fiqs8s.test,DIRECT\n"
+    ));
+    rig.apply().await.unwrap();
+    let route = |host: &str| {
+        let params = serde_json::from_value(json!({ "host": host })).unwrap();
+        rig.control.rule_match(params)
+    };
+    let query = |name: &str| {
+        let params = serde_json::from_value(json!({ "name": name })).unwrap();
+        rig.control.dns_query(params)
+    };
+    for typed in ["中国.test", "中国。TEST", "XN--FIQS8S.test"] {
+        assert_eq!(route(typed).await.unwrap().index, Some(1), "{typed}");
+        rig.control.dns_clear_cache(Empty {}).await.unwrap();
+        query(typed).await.unwrap();
+        let question = asked.try_recv().unwrap();
+        assert!(question.starts_with(b"\x0axn--fiqs8s\x04test\0"), "{typed}");
+    }
+    let service = query("_dmarc.example.test").await.unwrap();
+    assert_eq!(service.questions[0].name, "_dmarc.example.test.");
+    for wrong in ["", "a b.test", "中 国.test"] {
+        let data = route(wrong).await.unwrap_err().data;
+        assert!(format!("{data:?}").contains("host"), "{wrong}: {data:?}");
+    }
+    let data = query("中 国.test").await.unwrap_err().data;
+    assert!(format!("{data:?}").contains("name"), "{data:?}");
+    answering.abort();
     rig.finish().await;
 }
 
@@ -2622,32 +3038,28 @@ async fn a_smart_redial_that_fails_through_every_member_is_watched_as_one_failur
     rig.finish().await;
 }
 
+fn run_delays(rig: &Rig, names: &[&str], url: &str, timeout: u64) -> EventStream<DelayRunEvent> {
+    let named = |name: &&str| (name.to_string(), DelayTarget::Named);
+    let targets = names.iter().map(named).collect();
+    let url = Some(url.to_owned());
+    rig.control
+        .delay_run_of(targets, url, StatusRanges::default(), timeout, None)
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_delay_run_reports_each_proxy_then_done_and_stops_when_dropped() {
     let rig = Rig::new().await;
     rig.write_config("rules:\n  - MATCH,DIRECT\n");
     rig.apply().await.unwrap();
 
-    let mut run = rig
-        .control
-        .delay_run(DelayRunParams {
-            proxies: vec!["DIRECT".into(), "REJECT".into()],
-            url: Some("http://127.0.0.1:1/x".into()),
-            timeout: Some(1000),
-            concurrency: Some(2),
-            expected: None,
-            watch: WatchOptions::default(),
-        })
-        .await
-        .unwrap();
-    assert!(run.snapshot.is_none());
+    let mut events = run_delays(&rig, &["DIRECT", "REJECT"], "http://127.0.0.1:1/x", 1000);
     let mut seen = Vec::new();
-    while let DelayRunEvent::Result { name, .. } = next(&mut run.events).await {
+    while let DelayRunEvent::Result { name, .. } = next(&mut events).await {
         seen.push(name);
     }
     seen.sort();
     assert_eq!(seen, ["DIRECT", "REJECT"]);
-    assert!(run.events.next().await.is_none());
+    assert!(events.next().await.is_none());
 
     let stuck = hanging_server().await;
     let closed = Arc::new(AtomicBool::new(false));
@@ -2673,22 +3085,12 @@ async fn a_delay_run_reports_each_proxy_then_done_and_stops_when_dropped() {
         port
     };
     let _ = stuck;
-    let run = rig
-        .control
-        .delay_run(DelayRunParams {
-            proxies: vec!["DIRECT".into()],
-            url: Some(format!("http://127.0.0.1:{watcher}/slow")),
-            timeout: Some(30_000),
-            concurrency: None,
-            expected: None,
-            watch: WatchOptions::default(),
-        })
-        .await
-        .unwrap();
+    let slow = format!("http://127.0.0.1:{watcher}/slow");
+    let events = run_delays(&rig, &["DIRECT"], &slow, 30_000);
     tokio::time::sleep(Duration::from_millis(400)).await;
     assert!(!closed.load(Ordering::SeqCst));
 
-    drop(run);
+    drop(events);
 
     for _ in 0..100 {
         if closed.load(Ordering::SeqCst) {
@@ -2712,23 +3114,12 @@ async fn a_delay_run_still_dialing_ends_its_stream_when_the_core_shuts_down() {
          rules:\n  - MATCH,DIRECT\n"
     ));
     rig.apply().await.unwrap();
-    let mut run = rig
-        .control
-        .delay_run(DelayRunParams {
-            proxies: vec!["silent".into()],
-            url: Some("http://127.0.0.1:1/x".into()),
-            timeout: Some(30_000),
-            concurrency: None,
-            expected: None,
-            watch: WatchOptions::default(),
-        })
-        .await
-        .unwrap();
+    let mut events = run_delays(&rig, &["silent"], "http://127.0.0.1:1/x", 30_000);
     tokio::time::sleep(Duration::from_millis(300)).await;
 
     rig.engine.shutdown().await;
     let drained = timeout(Duration::from_secs(2), async {
-        while run.events.next().await.is_some() {}
+        while events.next().await.is_some() {}
     })
     .await;
     assert!(
@@ -2766,23 +3157,12 @@ async fn after_a_shutdown_a_started_core_serves_its_port_and_finishes_a_delay_ru
         .unwrap();
     assert_eq!(&echoed, b"again");
 
-    let mut run = rig
-        .control
-        .delay_run(DelayRunParams {
-            proxies: vec!["DIRECT".into()],
-            url: Some("http://127.0.0.1:1/x".into()),
-            timeout: Some(1000),
-            concurrency: None,
-            expected: None,
-            watch: WatchOptions::default(),
-        })
-        .await
-        .unwrap();
+    let mut events = run_delays(&rig, &["DIRECT"], "http://127.0.0.1:1/x", 1000);
     assert!(matches!(
-        next(&mut run.events).await,
+        next(&mut events).await,
         DelayRunEvent::Result { .. }
     ));
-    assert!(matches!(next(&mut run.events).await, DelayRunEvent::Done));
+    assert!(matches!(next(&mut events).await, DelayRunEvent::Done));
     rig.finish().await;
 }
 
@@ -2834,7 +3214,7 @@ async fn the_stateless_helpers_answer_with_indexed_issues_and_empty_results() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn the_profile_helpers_read_without_applying() {
+async fn a_profile_is_validated_without_applying() {
     let rig = Rig::new().await;
     std::fs::write(
         rig.home.join("p.yaml"),
@@ -2843,19 +3223,6 @@ async fn the_profile_helpers_read_without_applying() {
     )
     .unwrap();
 
-    let inspected = rig
-        .control
-        .profile_inspect(ProfileParams {
-            profile: rig.profile("p.yaml"),
-        })
-        .await
-        .unwrap();
-    assert_eq!(
-        (inspected.proxies, inspected.proxy_groups, inspected.rules),
-        (1, 1, 1)
-    );
-    assert_eq!(inspected.match_rules, ["MATCH,G"]);
-    assert_eq!(inspected.digest.len(), 64);
     let invalid = rig
         .control
         .config_validate(ConfigValidateParams {
@@ -3023,7 +3390,7 @@ async fn an_inherited_tun_that_cannot_start_tells_the_host_why() {
         "{}",
         error.message
     );
-    assert!(rig.control.adopted_fds().is_empty());
+    assert!(rig.control.adopted_fds().take(handle).is_none());
     rig.finish().await;
 }
 
@@ -3338,13 +3705,17 @@ rules:
     ));
 
     rig.control
-        .mitm_fetch_module(MitmFetchModuleParams { name: None })
+        .mitm_fetch_module(MitmFetchModuleParams {
+            name: None,
+            url: None,
+        })
         .await
         .unwrap();
     let unknown = rig
         .control
         .mitm_fetch_module(MitmFetchModuleParams {
             name: Some("nope".to_string()),
+            url: None,
         })
         .await
         .unwrap_err();
@@ -3352,6 +3723,17 @@ rules:
         unknown.message.contains("no module named nope"),
         "{unknown:?}"
     );
+    for (name, refused) in [
+        (Some("sample"), "module sample reads no file at"),
+        (None, "a url needs the name of its module"),
+    ] {
+        let params = MitmFetchModuleParams {
+            name: name.map(str::to_string),
+            url: Some("http://127.0.0.1:1/other.js".to_string()),
+        };
+        let unknown = rig.control.mitm_fetch_module(params).await.unwrap_err();
+        assert!(unknown.message.contains(refused), "{unknown:?}");
+    }
     rig.finish().await;
 }
 

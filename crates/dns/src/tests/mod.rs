@@ -1,4 +1,5 @@
 mod alloc;
+mod deadline;
 mod hardening;
 mod mesh;
 pub(super) mod scripts;
@@ -7,6 +8,7 @@ pub(super) mod support;
 
 use std::net::{IpAddr, Ipv4Addr};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use concord_common::dns_relay::DnsHijack;
@@ -25,6 +27,10 @@ use hickory_proto::rr::{Name, RData, Record, RecordType};
 use support::*;
 
 impl crate::Resolver {
+    fn find_host_by_ip(&self, ip: IpAddr) -> Option<concord_common::Host> {
+        self.host_for(ip).map(|(host, _)| host)
+    }
+
     fn is_exist_fake_ip(&self, ip: IpAddr) -> bool {
         self.enhancer.fake_ip_enabled() && self.enhancer.pools().any(|pool| pool.exists(ip))
     }
@@ -274,6 +280,38 @@ async fn a_tcp_upstream_by_name_gives_an_outbound_that_needs_one_an_address() {
                 Some(&(via.to_string(), target)),
                 "{url}#{via}: {connects:?}"
             );
+        }
+    }
+}
+
+#[tokio::test]
+async fn an_upstream_by_name_resolves_by_the_ipv6_switch_as_it_is_now() {
+    let server = serve_udp(answer_with(Ipv4Addr::new(10, 0, 0, 1)), Duration::ZERO).await;
+    for on in [false, true] {
+        let asked_v6 = Arc::new(AtomicBool::new(false));
+        let note = asked_v6.clone();
+        let bootstrap: Handler = Arc::new(move |req| {
+            if req.queries.first()?.query_type == RecordType::AAAA {
+                note.store(true, Ordering::SeqCst);
+            }
+            answer_with(Ipv4Addr::LOCALHOST)(req)
+        });
+        let bootstrap = serve_udp(bootstrap, Duration::ZERO).await;
+        let mut cfg = config(&[format!("udp://upstream.test:{}", server.addr.port())]);
+        cfg.default_nameserver = vec![up(&bootstrap.udp_url())];
+        let mut deps = deps(&Arc::new(Sink::default()));
+        deps.ipv6 = !on;
+        let resolver = crate::Resolver::new(&cfg, &HostsConfig::default(), deps).unwrap();
+        resolver.set_ipv6(on);
+        assert_eq!(
+            lookup_v4(&resolver, "one.test").await.unwrap(),
+            vec![ip("10.0.0.1")]
+        );
+        let asked = || asked_v6.load(Ordering::SeqCst);
+        if on {
+            assert!(concord_test_support::eventually(asked).await);
+        } else {
+            assert!(!asked());
         }
     }
 }
@@ -1218,7 +1256,7 @@ async fn fake_ip_allocates_in_order_and_reverses() {
     let mut cfg = fake_ip_config(server.udp_url());
     cfg.ipv6 = false;
     let (resolver, sink) = build(&cfg);
-    assert_eq!(resolver.mode(), concord_common::DnsMode::FakeIp);
+    assert_eq!(resolver.enhancer.mode, concord_common::DnsMode::FakeIp);
     let first = ask_a(&resolver, "a.fake.test").await;
     assert_eq!(first_a(&first), Some(ip("198.18.0.4")));
     assert_eq!(first.answers[0].ttl, 1);
@@ -1231,7 +1269,7 @@ async fn fake_ip_allocates_in_order_and_reverses() {
         Some(ip("198.18.0.5"))
     );
     assert_eq!(
-        resolver.fake_ip_reverse(ip("198.18.0.5")).as_deref(),
+        resolver.fake_ip_host(ip("198.18.0.5")).as_deref(),
         Some("b.fake.test")
     );
     assert_eq!(
@@ -1253,7 +1291,7 @@ async fn fake_ip_allocates_in_order_and_reverses() {
         .unwrap();
     assert!(parse(&aaaa).answers.is_empty());
     resolver.flush_fake_ip();
-    assert!(resolver.fake_ip_reverse(ip("198.18.0.4")).is_none());
+    assert!(resolver.fake_ip_host(ip("198.18.0.4")).is_none());
 }
 
 #[tokio::test]
@@ -1288,10 +1326,7 @@ async fn a_burst_of_fake_ips_is_one_snapshot_that_keeps_every_mapping() {
         }
     }
     for (host, addr) in &mapped {
-        assert_eq!(
-            restored.fake_ip_reverse(*addr).as_deref(),
-            Some(host.as_str())
-        );
+        assert_eq!(restored.fake_ip_host(*addr).as_deref(), Some(host.as_str()));
     }
 }
 
@@ -1500,7 +1535,7 @@ async fn redir_host_remembers_answers_and_hosts_answer_the_server_path() {
         Some(sink.records()[0].id),
         "the address keeps the record that gave it out"
     );
-    assert!(resolver.fake_ip_reverse(ip("93.184.216.34")).is_none());
+    assert!(resolver.fake_ip_host(ip("93.184.216.34")).is_none());
     assert!(!resolver.is_fake_ip(ip("93.184.216.34")));
     let pinned = ask_a(&resolver, "pinned.test").await;
     assert_eq!(first_a(&pinned), Some(ip("192.0.2.9")));

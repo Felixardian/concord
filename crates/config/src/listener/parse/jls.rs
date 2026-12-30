@@ -4,8 +4,7 @@ use super::super::{JlsServer, JlsUser};
 use super::{R, skip, user_list};
 use crate::error::Result;
 use crate::lenient::Fields;
-
-const DEFAULT_ALPN: [&str; 2] = ["h2", "http/1.1"];
+use crate::proxy::DEFAULT_ALPN;
 
 /// `jls-config` (`listener/inbound/jls.go`, `transport/jls/jls.go:121-148`).
 pub(super) fn jls(f: &mut Fields<'_>) -> Result<Option<R<JlsServer>>> {

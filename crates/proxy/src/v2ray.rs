@@ -33,20 +33,6 @@ pub(crate) fn udp_meta_len(addr_len: usize, extra_len: usize) -> Option<u16> {
     .ok()
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum PacketEncoding {
-    PacketAddr,
-    Xudp,
-}
-
-pub(crate) fn parse_packet_encoding(encoding: &str) -> Option<PacketEncoding> {
-    match encoding {
-        "packetaddr" | "packet" => Some(PacketEncoding::PacketAddr),
-        "xudp" => Some(PacketEncoding::Xudp),
-        _ => None,
-    }
-}
-
 pub(crate) fn user_id(text: &str) -> [u8; 16] {
     if let Ok(parsed) = uuid::Uuid::parse_str(text) {
         return *parsed.as_bytes();
@@ -206,21 +192,6 @@ mod tests {
         assert_eq!(id.get(6).map(|b| b >> 4), Some(5));
         assert_eq!(id.get(8).map(|b| b >> 6), Some(2));
         assert_eq!(user_id("not-a-uuid"), id);
-    }
-
-    #[test]
-    fn parse_packet_encoding_maps_aliases_and_unknown_values() {
-        assert_eq!(
-            parse_packet_encoding("packetaddr"),
-            Some(PacketEncoding::PacketAddr)
-        );
-        assert_eq!(
-            parse_packet_encoding("packet"),
-            Some(PacketEncoding::PacketAddr)
-        );
-        assert_eq!(parse_packet_encoding("xudp"), Some(PacketEncoding::Xudp));
-        assert_eq!(parse_packet_encoding(""), None);
-        assert_eq!(parse_packet_encoding("plain"), None);
     }
 
     #[test]

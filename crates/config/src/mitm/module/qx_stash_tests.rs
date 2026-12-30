@@ -496,3 +496,15 @@ fn a_stash_rule_provider_keeps_mihomo_s_behavior_and_format() {
     assert_eq!(own[0].rule, "10.0.0.0/8");
     assert_eq!(def.rules.len(), 4);
 }
+
+#[test]
+fn a_stash_base64_mock_keeps_the_data_as_written() {
+    let def = read(
+        "http:\n  mock:\n    - match: ^https?://a\\.test/\n      base64: 'e30='\n",
+        &[],
+    );
+    assert_eq!(ignored(&def), []);
+    let mock = def.lists.map_local[0].def.as_ref().unwrap();
+    assert_eq!(mock.body, MapLocalBody::Base64(b"{}".to_vec()));
+    assert_eq!(mock.data, "e30=");
+}

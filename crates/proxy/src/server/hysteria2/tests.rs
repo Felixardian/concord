@@ -5,14 +5,16 @@ use std::task::{Context, Poll, ready};
 use std::time::Duration;
 
 use concord_common::serve::{ReloadOutcome, UdpEndpointService};
-use concord_common::{ClockOffset, PacketSession, Tasks};
+use concord_common::{ClockOffset, PacketBuf, PacketSession, Tasks};
+use concord_config::congestion::BbrProfile;
 use concord_platform::HomeDir;
 use indexmap::IndexMap;
 use quinn::Runtime;
 
 use super::super::packets::{IdleSession, UDP_IDLE};
 use super::super::quic_testing::{
-    Flows, Running, client_endpoint, close_and_drain, inbound_cx_on, tls_setup, unnamed_tls,
+    Flows, Running, client_endpoint, client_lets_go_when_idle, close_and_drain, inbound_cx_on,
+    tls_setup, unnamed_tls,
 };
 use super::*;
 use crate::hysteria2::wire::{UdpHeader, put_udp_header, put_varint, read_varint, tcp_request};
@@ -44,6 +46,7 @@ fn try_server(cfg: &Hysteria2Server, home: &Arc<HomeDir>) -> Result<Hysteria2, S
         clock: &clock,
         resolver: None,
         trust: None,
+        tunnels: None,
     };
     Hysteria2::new(cfg, tls_setup(), &env)
 }
@@ -62,7 +65,7 @@ fn config(users: &[(&str, &str)]) -> Hysteria2Server {
         alpn: Vec::new(),
         udp_mtu: 0,
         cwnd: 0,
-        bbr_profile: String::new(),
+        bbr_profile: BbrProfile::default(),
         initial_stream_window: 0,
         max_stream_window: 0,
         initial_conn_window: 0,
@@ -138,6 +141,15 @@ async fn requests_tcp(conn: &quinn::Connection) -> bool {
     send.write_all(&tcp_request("1.2.3.4:80")).await.unwrap();
     let mut first = [0u8; 1];
     matches!(recv.read(&mut first).await, Ok(Some(1)))
+}
+
+#[tokio::test]
+async fn a_node_not_kept_idle_closes_its_connection_after_the_last_stream() {
+    let node = serde_json::json!({
+        "name": "hy2", "type": "hysteria2", "server": "127.0.0.1", "password": "secret",
+        "sni": "localhost", "skip-cert-verify": true,
+    });
+    client_lets_go_when_idle(server(&[("alice", "secret")]), node).await;
 }
 
 #[tokio::test]
@@ -287,10 +299,8 @@ async fn an_empty_reply_is_sent_when_its_header_alone_exceeds_the_udp_mtu() {
     let running = Running::start(server(&[("alice", "secret")]));
     let conn = running.connect(b"h3").await;
     let before = conn.datagram_send_buffer_space();
-    let mut empty = PacketBuf::take();
-    empty.clear();
     Sender::new(7, conn.clone(), 8)
-        .send(&mut empty, &Address::new("1.2.3.4", 53))
+        .send(&[], &Address::new("1.2.3.4", 53))
         .unwrap();
     assert!(
         conn.datagram_send_buffer_space() < before,

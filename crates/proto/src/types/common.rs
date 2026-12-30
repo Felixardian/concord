@@ -9,6 +9,16 @@ dto! {
     #[derive(Default)]
     pub struct Empty {}
 
+    /// `search` keeps the rows with this text in any case and `limit` that many of them, with the
+    /// rest counted in `more`. Without either the answer is whole.
+    #[derive(Default)]
+    pub struct ListParams {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub search: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub limit: Option<u32>,
+    }
+
     /// A file inside the core's home directory.
     pub struct ProfileRef {
         pub path: String,

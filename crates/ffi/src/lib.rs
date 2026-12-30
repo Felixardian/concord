@@ -20,7 +20,7 @@ pub use abi::concord_adopt_fd;
 pub use abi::{
     concord_close, concord_init_dart_api, concord_open, concord_open_callback, concord_send,
 };
-pub use callback::{Deliver, Release};
+pub use callback::{Deliver, HostContext, Release};
 pub use hub::{Hub, Receiver, hub, install, set_notice};
 #[cfg(all(unix, feature = "listen"))]
 pub use listen::{ListenError, concord_listen, concord_listen_stop};

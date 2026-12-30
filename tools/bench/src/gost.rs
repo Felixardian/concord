@@ -1,38 +1,29 @@
+use std::io;
 use std::path::Path;
-use std::process::Stdio;
 
-use tokio::process::Child;
-
-use crate::cases::Case;
+use crate::cases::{Case, Server};
 use crate::isolate::{self, Placement};
+use crate::procs::Proc;
 
-pub fn start(
-    cases: &[Case],
-    dir: &Path,
-    placement: &Placement,
-) -> Result<Vec<(String, Child)>, String> {
-    let mut children = Vec::new();
+pub fn start(cases: &[Case], dir: &Path, placement: &Placement) -> io::Result<Vec<Proc>> {
+    let mut servers = Vec::new();
     for case in cases {
-        let Some((variable, listen)) = &case.gost else {
+        let Server::Gost { variable, listen } = &case.server else {
             continue;
         };
+        let name = case.name();
         let binary = std::env::var_os(variable).ok_or_else(|| {
-            format!(
-                "{} needs {variable} pointing to the gost server binary",
-                case.name()
-            )
+            io::Error::other(format!(
+                "{name} needs {variable} pointing to the gost server binary"
+            ))
         })?;
-        let log = std::fs::File::create(dir.join(format!("logs/{}-gost.log", case.name())))
-            .map_err(|error| error.to_string())?;
-        let mut command = isolate::command(Path::new(&binary), placement);
-        command
-            .args(["-L", listen])
-            .stdin(Stdio::null())
-            .stdout(log.try_clone().map_err(|error| error.to_string())?)
-            .stderr(log);
-        let child = isolate::spawn(&mut command, placement)
-            .map_err(|error| format!("spawn gost server: {error}"))?;
-        children.push((case.name().to_string(), child));
+        servers.push(Proc::start(
+            format!("gost server for {name}"),
+            vec![name],
+            isolate::command(Path::new(&binary), placement).args(["-L", listen]),
+            dir.join(format!("logs/{name}-gost.log")),
+            placement,
+        )?);
     }
-    Ok(children)
+    Ok(servers)
 }

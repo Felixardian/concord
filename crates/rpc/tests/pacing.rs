@@ -131,6 +131,7 @@ fn record() -> Arc<ConnRecord> {
         rematch_name: String::new(),
         special_rules: String::new(),
         special_proxy: String::new(),
+        dscp: 0,
     };
     Arc::new(ConnRecord::new(
         meta,

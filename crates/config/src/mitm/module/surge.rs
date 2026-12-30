@@ -7,20 +7,20 @@ use super::loon::{self, Out};
 use super::network::{NetworkEdits, Refused};
 use super::qx;
 use super::requirement::evaluate;
-use super::resource::{ResourceKind, is_url, locate};
+use super::resource::{is_url, locate};
 use super::rule::{Refusal, RuleReader, inline_set, ip_rewrite};
 use super::source::{
     LineRequirement, ListMark, is_comment, key_value, list_mark, section_name, split_requirement,
-    unquote,
 };
 use super::{
     HostLine, IgnoreReason, IgnoredLine, ModuleDef, ModuleFormat, ModuleInput, ModuleLine,
-    ModuleMeta, ModuleOff, Unreadable,
+    ModuleMeta, ModuleOff, ResourceKind, Unreadable,
 };
 use crate::mitm::rules::mime_by_extension;
 use crate::mitm::script::{
     EVENT_ENGINE_STARTED, EVENT_NETWORK_CHANGED, EVENT_PROFILE_RELOADED, split_script_line,
 };
+use crate::mitm::text::unquote;
 use crate::mitm::{
     BodyActionDef, MapLocalBody, MapLocalDef, Read, ScriptKind, host_items, parse_body_rewrite,
     parse_header_rewrite, parse_map_local, parse_script, parse_url_rewrite, source_items,
@@ -330,18 +330,30 @@ impl<'a> Reader<'a> {
         self.def.ignored.push(note);
     }
 
+    pub(super) fn note_refused(
+        &mut self,
+        line: u32,
+        read: Result<(), Refused>,
+        setting: Option<String>,
+    ) {
+        match read {
+            Ok(()) => {}
+            Err(Refused::Setting) => self.ignore(line, IgnoreReason::Setting, setting),
+            Err(Refused::Unreadable(detail)) => {
+                self.ignore(line, IgnoreReason::Unreadable, Some(detail));
+            }
+        }
+    }
+
     fn read_line(&mut self, section: &mut Section<'_>, line: &str, raw: &str, number: u32) {
         let lists = &mut self.def.lists;
         let lower = section.lower.as_str();
         match lower {
             "general" => self.read_general(line, number),
-            "host" => match self.network.read_host(line, number) {
-                Ok(()) => {}
-                Err(Refused::Setting) => self.ignore(number, IgnoreReason::Setting, None),
-                Err(Refused::Unreadable(detail)) => {
-                    self.ignore(number, IgnoreReason::Unreadable, Some(detail));
-                }
-            },
+            "host" => {
+                let read = self.network.read_host(line, number);
+                self.note_refused(number, read, None);
+            }
             "rule" => {
                 let read = self.rules.read(line);
                 self.read_rule(read, number);
@@ -421,13 +433,8 @@ impl<'a> Reader<'a> {
             });
             return;
         }
-        match self.network.read_general(&key, value, number) {
-            Ok(()) => {}
-            Err(Refused::Setting) => self.ignore(number, IgnoreReason::Setting, Some(key)),
-            Err(Refused::Unreadable(detail)) => {
-                self.ignore(number, IgnoreReason::Unreadable, Some(detail))
-            }
-        }
+        let read = self.network.read_general(&key, value, number);
+        self.note_refused(number, read, Some(key));
     }
 
     fn read_mitm(&mut self, line: &str, number: u32) {

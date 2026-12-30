@@ -223,7 +223,7 @@ impl Resolver {
             resp.queries = req.queries.clone();
             return Ok(Some(resp));
         }
-        let generation = self.scripts.generation();
+        let era = self.scripts.era();
         let mut resp = msg::empty_answer(req);
         match self.scripts.answer(script, host).await {
             DnsScriptAnswer::Addresses { ips, ttl } => {
@@ -234,7 +234,7 @@ impl Resolver {
             }
             DnsScriptAnswer::Servers(servers) => {
                 resp = self
-                    .ask_script_servers(script, host, generation, &servers, req, initiator)
+                    .ask_script_servers(script, host, era, &servers, req, initiator)
                     .await?;
             }
             DnsScriptAnswer::Resolve => return Ok(None),
@@ -406,6 +406,6 @@ impl Resolver {
     }
 
     pub(crate) fn fake_ip_host(&self, ip: IpAddr) -> Option<Host> {
-        self.enhancer.pools().find_map(|pool| pool.name_of(ip))
+        self.enhancer.pools().find_map(|pool| pool.look_back(ip))
     }
 }

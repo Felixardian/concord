@@ -10,7 +10,6 @@ use crate::error::{ConfigError, Result};
 use crate::filter::{self, CompiledFilter};
 use crate::lenient::{Fields, Ignored};
 use crate::net::parse_unsigned_ranges;
-use crate::proxy::ProxyDef;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum GroupKind {
@@ -100,7 +99,6 @@ pub struct GroupDef {
     pub exclude_filter: String,
     pub exclude_type: String,
     pub expected_status: String,
-    pub include_all: bool,
     pub include_all_proxies: bool,
     pub include_all_providers: bool,
     pub hidden: bool,
@@ -258,7 +256,6 @@ pub fn parse_with_filter(map: &Map) -> Result<(GroupDef, Option<CompiledFilter>)
         exclude_filter: f.string("exclude-filter").map_err(decode)?,
         exclude_type: f.string("exclude-type").map_err(decode)?,
         expected_status: f.string("expected-status").map_err(decode)?,
-        include_all,
         include_all_proxies: include_all || f.boolean("include-all-proxies").map_err(decode)?,
         include_all_providers: include_all || f.boolean("include-all-providers").map_err(decode)?,
         hidden: f.boolean("hidden").map_err(decode)?,
@@ -335,14 +332,10 @@ impl GroupDef {
             .transpose()
     }
 
-    pub(crate) fn global(
-        proxies: &[ProxyDef],
-        groups: &[GroupDef],
-        extra_builtins: &[&str],
-    ) -> Self {
+    pub(crate) fn global(proxies: &[String], groups: &[GroupDef], extra_builtins: &[&str]) -> Self {
         let mut members = vec!["DIRECT".to_string(), "REJECT".to_string()];
         members.extend(extra_builtins.iter().map(|name| (*name).to_string()));
-        members.extend(proxies.iter().map(|p| p.name.clone()));
+        members.extend(proxies.iter().cloned());
         members.extend(groups.iter().map(|g| g.name.clone()));
         GroupDef {
             name: GLOBAL.to_string(),

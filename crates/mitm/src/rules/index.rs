@@ -1,12 +1,12 @@
 use std::collections::HashMap;
 use std::sync::OnceLock;
 
-use aho_corasick::{AhoCorasick, MatchKind};
 use concord_config::mitm::{ScriptKind, delegatable_regex, regex_source, relax};
 use regex::RegexSet;
 use regex_syntax::hir::{Class, Hir, HirKind, Look};
 
 use super::Rules;
+use super::literals::Literals;
 use crate::pattern::Pattern;
 
 /// Which rules of a list a URL may match. Each pattern is looked up by a few literals one of
@@ -17,7 +17,9 @@ use crate::pattern::Pattern;
 /// The index only narrows the list: each candidate's own pattern still decides.
 #[derive(Debug)]
 pub(crate) struct UrlIndex {
-    literals: Option<Literals>,
+    /// ASCII-lowercased, as the URL is before it is looked up, so that they serve patterns
+    /// whether or not those ignore case.
+    literals: Literals,
     regex_set: Option<RegexSet>,
     regex_set_owners: Vec<usize>,
     always_fancy: Vec<usize>,
@@ -25,52 +27,9 @@ pub(crate) struct UrlIndex {
     no_literal: Vec<usize>,
 }
 
-/// ASCII-lowercased literals, looked up in the ASCII-lowercased URL, so that one automaton
-/// serves patterns whether or not they ignore case. An automaton that ignores case itself
-/// costs several times as much to build.
-#[derive(Debug)]
-struct Literals {
-    automaton: AhoCorasick,
-    /// Per literal: the rule it stands for, and whether it has to start the URL.
-    owners: Vec<(usize, bool)>,
-}
-
-impl Literals {
-    fn build(literals: &[Vec<u8>], owners: Vec<(usize, bool)>) -> Option<Literals> {
-        if literals.is_empty() {
-            return None;
-        }
-        let automaton = AhoCorasick::builder()
-            .match_kind(MatchKind::Standard)
-            .build(literals)
-            .ok()?;
-        Some(Literals { automaton, owners })
-    }
-
-    fn collect(&self, url: &str, out: &mut Vec<usize>) {
-        for hit in self
-            .automaton
-            .find_overlapping_iter(&url.to_ascii_lowercase())
-        {
-            if let Some(&(index, anchored)) = self.owners.get(hit.pattern().as_usize())
-                && (!anchored || hit.start() == 0)
-            {
-                out.push(index);
-            }
-        }
-    }
-
-    #[cfg(test)]
-    fn heap_bytes(&self) -> usize {
-        self.automaton.memory_usage()
-            + self.owners.capacity() * std::mem::size_of::<(usize, bool)>()
-    }
-}
-
 impl UrlIndex {
     pub(crate) fn new<'p>(patterns: impl IntoIterator<Item = Option<&'p Pattern>>) -> UrlIndex {
-        let mut literals = Vec::new();
-        let mut owners = Vec::new();
+        let mut literals = Literals::default();
         let mut set_sources = Vec::new();
         let mut regex_set_owners = Vec::new();
         let mut always_fancy = Vec::new();
@@ -87,8 +46,9 @@ impl UrlIndex {
             let source = regex_source(pattern.source());
             match lookup(&relax(&source)) {
                 Some(Lookup { found, anchored }) => {
-                    owners.extend(std::iter::repeat_n((index, anchored), found.len()));
-                    literals.extend(found);
+                    for literal in &found {
+                        literals.add(literal, index, anchored);
+                    }
                 }
                 None => {
                     #[cfg(test)]
@@ -104,13 +64,7 @@ impl UrlIndex {
             }
         }
 
-        let unbuilt: Vec<usize> = owners.iter().map(|(index, _)| *index).collect();
-        let literals = Literals::build(&literals, owners);
-        if literals.is_none() {
-            always_fancy.extend(unbuilt);
-        }
-        always_fancy.sort_unstable();
-        always_fancy.dedup();
+        literals.finish();
 
         let built_set = if set_sources.is_empty() {
             None
@@ -134,7 +88,7 @@ impl UrlIndex {
     }
 
     pub(crate) fn is_empty(&self) -> bool {
-        self.literals.is_none() && self.regex_set.is_none() && self.always_fancy.is_empty()
+        self.literals.is_empty() && self.regex_set.is_none() && self.always_fancy.is_empty()
     }
 
     /// In list order.
@@ -158,8 +112,9 @@ impl UrlIndex {
                 }
             }
         }
-        if let Some(literals) = &self.literals {
-            literals.collect(url, out);
+        if !self.literals.is_empty() {
+            self.literals
+                .collect(url.to_ascii_lowercase().as_bytes(), out);
         }
         if out.len() > 1 {
             out.sort_unstable();
@@ -180,13 +135,7 @@ impl UrlIndex {
     /// The rules looked up by literals.
     #[cfg(test)]
     pub(crate) fn literal_owners(&self) -> Vec<usize> {
-        let mut owners: Vec<usize> = self
-            .literals
-            .iter()
-            .flat_map(|literals| literals.owners.iter().map(|(index, _)| *index))
-            .collect();
-        owners.dedup();
-        owners
+        self.literals.rules()
     }
 
     #[cfg(test)]
@@ -196,11 +145,7 @@ impl UrlIndex {
 
     #[cfg(test)]
     pub(crate) fn heap_bytes(&self) -> usize {
-        self.literals
-            .iter()
-            .map(Literals::heap_bytes)
-            .sum::<usize>()
-            + self.regex_set_owners.capacity() * std::mem::size_of::<usize>()
+        self.literals.heap_bytes() + self.regex_set_owners.capacity() * std::mem::size_of::<usize>()
     }
 }
 
@@ -693,12 +638,7 @@ impl Rules {
         let idx = match kind {
             ScriptKind::Rule => compiled.rule_scripts.get(name).copied(),
             ScriptKind::Dns => compiled.dns_scripts.get(name).copied(),
-            _ => {
-                return self
-                    .scripts
-                    .iter()
-                    .find(|script| script.kind == kind && script.name == name);
-            }
+            _ => None,
         }?;
         self.scripts.get(idx)
     }

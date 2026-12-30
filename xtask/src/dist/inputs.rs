@@ -244,9 +244,9 @@ mod tests {
         for file in [
             "Cargo.toml",
             "Cargo.lock",
-            "vendor/ts/Cargo.toml",
-            "vendor/ts/tsnet/tsnet.go",
-            "vendor/ts/tsnet/sub/deep.go",
+            "vendor/dep/Cargo.toml",
+            "vendor/dep/src/lib.rs",
+            "vendor/dep/src/sub/deep.rs",
             "xtask/src/main.rs",
             "xtask/Cargo.toml",
             "cmake/a.cmake",
@@ -260,7 +260,7 @@ mod tests {
         let outside = temp.path().join("registry.rs");
         std::fs::write(&outside, "x").unwrap();
         let listed = [
-            root.join("vendor/ts/tsnet"),
+            root.join("vendor/dep/src"),
             root.join("xtask/src/main.rs"),
             root.join("target/release/build/out/gen.rs"),
             root.join("missing.rs"),
@@ -271,9 +271,9 @@ mod tests {
             "Cargo.lock",
             "Cargo.toml",
             "cmake/a.cmake",
-            "vendor/ts/Cargo.toml",
-            "vendor/ts/tsnet/sub/deep.go",
-            "vendor/ts/tsnet/tsnet.go",
+            "vendor/dep/Cargo.toml",
+            "vendor/dep/src/sub/deep.rs",
+            "vendor/dep/src/lib.rs",
             "xtask/Cargo.toml",
             "xtask/src/main.rs",
         ];
@@ -283,9 +283,9 @@ mod tests {
         let directories = [
             "cmake",
             "vendor",
-            "vendor/ts",
-            "vendor/ts/tsnet",
-            "vendor/ts/tsnet/sub",
+            "vendor/dep",
+            "vendor/dep/src",
+            "vendor/dep/src/sub",
             "xtask",
             "xtask/src",
         ];
@@ -307,15 +307,15 @@ mod tests {
             let ca = root.join("assets/ca.crt");
             symlink(root.join("cores/a"), &core).unwrap();
             symlink(root.join("cores/a"), &ca).unwrap();
-            symlink(root.join("vendor/ts"), root.join("linked")).unwrap();
-            symlink(root.join("vendor/ts"), root.join("vendor/ts/tsnet/sub/up")).unwrap();
+            symlink(root.join("vendor/dep"), root.join("linked")).unwrap();
+            symlink(root.join("vendor/dep"), root.join("vendor/dep/src/sub/up")).unwrap();
             symlink(temp.path().join("registry.rs"), root.join("away.rs")).unwrap();
             symlink(root.join("target/release"), root.join("built")).unwrap();
             let listed = [
                 core.clone(),
                 root.join("crates/engine/src/../../../assets/ca.crt"),
-                root.join("linked/tsnet/tsnet.go"),
-                root.join("vendor/ts/tsnet"),
+                root.join("linked/src/lib.rs"),
+                root.join("vendor/dep/src"),
                 root.join("away.rs"),
                 root.join("built/build/out/gen.rs"),
             ];
@@ -334,17 +334,17 @@ mod tests {
             }
             assert!(named.iter().all(|file| reads(file, "B")));
 
-            assert!(inputs.files.contains(&root.join("linked/tsnet/tsnet.go")));
-            assert!(inputs.directories.contains(&root.join("linked/tsnet")));
+            assert!(inputs.files.contains(&root.join("linked/src/lib.rs")));
+            assert!(inputs.directories.contains(&root.join("linked/src")));
             assert!(
                 inputs
                     .directories
-                    .contains(&root.join("vendor/ts/tsnet/sub/up"))
+                    .contains(&root.join("vendor/dep/src/sub/up"))
             );
             assert!(
                 inputs
                     .files
-                    .contains(&root.join("vendor/ts/tsnet/sub/up/Cargo.toml"))
+                    .contains(&root.join("vendor/dep/src/sub/up/Cargo.toml"))
             );
             assert!(inputs.files.contains(&root.join("away.rs")));
             for gone in ["built", "built/build/out/gen.rs"] {
@@ -354,13 +354,13 @@ mod tests {
 
             let away = temp.path().join("fork");
             std::fs::create_dir_all(away.join("sub")).unwrap();
-            std::fs::write(away.join("sub/fork.go"), "x").unwrap();
-            symlink(&away, root.join("vendor/ts/tsnet/sub/fork")).unwrap();
+            std::fs::write(away.join("sub/fork.rs"), "x").unwrap();
+            symlink(&away, root.join("vendor/dep/src/sub/fork")).unwrap();
             for (listed, named) in [
                 (away.join("sub"), away.join("sub")),
                 (
-                    root.join("vendor/ts/tsnet"),
-                    root.join("vendor/ts/tsnet/sub/fork"),
+                    root.join("vendor/dep/src"),
+                    root.join("vendor/dep/src/sub/fork"),
                 ),
             ] {
                 let refused = collect(&root, &[], &[listed]).unwrap_err().to_string();
@@ -370,9 +370,9 @@ mod tests {
                 );
                 assert!(refused.contains("put it in the workspace"), "{refused}");
             }
-            std::fs::remove_file(root.join("vendor/ts/tsnet/sub/fork")).unwrap();
+            std::fs::remove_file(root.join("vendor/dep/src/sub/fork")).unwrap();
 
-            let through_a_link = [root.join("linked/../ts/tsnet/tsnet.go")];
+            let through_a_link = [root.join("linked/../dep/src/lib.rs")];
             let refused = collect(&root, &[], &through_a_link).unwrap_err();
             assert!(refused.to_string().contains("symbolic link"), "{refused}");
         }

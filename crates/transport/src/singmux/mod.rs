@@ -1,3 +1,4 @@
+mod frame;
 #[cfg(any(test, feature = "fuzzing"))]
 pub(crate) mod fuzzing;
 mod h2mux;
@@ -21,7 +22,9 @@ use std::sync::atomic::AtomicUsize;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use concord_common::{Address, BoxStream, Tasks};
+use concord_common::linger::until_closed;
+use concord_common::resets::Ticket;
+use concord_common::{Address, BoxStream, IdleConnections, Tasks};
 use futures_util::future::BoxFuture;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
@@ -30,6 +33,7 @@ use self::padding::{encode_request, padding_conn, protocol_conn};
 use self::smux::SmuxSession;
 use self::wire::{ErrorMessage, client_stream, client_stream_with_guard, mux_destination};
 use self::yamux::YamuxSession;
+use crate::gun::put_uvarint;
 use crate::h2io::StreamGuard;
 use crate::http1::invalid;
 use crate::session_pool::{Pooled, SessionPool};
@@ -87,50 +91,22 @@ impl MuxProtocol {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Brutal {
-    pub send_bps: u64,
-    pub receive_bps: u64,
-}
-
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
 pub struct SingMuxOptions {
     pub protocol: MuxProtocol,
     pub max_connections: usize,
     pub min_streams: usize,
     pub max_streams: usize,
     pub padding: bool,
-    pub tcp_timeout: Duration,
-    pub brutal: Option<Brutal>,
+    /// The receive rate a Brutal exchange tells the server.
+    pub brutal: Option<u64>,
 }
 
 const DEFAULT_MAX_STREAMS: usize = 8;
 /// sing's `buf.BufferSize` (`common/buf/buffer_standard.go:6`), which sing-mux gives h2mux as
 /// its largest frame to read.
 const SING_BUFFER: u32 = 32 * 1024;
-const DEFAULT_TCP_TIMEOUT: Duration = Duration::from_secs(5);
-
-impl Default for SingMuxOptions {
-    fn default() -> Self {
-        SingMuxOptions {
-            protocol: MuxProtocol::default(),
-            max_connections: 0,
-            min_streams: 0,
-            max_streams: 0,
-            padding: false,
-            tcp_timeout: DEFAULT_TCP_TIMEOUT,
-            brutal: None,
-        }
-    }
-}
-
-struct CloseSession(Arc<dyn MuxSession>);
-
-impl Drop for CloseSession {
-    fn drop(&mut self) {
-        self.0.close();
-    }
-}
+const TCP_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// The client's socket keeps the system congestion control after the Brutal
 /// exchange: `tcp-brutal` is a Linux module sing-mux ignores when missing.
@@ -157,9 +133,6 @@ impl SingMuxClient {
                 min => min,
             };
         }
-        if opts.tcp_timeout.is_zero() {
-            opts.tcp_timeout = DEFAULT_TCP_TIMEOUT;
-        }
         Arc::new(SingMuxClient {
             opts,
             dial,
@@ -179,7 +152,7 @@ impl SingMuxClient {
             stream,
             MuxStreamKind::Tcp,
             destination,
-            keep,
+            Some(keep),
         )?))
     }
 
@@ -194,7 +167,7 @@ impl SingMuxClient {
             stream,
             MuxStreamKind::Udp,
             destination,
-            keep,
+            Some(keep),
         )?))
     }
 
@@ -210,7 +183,7 @@ impl SingMuxClient {
             stream,
             MuxStreamKind::UdpAddr,
             &destination,
-            keep,
+            Some(keep),
         )?))
     }
 
@@ -220,22 +193,26 @@ impl SingMuxClient {
         SessionPool::reset(&self.pool);
     }
 
+    pub fn idle(&self) -> &dyn IdleConnections {
+        &*self.pool
+    }
+
+    /// A stream and the session that is to outlive it.
     async fn open_stream(
         self: &Arc<Self>,
         scope: &crate::DialScope,
-    ) -> io::Result<(BoxStream, Option<Arc<dyn Send + Sync>>)> {
+    ) -> io::Result<(BoxStream, Arc<dyn MuxSession>)> {
         if scope.is_barred() {
-            let dial = self.new_session(scope, Arc::default());
-            let session = tokio::time::timeout(self.opts.tcp_timeout, dial)
+            let dial = self.new_session(scope, Arc::default(), None);
+            let session = tokio::time::timeout(TCP_TIMEOUT, dial)
                 .await
                 .map_err(|_| io::Error::from(io::ErrorKind::TimedOut))??;
-            let keep: Arc<dyn Send + Sync> = Arc::new(CloseSession(session.clone()));
-            let stream = match tokio::time::timeout(self.opts.tcp_timeout, session.open()).await {
+            let stream = match tokio::time::timeout(TCP_TIMEOUT, session.open()).await {
                 Ok(Ok(stream)) => stream,
                 Ok(Err(err)) => return Err(err),
                 Err(_) => return Err(io::ErrorKind::TimedOut.into()),
             };
-            return Ok((stream, Some(keep)));
+            return Ok((stream, session));
         }
         let mut last = io::Error::other("no attempt was made");
         for _ in 0..2 {
@@ -246,8 +223,8 @@ impl SingMuxClient {
                     continue;
                 }
             };
-            match tokio::time::timeout(self.opts.tcp_timeout, session.open_reserved(guard)).await {
-                Ok(Ok(stream)) => return Ok((stream, None)),
+            match tokio::time::timeout(TCP_TIMEOUT, session.open_reserved(guard)).await {
+                Ok(Ok(stream)) => return Ok((stream, session)),
                 Ok(Err(err)) => last = err,
                 Err(_) => last = io::ErrorKind::TimedOut.into(),
             }
@@ -259,8 +236,10 @@ impl SingMuxClient {
         &self,
         scope: &crate::DialScope,
         reserved: Arc<AtomicUsize>,
+        resets: Option<Ticket>,
     ) -> io::Result<Arc<dyn MuxSession>> {
         let conn = scope.scoped((self.dial)(mux_destination())).await?;
+        let conn = until_closed(conn, &self.tasks, resets.clone());
         let version = u8::from(self.opts.padding);
         let request = encode_request(version, self.opts.protocol.id(), self.opts.padding);
         let mut conn: BoxStream = protocol_conn(conn, request);
@@ -268,21 +247,16 @@ impl SingMuxClient {
             conn = padding_conn(conn);
         }
         let session: Arc<dyn MuxSession> = match self.opts.protocol {
-            MuxProtocol::Smux => Arc::new(SmuxSession::client(conn, &self.tasks, reserved)),
-            MuxProtocol::Yamux => Arc::new(YamuxSession::client(conn, &self.tasks, reserved)),
+            MuxProtocol::Smux => Arc::new(SmuxSession::client(conn, &self.tasks, reserved, resets)),
+            MuxProtocol::Yamux => {
+                Arc::new(YamuxSession::client(conn, &self.tasks, reserved, resets))
+            }
             MuxProtocol::H2Mux => Arc::new(
-                H2MuxSession::new(
-                    conn,
-                    &self.tasks,
-                    self.opts.tcp_timeout,
-                    reserved,
-                    self.windows,
-                )
-                .await?,
+                H2MuxSession::new(conn, &self.tasks, TCP_TIMEOUT, reserved, self.windows).await?,
             ),
         };
-        if let Some(brutal) = self.opts.brutal
-            && let Err(err) = brutal_exchange(session.as_ref(), brutal.receive_bps).await
+        if let Some(receive_bps) = self.opts.brutal
+            && let Err(err) = brutal_exchange(session.as_ref(), receive_bps).await
         {
             session.close();
             return Err(io::Error::new(
@@ -296,18 +270,29 @@ impl SingMuxClient {
 
 pub const BRUTAL_EXCHANGE_DOMAIN: &str = "_BrutalBwExchange";
 
-async fn brutal_exchange(session: &dyn MuxSession, receive_bps: u64) -> io::Result<u64> {
+async fn brutal_exchange(session: &dyn MuxSession, receive_bps: u64) -> io::Result<()> {
     let stream = session.open().await?;
     let destination = Address::Domain(BRUTAL_EXCHANGE_DOMAIN.into(), 0);
     let mut stream = client_stream(stream, MuxStreamKind::Tcp, &destination)?;
     stream.write_all(&receive_bps.to_be_bytes()).await?;
     stream.flush().await?;
-    let granted = if stream.read_u8().await? == 0 {
+    if stream.read_u8().await? == 0 {
         let mut message = ErrorMessage::default();
         return Err(std::future::poll_fn(|cx| message.poll_read(&mut stream, cx)).await);
-    } else {
-        stream.read_u64().await?
-    };
+    }
+    stream.read_u64().await?;
     let _ = stream.shutdown().await;
-    Ok(granted)
+    Ok(())
+}
+
+pub fn brutal_response(answer: Result<u64, &str>) -> Vec<u8> {
+    match answer {
+        Ok(receive_bps) => [&[1][..], &receive_bps.to_be_bytes()].concat(),
+        Err(message) => {
+            let mut out = vec![0];
+            put_uvarint(&mut out, message.len() as u64);
+            out.extend_from_slice(message.as_bytes());
+            out
+        }
+    }
 }

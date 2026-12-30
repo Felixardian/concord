@@ -10,8 +10,8 @@ const READ_BUFFER: usize = 8192;
 /// Every message of a batch is acknowledged, and all the answers are queued before the first
 /// is read; the kernel charges each against the socket with its bookkeeping.
 const SOCKET_BUFFER_PER_ANSWER: usize = 1024;
-const NLMSG_ERROR: u16 = 2;
-const NLMSG_DONE: u16 = 3;
+const NLMSG_ERROR: u16 = libc::NLMSG_ERROR as u16;
+const NLMSG_DONE: u16 = libc::NLMSG_DONE as u16;
 /// The kernel queues every answer to a batch before `send` returns; this only bounds a kernel
 /// that does not.
 const ANSWER_SECONDS: libc::time_t = 5;

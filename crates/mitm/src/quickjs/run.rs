@@ -10,14 +10,14 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use bytes::Bytes;
 use concord_common::ScriptNotification;
 use concord_common::console::console_line;
+use concord_common::http_text::canonical_header;
 use concord_config::mitm::ScriptBodyMode;
-use concord_config::mitm::text::canonical_header;
 use rand::Rng;
 
 use crate::body_pool::{BodyLease, BodyPool};
 use rquickjs::function::Func;
 use rquickjs::{
-    CatchResultExt, CaughtError, Context, Ctx, Exception, FromJs, Function, IntoJs, Object,
+    CatchResultExt, CaughtError, Context, Ctx, Error, Exception, FromJs, Function, IntoJs, Object,
     Runtime, TypedArray, Value,
 };
 use serde::{Deserialize, Serialize};
@@ -31,6 +31,7 @@ use crate::script::{
     ConsoleSink, Grant, HeaderList, NotifySink, OUT_OF_MEMORY, ScriptError, ScriptInvocation,
     ScriptResponse, ScriptResult,
 };
+use crate::target::path_and_query;
 
 pub(super) const POLYFILL: &str = include_str!("polyfill.js");
 pub(super) const PRELUDE: &str = include_str!("prelude.js");
@@ -94,7 +95,10 @@ fn describe_exception(exception: &Exception<'_>) -> String {
         .ok()
         .flatten();
     let text = match name {
-        Some(name) if name == "InternalError" && message == "out of memory" => {
+        // The message is empty when there was no memory left for it.
+        Some(name)
+            if name == "InternalError" && (message.is_empty() || message == "out of memory") =>
+        {
             return OUT_OF_MEMORY.to_string();
         }
         Some(name) if !name.is_empty() => format!("{name}: {message}"),
@@ -116,6 +120,7 @@ fn describe(err: &CaughtError<'_>) -> String {
     match err {
         CaughtError::Exception(exception) => describe_exception(exception),
         CaughtError::Value(value) => describe_thrown(value),
+        CaughtError::Error(Error::Allocation) => OUT_OF_MEMORY.to_string(),
         CaughtError::Error(err) => err.to_string(),
     }
 }
@@ -253,14 +258,10 @@ pub(super) fn build_input(invocation: &ScriptInvocation) -> Result<String, Scrip
         .map_or(0.0, |elapsed| elapsed.as_secs_f64());
     let request = invocation.request.as_ref().map(|request| {
         let (scheme, path) = match Url::parse(&request.url) {
-            Ok(target) => {
-                let mut path = target.path().to_string();
-                if let Some(query) = target.query() {
-                    path.push('?');
-                    path.push_str(query);
-                }
-                (Some(target.scheme().to_string()), Some(path))
-            }
+            Ok(target) => (
+                Some(target.scheme().to_string()),
+                Some(path_and_query(&target).to_string()),
+            ),
             Err(_) => (None, None),
         };
         RequestPayload {
@@ -282,7 +283,7 @@ pub(super) fn build_input(invocation: &ScriptInvocation) -> Result<String, Scrip
         });
     let payload = InputPayload {
         name: &invocation.name,
-        kind: &invocation.kind,
+        kind: invocation.kind.name(),
         binary: invocation.body_mode == ScriptBodyMode::Binary,
         body_bytes: invocation.body_mode == ScriptBodyMode::Quantumult,
         full: invocation.full_header,
@@ -597,8 +598,9 @@ fn run_thread(mut setup: Setup) -> Result<ScriptResult, ScriptError> {
     let runtime = Runtime::new().map_err(|err| fail(err.to_string()))?;
     runtime.set_memory_limit(setup.memory_limit as usize);
     let flag = setup.cancel.clone();
-    runtime.set_interrupt_handler(Some(Box::new(move || flag.load(Ordering::Relaxed))));
-    let context = Context::full(&runtime).map_err(|err| fail(err.to_string()))?;
+    let interrupted = flag.clone();
+    runtime.set_interrupt_handler(Some(Box::new(move || interrupted.load(Ordering::Relaxed))));
+    let context = Context::full(&runtime).map_err(|_| fail(OUT_OF_MEMORY.to_string()))?;
     let state = Rc::new(State {
         timers: RefCell::default(),
         http: Cell::new(0),
@@ -608,9 +610,16 @@ fn run_thread(mut setup: Setup) -> Result<ScriptResult, ScriptError> {
     let body = setup.body.take();
     let setup = Rc::new(setup);
 
+    // What stops a script that has not begun is the want of memory, however QuickJS words it.
+    let unready = |why: String| match why.starts_with(OUT_OF_MEMORY) || flag.load(Ordering::Relaxed)
+    {
+        true => why,
+        false => format!("{OUT_OF_MEMORY} before it started: {why}"),
+    };
     let started = context.with(|ctx| -> Result<(), String> {
-        install(&ctx, &state, &setup, input, body).map_err(|err| err.to_string())?;
-        super::bytecode::run(&ctx, prelude)?;
+        let installed = install(&ctx, &state, &setup, input, body).catch(&ctx);
+        installed.map_err(|err| unready(describe(&err)))?;
+        super::bytecode::run(&ctx, prelude).map_err(|err| unready(err.into()))?;
         match super::bytecode::run(&ctx, &setup.program.bytecode) {
             Err(thrown) if state.done.borrow().is_none() => Err(thrown.into()),
             _ => Ok(()),

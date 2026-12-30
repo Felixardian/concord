@@ -11,6 +11,7 @@ impl From<&NodeView> for NodeInfo {
             name: view.name.to_string(),
             kind: view.kind.to_string(),
             provider: view.provider.as_ref().map(ToString::to_string),
+            dialer_proxy: view.dialer_proxy.as_ref().map(ToString::to_string),
         }
     }
 }
@@ -23,6 +24,7 @@ impl From<&GroupView> for GroupInfo {
             kind: view.kind.display_name().to_string(),
             now: view.now.clone(),
             all: view.all.as_ref().map(names),
+            more: view.more,
             test_url: view.test_url.clone(),
             expected_status: view.expected_status.clone(),
             fixed: view.fixed.clone(),

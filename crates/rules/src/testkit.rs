@@ -126,7 +126,7 @@ impl Flow {
             (None, host) => Address::Domain(host.unwrap_or("").into(), self.dst_port),
         };
         FlowMeta {
-            dscp: 0,
+            dscp: self.dscp,
             network: self.network,
             inbound,
             src: self.src,
@@ -176,8 +176,7 @@ pub(crate) fn drive(
             user_agent: user_agent.map(Into::into),
         })
     });
-    let mut ctx = MatchCtx::new(geo).with_network(flow.identity.as_ref());
-    ctx.dscp = flow.dscp;
+    let ctx = MatchCtx::new(geo).with_network(flow.identity.as_ref());
     let mut trace = Trace::default();
     let mut run = program.start();
     let mut guard = 0;

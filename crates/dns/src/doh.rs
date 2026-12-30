@@ -7,6 +7,7 @@ use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use bytes::Bytes;
 use concord_common::BoxStream;
+use concord_common::addr::{authority, join_host_port};
 use concord_common::resets::{Resets, Ticket, overtaken};
 use concord_common::sync::lock;
 use concord_tls::TlsConnector;
@@ -16,8 +17,9 @@ use http_body_util::{BodyExt, Full, Limited};
 use hyper::body::Incoming;
 use hyper::client::conn::{http1, http2};
 use hyper_util::rt::{TokioIo, TokioTimer};
+use tokio::time::{Instant, timeout_at};
 
-use crate::client::{Client, Params, by_deadline, checked_with_id, decode, encode, host_port};
+use crate::client::{Client, Params, by_deadline, checked_with_id, decode, encode, timed_out};
 use crate::dialer::{Connector, Cx};
 use crate::dot::tls_connector;
 use crate::msg::MAX_MESSAGE_BYTES;
@@ -27,6 +29,7 @@ const PING_INTERVAL: Duration = Duration::from_secs(30);
 const PING_TIMEOUT: Duration = Duration::from_secs(15);
 const MAX_IDLE: usize = 2;
 
+#[derive(Clone)]
 pub(crate) struct DohTarget {
     pub secure: bool,
     pub host: String,
@@ -36,16 +39,11 @@ pub(crate) struct DohTarget {
 
 impl DohTarget {
     pub(crate) fn host_port(&self) -> String {
-        host_port(&self.host, self.port)
+        join_host_port(&self.host, self.port)
     }
 
     fn authority(&self) -> String {
-        let default = if self.secure { 443 } else { 80 };
-        match (self.port == default, self.host.contains(':')) {
-            (true, true) => format!("[{}]", self.host),
-            (true, false) => self.host.clone(),
-            (false, _) => self.host_port(),
-        }
+        authority(&self.host, self.port, if self.secure { 443 } else { 80 })
     }
 
     pub(crate) fn path(&self) -> &str {
@@ -89,7 +87,7 @@ pub(crate) struct DohClient {
 
 struct SenderPool {
     h2: Option<H2Sender>,
-    h1: Vec<http1::SendRequest<Body>>,
+    h1: Vec<(Instant, http1::SendRequest<Body>)>,
     resets: Resets,
 }
 
@@ -156,7 +154,7 @@ impl DohClient {
             let (mut sender, ticket) = {
                 let mut pool = lock(&self.pool);
                 let ticket = pool.resets.ticket();
-                if let Some(sender) = pool.h1.pop() {
+                if let Some((_, sender)) = pool.h1.pop() {
                     (sender, ticket)
                 } else if let Some(sender) = pool.live_h2() {
                     return Ok((Sender::H2(sender.clone()), ticket));
@@ -198,7 +196,7 @@ impl DohClient {
         };
         let (io, h2) = tokio::time::timeout(DIAL_TIMEOUT, dial)
             .await
-            .map_err(|_| crate::client::timed_out())??;
+            .map_err(|_| timed_out())??;
         if h2 {
             let (sender, conn) = http2::Builder::new(self.connector.tasks().clone())
                 .timer(TokioTimer::new())
@@ -222,10 +220,21 @@ impl DohClient {
         }
     }
 
+    async fn checkout(&self, cx: Cx) -> io::Result<(Sender, Ticket, bool)> {
+        by_deadline(cx, async {
+            Ok(match self.pooled().await {
+                Ok((sender, ticket)) => (sender, ticket, true),
+                Err(ticket) => (self.dial_into_pool(&ticket, cx).await?, ticket, false),
+            })
+        })
+        .await
+    }
+
     /// One send over `sender`. Only an answer to `query` returns an HTTP/1 sender to the
     /// pool, and a failure takes an HTTP/2 sender out of it.
     async fn attempt(
         &self,
+        cx: Cx,
         sender: Sender,
         ticket: Ticket,
         query: &Message,
@@ -233,7 +242,7 @@ impl DohClient {
     ) -> Result<Message, Failure> {
         match sender {
             Sender::H2(sender) => {
-                let answer = async {
+                let answer = timeout_at(cx.deadline, async {
                     let request = self.target.request(bytes, true).map_err(Failure::Final)?;
                     let response = (*sender)
                         .clone()
@@ -241,8 +250,9 @@ impl DohClient {
                         .await
                         .map_err(|err| Failure::Unanswered(io::Error::other(err)))?;
                     self.read(response, query).await.map_err(Failure::Final)
-                }
-                .await;
+                })
+                .await
+                .unwrap_or_else(|_| Err(Failure::Final(timed_out())));
                 if answer.is_err() {
                     lock(&self.pool)
                         .h2
@@ -252,14 +262,22 @@ impl DohClient {
             }
             Sender::H1(mut sender) => {
                 let request = self.target.request(bytes, false).map_err(Failure::Final)?;
-                let response = sender
-                    .send_request(request)
-                    .await
-                    .map_err(|err| Failure::Unanswered(io::Error::other(err)))?;
-                let answer = self.read(response, query).await.map_err(Failure::Final)?;
+                let sent = Instant::now();
+                let answer = timeout_at(cx.deadline, async {
+                    let response = sender
+                        .send_request(request)
+                        .await
+                        .map_err(|err| Failure::Unanswered(io::Error::other(err)))?;
+                    self.read(response, query).await.map_err(Failure::Final)
+                });
+                let Ok(answer) = answer.await else {
+                    lock(&self.pool).h1.retain(|(answered, _)| *answered > sent);
+                    return Err(Failure::Final(timed_out()));
+                };
+                let answer = answer?;
                 let mut pool = lock(&self.pool);
                 if !sender.is_closed() && pool.h1.len() < MAX_IDLE && ticket.current() {
-                    pool.h1.push(sender);
+                    pool.h1.push((Instant::now(), sender));
                 }
                 Ok(answer)
             }
@@ -295,29 +313,16 @@ impl Client for DohClient {
         let mut query = req.clone();
         query.metadata.id = 0;
         let bytes = encode(&query)?;
-        let mut resp = by_deadline(cx, async {
-            let mut found = self.pooled().await;
-            // A pooled connection may have died since its last use, so a query it leaves
-            // unanswered is sent once more. A response that began is the server's answer.
-            if let Ok((sender, ticket)) = found {
-                match self.attempt(sender, ticket, &query, &bytes).await {
-                    Ok(resp) => return Ok(resp),
-                    Err(Failure::Final(err)) => return Err(err),
-                    Err(Failure::Unanswered(err)) => {
-                        tracing::debug!("re-creating the DoH connection after {err}");
-                    }
-                }
-                found = self.pooled().await;
-            }
-            let (sender, ticket) = match found {
-                Ok(pooled) => pooled,
-                Err(ticket) => (self.dial_into_pool(&ticket, cx).await?, ticket),
-            };
-            self.attempt(sender, ticket, &query, &bytes)
-                .await
-                .map_err(Failure::into_error)
-        })
-        .await?;
+        let (sender, ticket, reused) = self.checkout(cx).await?;
+        let mut answer = self.attempt(cx, sender, ticket, &query, &bytes).await;
+        // A pooled connection may have died since its last use, so a query it leaves
+        // unanswered is sent once more. A response that began is the server's answer.
+        if reused && let Err(Failure::Unanswered(err)) = &answer {
+            tracing::debug!("re-creating the DoH connection after {err}");
+            let (sender, ticket, _) = self.checkout(cx).await?;
+            answer = self.attempt(cx, sender, ticket, &query, &bytes).await;
+        }
+        let mut resp = answer.map_err(Failure::into_error)?;
         resp.metadata.id = original;
         Ok(resp)
     }

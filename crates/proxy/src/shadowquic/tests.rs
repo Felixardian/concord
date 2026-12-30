@@ -288,22 +288,22 @@ fn outbound_with_controller(
     settings: Settings,
     initial: Arc<dyn quinn::congestion::ControllerFactory + Send + Sync>,
 ) -> ShadowQuic {
+    let link = client_link(port, initial);
+    let kind = concord_common::OutboundKind::ShadowQuic;
     ShadowQuic {
-        info: crate::node::info(
-            "sq",
-            concord_common::OutboundKind::ShadowQuic,
-            "127.0.0.1",
-            port,
-            true,
-        ),
-        link: client_link(port, initial),
+        info: link.egress.info(kind, "127.0.0.1", port, true),
+        link,
         settings,
         current: concord_common::session_slot::SessionSlot::default(),
     }
 }
 
 fn outbound(port: u16, settings: Settings) -> ShadowQuic {
-    outbound_with_controller(port, settings, controller("", "", 0))
+    outbound_with_controller(
+        port,
+        settings,
+        controller(Default::default(), Default::default(), 0),
+    )
 }
 
 fn plain() -> Settings {
@@ -334,11 +334,13 @@ async fn exchange(session: &dyn concord_common::PacketSession, to: SocketAddr, s
     send_packet(session, &mut packet, &address(to))
         .await
         .unwrap();
-    let (got, from) = tokio::time::timeout(Duration::from_secs(10), recv_packet(session))
-        .await
-        .unwrap()
-        .unwrap();
-    assert_eq!(got.as_slice(), data);
+    let (got, from) = tokio::time::timeout(
+        Duration::from_secs(10),
+        crate::testing::recv_in_place(session),
+    )
+    .await
+    .unwrap();
+    assert_eq!(got, data);
     assert_eq!(from, address(to));
 }
 
@@ -363,6 +365,19 @@ async fn a_connect_stream_carries_bytes_to_the_target() {
     let mut got = [0u8; 4];
     stream.read_exact(&mut got).await.unwrap();
     assert_eq!(&got, b"ping");
+}
+
+#[tokio::test]
+async fn a_node_not_kept_idle_closes_its_connection_after_the_last_stream() {
+    let (port, seen, server) = running(Quirks::default()).await;
+    let node = outbound(port, plain());
+    let dials = || seen.accepted.load(Ordering::SeqCst);
+    let closed = async || {
+        tokio::time::timeout(Duration::from_secs(5), server.wait_idle())
+            .await
+            .expect("the idle connection stayed open");
+    };
+    crate::testing::lets_go_when_idle(&node, dials, closed).await;
 }
 
 #[tokio::test]
@@ -637,6 +652,34 @@ async fn a_dropped_association_that_cannot_write_ends_with_the_connection() {
     tokio::time::timeout(Duration::from_secs(5), tracker.wait())
         .await
         .expect("the association's task outlived its connection");
+}
+
+#[tokio::test]
+async fn a_send_that_finds_the_writer_s_queue_full_waits_and_loses_nothing() {
+    let (client, server, _client_ep, _server_ep) = crate::tuic::udp::test_quic_pair(|t| {
+        t.max_concurrent_uni_streams(0u32.into());
+    })
+    .await;
+    let (session, _) = bare_association(&client, true).await;
+    let targets: Vec<Address> = (1..=100).map(|p| Address::new("127.0.0.1", p)).collect();
+    let mut sending = std::pin::pin!(queue_one_each(session, &targets));
+    let early = tokio::time::timeout(Duration::from_millis(200), &mut sending).await;
+    assert!(early.is_err(), "the queue was to fill");
+
+    server.set_max_concurrent_uni_streams(100u32.into());
+    let received = async {
+        let mut ids = std::collections::HashSet::new();
+        for _ in &targets {
+            let mut stream = server.accept_uni().await.unwrap();
+            ids.insert(stream.read_u16().await.unwrap());
+        }
+        ids
+    };
+    let limit = Duration::from_secs(5);
+    let ((), ids) = tokio::time::timeout(limit, async { tokio::join!(sending, received) })
+        .await
+        .expect("a packet that waited never left");
+    assert_eq!(ids.len(), targets.len());
 }
 
 #[tokio::test]

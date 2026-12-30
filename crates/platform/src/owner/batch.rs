@@ -1,4 +1,5 @@
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use concord_common::sync;
 use tokio::sync::oneshot;
@@ -50,12 +51,33 @@ impl<Q: Send + 'static, A: Send + 'static, S: Send + 'static> Batch<Q, A, S> {
         .await?;
         answer.await.ok()
     }
+
+    /// `ask`, after which `expire` runs once `lifetime` has passed, even when nobody asks again.
+    pub async fn ask_keeping(
+        &self,
+        query: Q,
+        lifetime: Duration,
+        expire: fn(&mut S),
+        read: impl FnOnce(&mut S, &[Q]) -> Vec<A> + Send + 'static,
+    ) -> Option<A> {
+        let kept = Arc::downgrade(&self.reader);
+        self.ask(query, move |state, queries| {
+            let answers = read(state, queries);
+            tokio::spawn(async move {
+                tokio::time::sleep(lifetime).await;
+                if let Some(state) = kept.upgrade() {
+                    expire(&mut *state.lock().await);
+                }
+            });
+            answers
+        })
+        .await
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use std::sync::mpsc;
-    use std::time::Duration;
 
     use super::*;
 
@@ -138,6 +160,17 @@ mod tests {
         assert!(within(reader.asked).await.unwrap_err().is_cancelled());
         drop(reader.release);
         assert_eq!(within(other).await.unwrap(), Some(2));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn what_a_read_left_is_dropped_without_another_lookup() {
+        let batch = Reads::default();
+        let lifetime = Duration::from_secs(1);
+        let ask = || batch.ask_keeping("one", lifetime, |reads| *reads = 0, answer_all);
+        assert_eq!(ask().await, Some(1));
+        assert_eq!(ask().await, Some(2));
+        tokio::time::sleep(lifetime * 2).await;
+        assert_eq!(ask().await, Some(1));
     }
 
     #[tokio::test]

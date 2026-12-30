@@ -2,34 +2,20 @@ use std::io;
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use base64::Engine;
-use base64::engine::general_purpose::STANDARD;
-use bytes::{Bytes, BytesMut};
+use concord_common::basic;
 use concord_common::{
     Address, BoxStream, CoreError, DialCx, Outbound, OutboundInfo, PacketSession, PeekedStream,
 };
 use concord_config::proxy::{HttpProxyOpts, ProxyDef};
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use concord_transport::HeadReader;
+use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
 
 use crate::ctx::{BuildCtx, BuildError};
 use crate::link::simple_link;
 use crate::node::Link;
 
-const MAX_HEAD: usize = 10 << 20;
-const READ_CHUNK: usize = 4096;
-
 fn fail(message: impl Into<String>) -> io::Error {
     io::Error::other(message.into())
-}
-
-fn head_end(buf: &[u8], from: usize) -> Option<usize> {
-    (from..buf.len())
-        .filter(|&at| buf.get(at) == Some(&b'\n'))
-        .map(|at| at + 1)
-        .find(|&end| {
-            let head = buf.get(..end).unwrap_or_default();
-            head.ends_with(b"\r\n\r\n") || head.ends_with(b"\n\n")
-        })
 }
 
 pub(crate) async fn connect_handshake<S: AsyncRead + AsyncWrite + Unpin>(
@@ -37,7 +23,7 @@ pub(crate) async fn connect_handshake<S: AsyncRead + AsyncWrite + Unpin>(
     target: &Address,
     auth: Option<(&str, &str)>,
     extra: &[(String, String)],
-) -> io::Result<Bytes> {
+) -> io::Result<Vec<u8>> {
     let authority = target.to_string();
     let mut headers: Vec<(String, String)> = vec![
         ("Host".into(), authority.clone()),
@@ -52,8 +38,10 @@ pub(crate) async fn connect_handshake<S: AsyncRead + AsyncWrite + Unpin>(
         set(key, value.clone());
     }
     if let Some((user, pass)) = auth {
-        let token = STANDARD.encode(format!("{user}:{pass}"));
-        set("Proxy-Authorization", format!("Basic {token}"));
+        set(
+            "Proxy-Authorization",
+            basic::encode(format!("{user}:{pass}")),
+        );
     }
     let mut request = format!("CONNECT {authority} HTTP/1.1\r\n");
     for (key, value) in &headers {
@@ -66,23 +54,8 @@ pub(crate) async fn connect_handshake<S: AsyncRead + AsyncWrite + Unpin>(
     io.write_all(request.as_bytes()).await?;
     io.flush().await?;
 
-    let mut buf = BytesMut::with_capacity(READ_CHUNK);
-    let mut scanned = 0;
-    let end = loop {
-        let window = buf.len().min(MAX_HEAD);
-        if let Some(end) = head_end(buf.get(..window).unwrap_or_default(), scanned) {
-            break end;
-        }
-        if window == MAX_HEAD {
-            return Err(fail("http proxy response header too large"));
-        }
-        scanned = window;
-        buf.reserve(READ_CHUNK);
-        if io.read_buf(&mut buf).await? == 0 {
-            return Err(io::ErrorKind::UnexpectedEof.into());
-        }
-    };
-    let head = buf.split_to(end);
+    let mut reader = HeadReader::default();
+    let head = reader.read_head(io).await?;
     let line = head[..]
         .split(|b| *b == b'\n')
         .next()
@@ -95,7 +68,7 @@ pub(crate) async fn connect_handshake<S: AsyncRead + AsyncWrite + Unpin>(
         .and_then(|code| code.parse().ok())
         .ok_or_else(|| fail("malformed HTTP response"))?;
     match code {
-        200 => Ok(buf.freeze()),
+        200 => Ok(reader.into_rest()),
         407 => Err(fail("HTTP need auth")),
         405 => Err(fail("CONNECT method not allowed by proxy")),
         500.. => Err(CoreError::TargetRefused(line.trim_end().to_string()).into()),
@@ -165,7 +138,7 @@ pub(crate) fn build(
 
 #[cfg(test)]
 mod tests {
-    use tokio::io::duplex;
+    use tokio::io::{AsyncReadExt, duplex};
 
     use super::*;
 

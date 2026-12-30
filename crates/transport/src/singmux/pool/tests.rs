@@ -14,8 +14,7 @@ use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _, duplex};
 use tokio::time::{Instant, sleep, timeout};
 
 use super::super::{
-    Brutal, MuxDialFn, MuxProtocol, MuxSession, Pooled, SingMuxClient, SingMuxOptions,
-    serve_session,
+    MuxDialFn, MuxProtocol, MuxSession, Pooled, SingMuxClient, SingMuxOptions, serve_session,
 };
 
 const DIAL: Duration = Duration::from_millis(300);
@@ -143,9 +142,15 @@ async fn a_new_session_counts_a_stream_for_each_caller_yet_to_open_one() {
     assert!(second.as_mut().now_or_never().is_none());
     sleep(DIAL).await;
     let _first = first.await.unwrap();
-    assert_eq!(lock(&client.pool).sessions[0].streams(), 2);
+    assert_eq!(
+        lock(&client.pool).sessions.iter().next().unwrap().streams(),
+        2
+    );
     let _second = second.await.unwrap();
-    assert_eq!(lock(&client.pool).sessions[0].streams(), 2);
+    assert_eq!(
+        lock(&client.pool).sessions.iter().next().unwrap().streams(),
+        2
+    );
 }
 
 async fn check_reserved_streams(protocol: MuxProtocol) {
@@ -294,7 +299,7 @@ async fn a_dial_every_caller_gave_up_on_leaves_no_session() {
     assert!(first.is_err() && second.is_err());
     sleep(2 * DIAL).await;
     assert_eq!(dials.connected.load(Ordering::SeqCst), 0);
-    assert!(lock(&client.pool).sessions.is_empty());
+    assert_eq!(lock(&client.pool).sessions.iter().count(), 0);
     open(&client).await.unwrap();
     assert_eq!(dials.started(), 2);
 }
@@ -326,7 +331,7 @@ async fn a_reset_during_a_dial_sends_its_callers_straight_to_a_new_one() {
     );
     assert_eq!(dials.started(), 2);
     assert_eq!(dials.connected.load(Ordering::SeqCst), 1);
-    assert_eq!(lock(&client.pool).sessions.len(), 1);
+    assert_eq!(lock(&client.pool).sessions.iter().count(), 1);
 }
 
 #[tokio::test]
@@ -407,7 +412,7 @@ async fn reset_evicts_synchronously_cancels_the_dial_in_flight_and_keeps_the_pos
     let mut reply = [0u8; 4];
     first.read_exact(&mut reply).await.unwrap();
     assert_eq!(&reply, b"ping");
-    assert_eq!(lock(&client.pool).sessions.len(), 1);
+    assert_eq!(lock(&client.pool).sessions.iter().count(), 1);
 
     // Second connect forces a new dial and pauses in it.
     let c2 = client.clone();
@@ -420,7 +425,7 @@ async fn reset_evicts_synchronously_cancels_the_dial_in_flight_and_keeps_the_pos
 
     // Synchronous reset must not block on that dial and must evict session #0 immediately.
     client.reset();
-    assert_eq!(lock(&client.pool).sessions.len(), 0);
+    assert_eq!(lock(&client.pool).sessions.iter().count(), 0);
     let mut probe = [0u8; 1];
     let end = tokio::time::timeout(Duration::from_secs(2), first.read(&mut probe))
         .await
@@ -429,7 +434,7 @@ async fn reset_evicts_synchronously_cancels_the_dial_in_flight_and_keeps_the_pos
         matches!(end, Ok(0) | Err(_)),
         "evicted session stream must close immediately: {end:?}"
     );
-    assert!(lock(&client.pool).sessions.is_empty());
+    assert_eq!(lock(&client.pool).sessions.iter().count(), 0);
 
     // The pre-reset dial is cancelled where it stands, and its caller dials session #2.
     let mut second = tokio::time::timeout(Duration::from_secs(5), second_task)
@@ -439,7 +444,7 @@ async fn reset_evicts_synchronously_cancels_the_dial_in_flight_and_keeps_the_pos
         .unwrap();
     assert!(release_tx.is_closed(), "the pre-reset dial is still alive");
     assert_eq!(connections.load(Ordering::SeqCst), 3);
-    assert_eq!(lock(&client.pool).sessions.len(), 1);
+    assert_eq!(lock(&client.pool).sessions.iter().count(), 1);
     tokio::time::timeout(Duration::from_secs(2), async {
         while closed_peers.load(Ordering::SeqCst) < 1 {
             tokio::time::sleep(Duration::from_millis(5)).await;
@@ -500,10 +505,7 @@ impl MuxSession for Admitting {
 async fn brutal_passes_over_a_session_that_takes_no_more_streams() {
     let dial: MuxDialFn = Arc::new(|_| Box::pin(async { Err(io::Error::other("unused")) }));
     let options = SingMuxOptions {
-        brutal: Some(Brutal {
-            send_bps: 1,
-            receive_bps: 1,
-        }),
+        brutal: Some(1),
         ..SingMuxOptions::default()
     };
     let client = SingMuxClient::with_windows(
@@ -513,11 +515,11 @@ async fn brutal_passes_over_a_session_that_takes_no_more_streams() {
         None,
     );
     let draining: Arc<dyn MuxSession> = Arc::new(Admitting(false));
-    lock(&client.pool).sessions.push(draining.clone());
+    lock(&client.pool).sessions.push(&draining);
     let scope = Default::default();
     assert!(client.offer(&scope).await.is_err(), "no dial was made");
     let open: Arc<dyn MuxSession> = Arc::new(Admitting(true));
-    lock(&client.pool).sessions.push(open.clone());
+    lock(&client.pool).sessions.push(&open);
     let (picked, _) = client.offer(&scope).await.ok().unwrap();
     assert!(Arc::ptr_eq(&picked, &open));
 }
@@ -589,10 +591,7 @@ async fn only_brutal_picks_a_session_whose_reset_is_unanswered() {
     for brutal in [true, false] {
         let dial: MuxDialFn = Arc::new(|_| Box::pin(async { Err(io::Error::other("unused")) }));
         let options = SingMuxOptions {
-            brutal: brutal.then_some(Brutal {
-                send_bps: 1,
-                receive_bps: 1,
-            }),
+            brutal: brutal.then_some(1),
             ..SingMuxOptions::default()
         };
         let client = SingMuxClient::with_windows(
@@ -601,7 +600,8 @@ async fn only_brutal_picks_a_session_whose_reset_is_unanswered() {
             Tasks::current(Default::default(), Default::default()),
             None,
         );
-        lock(&client.pool).sessions.push(Arc::new(Unanswered));
+        let unanswered: Arc<dyn MuxSession> = Arc::new(Unanswered);
+        lock(&client.pool).sessions.push(&unanswered);
         let picked = client.offer(&Default::default()).await.is_ok();
         assert_eq!(picked, brutal);
     }
@@ -611,10 +611,7 @@ async fn only_brutal_picks_a_session_whose_reset_is_unanswered() {
 async fn brutal_asks_each_session_once_per_pick() {
     let dial: MuxDialFn = Arc::new(|_| Box::pin(async { Err(io::Error::other("unused")) }));
     let options = SingMuxOptions {
-        brutal: Some(Brutal {
-            send_bps: 1,
-            receive_bps: 1,
-        }),
+        brutal: Some(1),
         ..SingMuxOptions::default()
     };
     let client = SingMuxClient::with_windows(
@@ -625,7 +622,7 @@ async fn brutal_asks_each_session_once_per_pick() {
     );
     let session: Arc<dyn MuxSession> =
         Arc::new(AdmitsLater(std::sync::atomic::AtomicBool::new(false)));
-    lock(&client.pool).sessions.push(session);
+    lock(&client.pool).sessions.push(&session);
     let scope = Default::default();
     assert!(client.offer(&scope).await.is_err(), "no dial was made");
 }
@@ -675,7 +672,7 @@ async fn a_session_that_answers_neither_an_open_nor_a_ping_is_not_picked_again()
     let start = tokio::time::Instant::now();
     let (client, dials) = after_an_unanswered_open(deaf).await;
     assert_eq!(dials, 2);
-    let silent = lock(&client.pool).sessions[0].clone();
+    let silent = lock(&client.pool).sessions.iter().next().unwrap();
     for (second, closed) in [(44, false), (46, true)] {
         // Not `sleep`: a driver that spins would keep the paused clock from advancing by itself.
         while start.elapsed() < Duration::from_secs(second) {

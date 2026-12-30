@@ -5,6 +5,8 @@ pub use concord_config::Platform;
 pub use concord_mitm::{HostCeilings, Limits as MitmLimits};
 pub use concord_tun::TcpBufferCeilings;
 
+use crate::oom::Thresholds;
+
 /// What the embedding host's platform lets the core do, and what it does for the core.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct HostProfile {
@@ -51,7 +53,7 @@ pub struct MemoryBudget {
     pub safety_margin: NonZeroU64,
 }
 
-const IOS_MEMORY_LIMIT: NonZeroU64 = NonZeroU64::new(44 * 1024 * 1024).unwrap();
+const IOS_MEMORY_LIMIT: NonZeroU64 = NonZeroU64::new(50 * 1024 * 1024).unwrap();
 const IOS_SAFETY_MARGIN: NonZeroU64 = NonZeroU64::new(6 * 1024 * 1024).unwrap();
 const IOS_TCP_FLOWS: NonZeroUsize = NonZeroUsize::new(1024).unwrap();
 const IOS_UDP_FLOWS: NonZeroUsize = NonZeroUsize::new(4096).unwrap();
@@ -59,6 +61,9 @@ const IOS_TCP_RECEIVE_BUFFER: NonZeroU32 = NonZeroU32::new(256 << 10).unwrap();
 const IOS_TCP_SEND_BUFFER: NonZeroU32 = NonZeroU32::new(512 << 10).unwrap();
 const IOS_POOL_CHUNKS: usize = 8;
 const IOS_DNS_CACHE_ENTRIES: NonZeroUsize = NonZeroUsize::new(1024).unwrap();
+const IOS_LOG_CAPACITY: NonZeroUsize = NonZeroUsize::new(512).unwrap();
+const IOS_DNS_CAPACITY: NonZeroUsize = NonZeroUsize::new(512).unwrap();
+const IOS_CONN_CAPACITY: NonZeroUsize = NonZeroUsize::new(1024).unwrap();
 const IOS_STREAM_WINDOW: NonZeroU32 = NonZeroU32::new(1 << 20).unwrap();
 const IOS_CONNECTION_WINDOW: NonZeroU32 = NonZeroU32::new(4 << 20).unwrap();
 const IOS_MITM_BODY: i64 = 1 << 20;
@@ -76,7 +81,7 @@ const IOS_MITM_CONNECTION_WINDOW: u32 = 1 << 20;
 const LOG_CAPACITY: NonZeroUsize = NonZeroUsize::new(1024).unwrap();
 const DNS_CAPACITY: NonZeroUsize = NonZeroUsize::new(1024).unwrap();
 const EVENT_CAPACITY: NonZeroUsize = NonZeroUsize::new(1024).unwrap();
-const CONN_CAPACITY: NonZeroUsize = NonZeroUsize::new(8192).unwrap();
+const CONN_CAPACITY: NonZeroUsize = NonZeroUsize::new(4096).unwrap();
 
 /// How many undelivered items one subscription holds before its stream's policy applies.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -84,7 +89,7 @@ pub struct EventCapacities {
     pub log: NonZeroUsize,
     pub dns: NonZeroUsize,
     pub events: NonZeroUsize,
-    /// Opens, closes and counter changes of `connection.watch`, together.
+    /// Opens and closes of `connection.watch`, together.
     pub connections: NonZeroUsize,
 }
 
@@ -108,15 +113,6 @@ impl ResourceProfile {
         }
     }
 
-    /// What MITM work may take the process to: a margin below where the watchdog acts.
-    pub(crate) fn mitm_memory(&self) -> Option<u64> {
-        let MemoryBudget {
-            limit,
-            safety_margin,
-        } = self.memory?;
-        Some(limit.get().saturating_sub(2 * safety_margin.get()))
-    }
-
     pub(crate) fn stack_limits(&self) -> concord_tun::StackLimits {
         concord_tun::StackLimits {
             tcp_flows: self.tcp_flows,
@@ -124,6 +120,12 @@ impl ResourceProfile {
             tcp_buffers: self.tcp_buffers,
             pool_chunks: self.pool_chunks,
         }
+    }
+}
+
+impl MemoryBudget {
+    pub(crate) fn thresholds(self) -> Thresholds {
+        Thresholds::below(self.limit.get(), self.safety_margin.get())
     }
 }
 
@@ -171,6 +173,12 @@ impl HostProfile {
                 }),
                 pool_chunks: Some(IOS_POOL_CHUNKS),
                 dns_cache_entries: Some(IOS_DNS_CACHE_ENTRIES),
+                events: Some(EventCapacities {
+                    log: IOS_LOG_CAPACITY,
+                    dns: IOS_DNS_CAPACITY,
+                    connections: IOS_CONN_CAPACITY,
+                    ..EventCapacities::default()
+                }),
                 quic_windows: Some(QuicWindowLimit { stream, connection }),
                 h2_windows: H2WindowLimit::new(stream.get(), connection.get()),
                 mitm: ios_mitm(),
@@ -245,19 +253,33 @@ mod tests {
                 send: IOS_TCP_SEND_BUFFER,
             })
         );
+        assert_eq!(
+            resources.events,
+            Some(EventCapacities {
+                log: IOS_LOG_CAPACITY,
+                dns: IOS_DNS_CAPACITY,
+                events: EVENT_CAPACITY,
+                connections: IOS_CONN_CAPACITY,
+            })
+        );
         assert!(resources.memory.is_some());
         assert_eq!(resources.mitm, ios_mitm());
         assert!(resources.mitm.is_some());
-        assert_eq!(resources.mitm_memory(), Some(32 << 20));
+        let lines = |of: &ResourceProfile| {
+            let lines = of.memory.map(MemoryBudget::thresholds)?;
+            Some((lines.armed, lines.trigger))
+        };
+        assert_eq!(lines(resources), Some((38 << 20, 44 << 20)));
         let mut smaller = resources.clone();
         smaller.memory.as_mut().unwrap().limit = NonZeroU64::new(30 << 20).unwrap();
-        assert_eq!(smaller.mitm_memory(), Some(18 << 20));
+        assert_eq!(lines(&smaller), Some((18 << 20, 24 << 20)));
         let leaves = ResourceProfile {
             tcp_flows: None,
             udp_flows: None,
             tcp_buffers: None,
             pool_chunks: None,
             dns_cache_entries: None,
+            events: None,
             quic_windows: None,
             h2_windows: None,
             mitm: None,

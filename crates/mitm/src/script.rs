@@ -21,6 +21,7 @@ use crate::cron::CronSchedule;
 use crate::heads::HeadConditions;
 use crate::limits::{Limits, ScriptPermit};
 use crate::pattern::Pattern;
+use crate::regexes::Regexes;
 #[cfg(test)]
 use crate::rules::ResourceDir;
 use crate::rules::{FileRecord, PreparedResources};
@@ -83,7 +84,7 @@ pub type NotifySink = Arc<dyn Fn(ScriptNotification) + Send + Sync>;
 pub struct ScriptInvocation {
     pub name: String,
     pub path: String,
-    pub kind: String,
+    pub kind: ScriptKind,
     pub argument: Option<serde_json::Value>,
     pub body_mode: ScriptBodyMode,
     pub full_header: bool,
@@ -119,7 +120,7 @@ pub(crate) struct Grant {
 impl ScriptInvocation {
     /// The one body the prelude shows: the response's to a response script, else the request's.
     pub(crate) fn body(&self) -> Option<&Bytes> {
-        if self.kind == ScriptKind::HttpResponse.name() {
+        if self.kind == ScriptKind::HttpResponse {
             self.response.as_ref()?.body.as_ref()
         } else {
             self.request.as_ref()?.body.as_ref()
@@ -130,7 +131,7 @@ impl ScriptInvocation {
         ScriptInvocation {
             name: String::new(),
             path: String::new(),
-            kind: String::new(),
+            kind: ScriptKind::Generic,
             argument: None,
             body_mode: ScriptBodyMode::Text,
             full_header: false,
@@ -404,13 +405,14 @@ pub(crate) struct CheckedScript<'a> {
 }
 
 impl<'a> CheckedScript<'a> {
-    pub(crate) fn new(def: &'a ScriptDef) -> Result<Self, LineError> {
+    pub(crate) fn new(def: &'a ScriptDef, regexes: &Arc<Regexes>) -> Result<Self, LineError> {
         let cron = match def.kind {
             ScriptKind::Cron => Some(CronSchedule::parse(&def.cronexp)?),
             _ => None,
         };
-        let pattern = def.pattern.as_deref().map(Pattern::new).transpose()?;
-        let conditions = HeadConditions::compile(&def.conditions)?;
+        let pattern = def.pattern.as_deref();
+        let pattern = pattern.map(|p| Pattern::new(p, regexes)).transpose()?;
+        let conditions = HeadConditions::compile(&def.conditions, regexes)?;
         Ok(CheckedScript {
             def,
             cron,
@@ -476,7 +478,7 @@ pub(crate) fn parse_script(
     let prepared =
         PreparedResources::read_whole(&ResourceDir::from_dir(resources), "script-path", &def.path);
     let mut newly_compiled = NewPrograms::new();
-    let script = CheckedScript::new(&def)?.compile(
+    let script = CheckedScript::new(&def, &Arc::default())?.compile(
         host,
         &mut Vec::new(),
         0,

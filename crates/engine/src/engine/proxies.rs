@@ -1,18 +1,19 @@
-use std::collections::BTreeMap;
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 use std::time::Duration;
 
-use concord_common::{Change, Origin};
+use concord_common::{Change, Excerpt, Origin};
 use concord_group::{
     DelayTarget, DelayTest, NodeStateView, NodeView, ProxyView, ProxyViews, SelectError,
     SelectionStore, StatusRanges, TestUrl,
 };
 use serde_json::Value;
+use tokio::sync::Mutex;
 use tokio_util::sync::CancellationToken;
 
 use super::config::Picked;
 use super::events::Changes;
 use super::{Engine, NOT_INITIALIZED, selected_file};
+use crate::accepted::Target;
 use crate::error::Failure;
 use crate::ops;
 use crate::views::Selected;
@@ -40,12 +41,6 @@ impl From<Failure> for SelectFailure {
 }
 
 impl Engine {
-    pub fn selections(&self) -> BTreeMap<String, String> {
-        self.outbounds()
-            .map(|outbounds| outbounds.selections().into_iter().collect())
-            .unwrap_or_default()
-    }
-
     pub fn node_states(&self, names: Option<&[String]>) -> Vec<NodeStateView> {
         self.outbounds()
             .map(|outbounds| outbounds.node_states(names))
@@ -53,17 +48,13 @@ impl Engine {
     }
 
     pub fn proxy_views(&self) -> ProxyViews {
-        self.outbounds()
-            .map(|outbounds| outbounds.views())
-            .unwrap_or_default()
+        self.proxy_views_of(&Excerpt::default(), None)
     }
 
-    pub async fn select(
-        self: &Arc<Self>,
-        group: &str,
-        proxy: &str,
-    ) -> Result<Selected, SelectFailure> {
-        self.select_as(Origin::Host, group, proxy).await
+    pub fn proxy_views_of(&self, of: &Excerpt, only: Option<&str>) -> ProxyViews {
+        self.outbounds()
+            .map(|outbounds| outbounds.views(of, only))
+            .unwrap_or_default()
     }
 
     /// Under a host, the pick is saved with the config it was made on before it is in force,
@@ -157,8 +148,9 @@ impl Engine {
 /// only once the saver has been handed over, so it no longer says which config is in force.
 pub(super) async fn report_selection_changes(
     selections: Arc<SelectionStore>,
-    outbounds: Arc<concord_group::Outbounds>,
+    outbounds: Weak<concord_group::Outbounds>,
     tunnel: concord_tunnel::Tunnel,
+    target: Arc<Mutex<Option<Target>>>,
     changes: Changes,
     stop: CancellationToken,
 ) {
@@ -167,21 +159,29 @@ pub(super) async fn report_selection_changes(
             () = stop.cancelled() => return,
             picks = selections.take_changes() => picks,
         };
-        let mut numbering = changes.lock().await;
-        if !tunnel
-            .runtime()
-            .is_some_and(|installed| Arc::ptr_eq(&installed.outbounds, &outbounds))
-        {
+        // Held as a pick holds it, so no apply replaces the runtime in between.
+        let mut target = target.lock().await;
+        if !tunnel.runtime().is_some_and(|installed| {
+            std::ptr::eq(Arc::as_ptr(&installed.outbounds), outbounds.as_ptr())
+        }) {
             return;
         }
         for (group, pick) in picks {
-            if selections.get(&group) == pick {
-                let change = Change::Selected {
-                    group: group.to_string(),
-                    proxy: pick.as_deref().unwrap_or_default().to_owned(),
-                };
-                numbering.publish(Origin::Core, change);
+            if selections.get(&group) != pick {
+                continue;
             }
+            let proxy = pick.as_deref().unwrap_or_default();
+            if let Some(target) = &mut *target
+                && let Err(failure) = target.pick(&group, proxy).await
+            {
+                tracing::warn!("what is picked in {group} now is not saved: {failure}");
+            }
+            let change = Change::Selected {
+                group: group.to_string(),
+                proxy: proxy.to_owned(),
+                picks: target.as_ref().map(|target| Box::new(target.picks())),
+            };
+            changes.lock().await.publish(Origin::Core, change);
         }
     }
 }

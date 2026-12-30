@@ -12,8 +12,8 @@ use async_trait::async_trait;
 use concord_common::sync::lock;
 use concord_common::task::until_cancelled;
 use concord_common::{
-    Address, BoxRead, BoxStream, BoxWrite, PacketBuf, PacketSession, PacketSessionExt as _, Tasks,
-    recv_packet,
+    Address, BoxRead, BoxStream, BoxWrite, IoSide, PacketBuf, PacketSession, PacketSessionExt as _,
+    Tasks, recv_packet,
 };
 use concord_platform::is_unconnected_icmp_report;
 use easytier_core::socket::tcp::{VirtualTcpListener, VirtualTcpSocket, VirtualTcpSplit};
@@ -142,7 +142,7 @@ impl Tcp {
     ) -> io::Result<Tcp> {
         let io = hold(over, reach.connect(peer)).await?;
         let local = io
-            .tcp()
+            .tcp(IoSide::Write)
             .and_then(|tcp| tcp.local_addr().ok())
             .unwrap_or_else(|| super::unspecified(peer.is_ipv6()));
         Ok(Tcp::new(io, local, peer, over))

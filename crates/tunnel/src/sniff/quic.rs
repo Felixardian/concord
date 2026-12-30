@@ -1,6 +1,8 @@
 use std::sync::Arc;
 use std::time::Duration;
 
+use concord_common::varint::get_varint;
+
 use super::bitmap::Bitmap;
 use super::dispatcher::{DestOverride, Policy, SniffTarget, ValidatedHost, replace_domain};
 use super::error::SniffError;
@@ -12,6 +14,8 @@ pub(crate) const QUIC_WAIT: Duration = Duration::from_secs(3);
 
 /// A resource policy sharing the 64 KiB TCP budget, not a protocol limit.
 pub(super) const MAX_CRYPTO_STREAM_OFFSET: usize = 64 * 1024;
+
+const CLIENT_INITIAL_MIN: usize = 1200;
 
 const FRAME_PADDING: u8 = 0x00;
 const FRAME_PING: u8 = 0x01;
@@ -52,14 +56,79 @@ impl<'a> Reader<'a> {
     }
 
     fn varint(&mut self) -> Option<u64> {
-        let first = self.u8()?;
-        let len = 1usize << (first >> 6);
-        let mut value = u64::from(first & 0x3f);
-        for byte in self.bytes(len - 1)? {
-            value = value << 8 | u64::from(*byte);
-        }
+        let (value, len) = get_varint(self.data.get(self.pos..)?)?;
+        self.pos += len;
         Some(value)
     }
+}
+
+struct LongHeader<'a> {
+    version: &'static Version,
+    initial: bool,
+    dest_conn_id: &'a [u8],
+    len: usize,
+    packet_end: usize,
+}
+
+impl<'a> LongHeader<'a> {
+    /// `known` is the version of the packets before it.
+    fn read(b: &'a [u8], known: Option<&'static Version>) -> Result<Self, SniffError> {
+        let mut r = Reader::new(b);
+        let type_byte = r.u8().ok_or(SniffError::NotQuic)?;
+        if type_byte & 0xc0 != 0xc0 {
+            return Err(SniffError::NotQuicInitial);
+        }
+
+        let id = r.bytes(4).and_then(|bytes| bytes.try_into().ok());
+        let id = u32::from_be_bytes(id.ok_or(SniffError::NotQuic)?);
+        let version = known
+            .or_else(|| VERSIONS.iter().copied().find(|v| v.id == id))
+            .ok_or(SniffError::NotQuic)?;
+
+        let conn_id_len = r.u8().ok_or(SniffError::NotQuic)?;
+        if conn_id_len == 0 {
+            return Err(SniffError::NotQuic);
+        }
+        let dest_conn_id = r
+            .bytes(usize::from(conn_id_len))
+            .ok_or(SniffError::NotQuic)?;
+        let src_len = r.u8().ok_or(SniffError::NotQuic)?;
+        r.bytes(usize::from(src_len)).ok_or(SniffError::NotQuic)?;
+
+        let packet_type = (type_byte & 0x30) >> 4;
+        let initial = packet_type == version.type_initial;
+        let mut header = LongHeader {
+            version,
+            initial,
+            dest_conn_id,
+            len: r.pos,
+            packet_end: b.len(),
+        };
+        if packet_type == version.type_retry {
+            return Ok(header);
+        }
+        if initial {
+            let token_len = r.varint().ok_or(SniffError::NotQuic)?;
+            if token_len > r.remaining() as u64 {
+                return Err(SniffError::NotQuic);
+            }
+            r.bytes(token_len as usize).ok_or(SniffError::NotQuic)?;
+        }
+
+        let packet_len = r.varint().ok_or(SniffError::NotQuic)?;
+        if packet_len > r.remaining() as u64 {
+            return Err(SniffError::NotQuic);
+        }
+        header.len = r.pos;
+        header.packet_end = r.pos + packet_len as usize;
+        Ok(header)
+    }
+}
+
+/// Whether `datagram` is the first of a QUIC client, by its size and header alone.
+pub(crate) fn opens_quic(datagram: &[u8]) -> bool {
+    datagram.len() >= CLIENT_INITIAL_MIN
+        && LongHeader::read(datagram, None).is_ok_and(|header| header.initial)
 }
 
 #[derive(Clone, Copy)]
@@ -98,8 +167,7 @@ pub(crate) struct SniffOutcome {
 }
 
 impl SniffOutcome {
-    #[cfg(any(test, feature = "fuzzing"))]
-    pub(super) fn host(&self) -> &str {
+    pub(crate) fn host(&self) -> &str {
         self.host.as_str()
     }
 
@@ -119,6 +187,11 @@ impl QuicSniffer {
             policy,
             override_dest,
         }
+    }
+
+    /// For a caller that wants the server name alone, whatever the sniffing policy leaves out.
+    pub(crate) fn for_name() -> Self {
+        QuicSniffer::new(Arc::default(), DestOverride::KeepOriginal)
     }
 
     pub(crate) fn feed(&mut self, packet: &[u8]) {
@@ -166,56 +239,25 @@ impl Reassembler {
     /// Returns the packet's length in the datagram; a short-header packet has
     /// no length field, so it consumes the rest and only follows a long one.
     fn read_packet(&mut self, b: &[u8], position: PacketPosition) -> Result<usize, SniffError> {
-        let mut r = Reader::new(b);
-        let type_byte = r.u8().ok_or(SniffError::NotQuic)?;
-
+        let type_byte = b.first().ok_or(SniffError::NotQuic)?;
         if type_byte & 0x80 == 0 {
             return match position {
                 PacketPosition::Coalesced => Ok(b.len()),
                 PacketPosition::First => Err(SniffError::NotQuicInitial),
             };
         }
-        if type_byte & 0x40 == 0 {
-            return Err(SniffError::NotQuicInitial);
-        }
-
-        let version_bytes = r.bytes(4).ok_or(SniffError::NotQuic)?;
-        let version = self.version_for(version_bytes)?;
-
-        let conn_id_len = r.u8().ok_or(SniffError::NotQuic)?;
-        if conn_id_len == 0 {
-            return Err(SniffError::NotQuic);
-        }
-        let dest_conn_id = r
-            .bytes(usize::from(conn_id_len))
-            .ok_or(SniffError::NotQuic)?;
-        let src_len = r.u8().ok_or(SniffError::NotQuic)?;
-        r.bytes(usize::from(src_len)).ok_or(SniffError::NotQuic)?;
-
-        let packet_type = (type_byte & 0x30) >> 4;
-        if packet_type == version.type_retry {
-            return Ok(b.len());
-        }
-
-        if packet_type == version.type_initial {
-            let token_len = r.varint().ok_or(SniffError::NotQuic)?;
-            if token_len > r.remaining() as u64 {
-                return Err(SniffError::NotQuic);
-            }
-            r.bytes(token_len as usize).ok_or(SniffError::NotQuic)?;
-        }
-
-        let packet_len = r.varint().ok_or(SniffError::NotQuic)?;
-        let hdr_len = r.pos;
-        if packet_len > (b.len() - hdr_len) as u64 {
-            return Err(SniffError::NotQuic);
-        }
-        let packet_end = hdr_len + packet_len as usize;
-        if packet_type != version.type_initial {
+        let LongHeader {
+            version,
+            initial,
+            dest_conn_id,
+            len,
+            packet_end,
+        } = LongHeader::read(b, self.version)?;
+        self.version = Some(version);
+        if !initial {
             return Ok(packet_end);
         }
-
-        match self.decrypt_initial_packet(b, hdr_len, packet_end, dest_conn_id, version) {
+        match self.decrypt_initial_packet(b, len, packet_end, dest_conn_id, version) {
             Ok(frames) => self.read_frames(&frames)?,
             // Corruption or a delayed packet must not end sniffing.
             Err(SniffError::DecryptionFailed) => {}
@@ -377,20 +419,6 @@ impl Reassembler {
             Err(SniffError::NeedAtLeast(_)) => Ok(None),
             Err(err) => Err(err),
         }
-    }
-
-    fn version_for(&mut self, bytes: &[u8]) -> Result<&'static Version, SniffError> {
-        if let Some(version) = self.version {
-            return Ok(version);
-        }
-        let id = u32::from_be_bytes(bytes.try_into().map_err(|_| SniffError::NotQuic)?);
-        let version = VERSIONS
-            .iter()
-            .copied()
-            .find(|v| v.id == id)
-            .ok_or(SniffError::NotQuic)?;
-        self.version = Some(version);
-        Ok(version)
     }
 }
 

@@ -9,7 +9,7 @@ use windows_sys::Win32::NetworkManagement::IpHelper::{
 use windows_sys::Win32::NetworkManagement::Ndis::IfOperStatusUp;
 use windows_sys::Win32::Networking::WinSock::{AF_INET, AF_UNSPEC, SOCKET_ADDRESS};
 
-use super::select::{Candidate, Subnet, pick_v4_first};
+use super::select::{Candidate, Subnet, dns_of_others, pick_v4_first};
 use super::sockaddr::sockaddr_from_bytes;
 use crate::InterfaceInfo;
 
@@ -162,16 +162,12 @@ fn read_adapters(with_loopback: bool) -> Vec<Adapter> {
     Vec::new()
 }
 
-pub fn system_dns() -> Vec<SocketAddr> {
-    let mut servers: Vec<SocketAddr> = Vec::new();
-    for adapter in adapters().into_iter().filter(|a| a.up && a.has_gateway) {
-        for server in adapter.dns {
-            if !servers.iter().any(|known| known.ip() == server.ip()) {
-                servers.push(server);
-            }
-        }
-    }
-    servers
+pub fn system_dns(excluded: &[String]) -> Option<Vec<SocketAddr>> {
+    let named = adapters()
+        .into_iter()
+        .filter(|adapter| adapter.up && adapter.has_gateway)
+        .map(|adapter| (adapter.info.name, adapter.dns));
+    dns_of_others(named, excluded)
 }
 
 fn interface_metric(family: u16, index: u32) -> u32 {
@@ -185,14 +181,14 @@ fn interface_metric(family: u16, index: u32) -> u32 {
     if rc == NO_ERROR { row.Metric } else { 0 }
 }
 
-pub fn default_interface(excluded: &[String]) -> Option<InterfaceInfo> {
-    let adapters = adapters();
+/// The default routes over IPv4 and over IPv6.
+pub fn candidates(adapters: &[Adapter]) -> (Vec<Candidate>, Vec<Candidate>) {
     let mut table: *mut MIB_IPFORWARD_TABLE2 = std::ptr::null_mut();
     let (mut v4, mut v6) = (Vec::new(), Vec::new());
     // SAFETY: `table` receives `NumEntries` valid rows that stay readable until `FreeMibTable`.
     unsafe {
         if GetIpForwardTable2(AF_UNSPEC, &mut table) != NO_ERROR || table.is_null() {
-            return None;
+            return (v4, v6);
         }
         let count = (*table).NumEntries as usize;
         let rows = std::slice::from_raw_parts((*table).Table.as_ptr(), count);
@@ -208,6 +204,10 @@ pub fn default_interface(excluded: &[String]) -> Option<InterfaceInfo> {
                 let candidates = if family == AF_INET { &mut v4 } else { &mut v6 };
                 candidates.push(Candidate {
                     name: adapter.info.name.to_string(),
+                    gateway: (family == AF_INET).then(|| {
+                        let router = row.NextHop.Ipv4.sin_addr.S_un.S_addr;
+                        router.to_ne_bytes().into()
+                    }),
                     metric: row
                         .Metric
                         .saturating_add(interface_metric(family, row.InterfaceIndex)),
@@ -217,6 +217,12 @@ pub fn default_interface(excluded: &[String]) -> Option<InterfaceInfo> {
         }
         FreeMibTable(table.cast());
     }
+    (v4, v6)
+}
+
+pub fn default_interface(excluded: &[String]) -> Option<InterfaceInfo> {
+    let adapters = adapters();
+    let (v4, v6) = candidates(&adapters);
     let chosen = pick_v4_first(&v4, &v6, excluded)?;
     adapters
         .into_iter()

@@ -17,8 +17,8 @@ use super::QuickJs;
 use crate::body_pool::BodyPool;
 use crate::limits::ScriptPool;
 use crate::script::{
-    Grant, HeaderList, ScriptDial, ScriptError, ScriptEvent, ScriptInvocation, ScriptRequest,
-    ScriptResponse, ScriptResult, ScriptRuntime,
+    Grant, HeaderList, OUT_OF_MEMORY, ScriptDial, ScriptError, ScriptEvent, ScriptInvocation,
+    ScriptKind, ScriptRequest, ScriptResponse, ScriptResult, ScriptRuntime,
 };
 use crate::testing::{Reply, start_server};
 
@@ -76,7 +76,7 @@ fn headers(pairs: &[(&str, &[&str])]) -> HeaderList {
 fn request_invocation() -> ScriptInvocation {
     let mut invocation = ScriptInvocation::base(Arc::new(Loopback(None)));
     invocation.name = "test".into();
-    invocation.kind = "http-request".into();
+    invocation.kind = ScriptKind::HttpRequest;
     invocation.max_body_size = 1 << 20;
     invocation.request = Some(ScriptRequest {
         id: "id-1".into(),
@@ -94,7 +94,7 @@ fn request_invocation() -> ScriptInvocation {
 
 fn response_invocation() -> ScriptInvocation {
     let mut invocation = request_invocation();
-    invocation.kind = "http-response".into();
+    invocation.kind = ScriptKind::HttpResponse;
     if let Some(request) = invocation.request.as_mut() {
         request.body = None;
     }
@@ -186,6 +186,18 @@ async fn a_body_over_the_runs_memory_limit_fails_the_script() {
             let outcome = run_granted(&rig, "$done({})", invocation, small).await;
             assert_eq!(outcome.is_ok(), fits, "{mode:?} {size}");
         }
+    }
+}
+
+/// QuickJS words these in many ways, or in none.
+#[tokio::test]
+async fn a_heap_too_small_to_start_in_reads_as_out_of_memory() {
+    let rig = rig();
+    for memory in [1, 1 << 10, 32 << 10, 64 << 10, 128 << 10] {
+        let small = Grant { memory, ..grant() };
+        let outcome = run_granted(&rig, "$done({})", response_invocation(), small).await;
+        let error = outcome.unwrap_err().0;
+        assert!(error.starts_with(OUT_OF_MEMORY), "{memory}: {error}");
     }
 }
 
@@ -516,7 +528,7 @@ async fn a_task_returns_its_value_and_logs_to_the_console() {
     let lines = Arc::new(Mutex::new(Vec::<String>::new()));
     let mut invocation = ScriptInvocation::base(Arc::new(Loopback(None)));
     invocation.name = "task".into();
-    invocation.kind = "event".into();
+    invocation.kind = ScriptKind::Event;
     invocation.trigger = "button".into();
     invocation.event = Some(ScriptEvent {
         name: "manually".into(),
@@ -1393,7 +1405,7 @@ async fn tasks_see_their_trigger_and_cron_scripts_their_expression() {
     let lines = Arc::new(Mutex::new(Vec::<String>::new()));
     let mut invocation = ScriptInvocation::base(Arc::new(Loopback(None)));
     invocation.name = "task".into();
-    invocation.kind = "event".into();
+    invocation.kind = ScriptKind::Event;
     invocation.trigger = "button".into();
     invocation.event = Some(ScriptEvent {
         name: "network-changed".into(),
@@ -1414,7 +1426,7 @@ async fn tasks_see_their_trigger_and_cron_scripts_their_expression() {
 
     let mut cron = ScriptInvocation::base(Arc::new(Loopback(None)));
     cron.name = "cron".into();
-    cron.kind = "cron".into();
+    cron.kind = ScriptKind::Cron;
     cron.cronexp = "0 8 * * *".into();
     let result = run(&rig, "$done($cronexp)", cron).await.unwrap();
     assert_eq!(result.value, br#""0 8 * * *""#);

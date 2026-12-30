@@ -1,5 +1,6 @@
 use std::sync::Arc;
 
+use concord_common::escape::query_escape;
 use http::Method;
 use regex::Regex;
 use serde::Deserialize;
@@ -78,7 +79,7 @@ fn first_submatch(pattern: &Regex, body: &str) -> String {
 pub async fn reachable(env: &ServiceEnv<'_>, url: &str) -> ServiceItem {
     let result = env.get(url, 0).await;
     let mut item = item_from(&result);
-    if let Some(result) = answered(&item, &result) {
+    if let Some(result) = answered(&result) {
         item.status = status_from_code(result.status);
     }
     item
@@ -89,13 +90,12 @@ pub async fn claude(env: &ServiceEnv<'_>) -> ServiceItem {
         .get("https://claude.ai/cdn-cgi/trace", SMALL_MAX_BODY)
         .await;
     let mut item = item_from(&result);
-    let Some(result) = answered(&item, &result) else {
+    let Some(result) = answered(&result) else {
         return item;
     };
     item.ip = trace_ip(&result.body);
     let region = normalize_region(&trace_value(&result.body, "loc"));
     if region.is_empty() {
-        item.status = FAILED;
         return item;
     }
     item.status = if CLAUDE_BLOCKED_REGIONS.contains(&region.as_str()) {
@@ -115,11 +115,10 @@ pub async fn gemini(env: &ServiceEnv<'_>) -> ServiceItem {
         )
         .await;
     let mut item = item_from(&result);
-    let Some(result) = answered(&item, &result) else {
+    let Some(result) = answered(&result) else {
         return item;
     };
     let Some(code) = gemini_code(&result.body).filter(|code| is_ascii_upper(code)) else {
-        item.status = FAILED;
         return item;
     };
     item.region = normalize_region(code);
@@ -144,14 +143,14 @@ pub async fn chatgpt(env: &ServiceEnv<'_>) -> ServiceItem {
         .get("https://ios.chat.openai.com/", SMALL_MAX_BODY)
         .await;
     let mut item = item_from(&ios);
-    if let Some(ios) = answered(&item, &ios) {
+    if let Some(ios) = answered(&ios) {
         item.status = chatgpt_ios_status(ios);
     }
 
     let trace = env
         .get("https://chat.openai.com/cdn-cgi/trace", SMALL_MAX_BODY)
         .await;
-    if let Some(trace) = answered(&item_from(&trace), &trace) {
+    if let Some(trace) = answered(&trace) {
         item.region = normalize_region(&trace_value(&trace.body, "loc"));
         item.ip = trace_ip(&trace.body);
     }
@@ -162,7 +161,7 @@ pub async fn chatgpt(env: &ServiceEnv<'_>) -> ServiceItem {
             SMALL_MAX_BODY,
         )
         .await;
-    if let Some(web) = answered(&item_from(&web), &web)
+    if let Some(web) = answered(&web)
         && web.body_contains(&["unsupported_country"])
     {
         item.status = UNSUPPORTED_REGION;
@@ -187,7 +186,7 @@ pub async fn youtube_premium(env: &ServiceEnv<'_>) -> ServiceItem {
         .get("https://www.youtube.com/premium?hl=en", HTML_MAX_BODY)
         .await;
     let mut item = item_from(&result);
-    let Some(result) = answered(&item, &result) else {
+    let Some(result) = answered(&result) else {
         return item;
     };
     item.region = youtube_region(env.patterns, &result.body);
@@ -225,7 +224,7 @@ pub async fn spotify(env: &ServiceEnv<'_>) -> ServiceItem {
         )
         .await;
     let mut item = item_from(&result);
-    let Some(result) = answered(&item, &result) else {
+    let Some(result) = answered(&result) else {
         return item;
     };
     item.region = normalize_region(&spotify_region(env.patterns, result));
@@ -263,7 +262,7 @@ pub async fn tiktok(env: &ServiceEnv<'_>) -> ServiceItem {
         )
         .await;
     let mut item = item_from(&result);
-    let Some(result) = answered(&item, &result) else {
+    let Some(result) = answered(&result) else {
         return item;
     };
     item.status = tiktok_status(result);
@@ -310,7 +309,7 @@ pub async fn bilibili(env: &ServiceEnv<'_>) -> ServiceItem {
 async fn bilibili_episode(env: &ServiceEnv<'_>, url: &str) -> ServiceItem {
     let result = env.get(url, SMALL_MAX_BODY).await;
     let mut item = item_from(&result);
-    if let Some(result) = answered(&item, &result) {
+    if let Some(result) = answered(&result) {
         item.status = bilibili_status(env.patterns, &result.body);
     }
     item
@@ -333,7 +332,7 @@ pub async fn discord(env: &ServiceEnv<'_>) -> ServiceItem {
         )
         .await;
     let mut item = item_from(&result);
-    let Some(result) = answered(&item, &result) else {
+    let Some(result) = answered(&result) else {
         return item;
     };
     item.status = status_from_code(result.status);
@@ -355,7 +354,7 @@ pub async fn prime_video(env: &ServiceEnv<'_>) -> ServiceItem {
         )
         .await;
     let mut item = item_from(&result);
-    let Some(result) = answered(&item, &result) else {
+    let Some(result) = answered(&result) else {
         return item;
     };
     if result.body.contains("isServiceRestricted") {
@@ -364,7 +363,6 @@ pub async fn prime_video(env: &ServiceEnv<'_>) -> ServiceItem {
     }
     let region = first_submatch(&env.patterns.prime_region, &result.body);
     if region.is_empty() {
-        item.status = FAILED;
         return item;
     }
     item.region = normalize_region(&region);
@@ -380,12 +378,12 @@ pub async fn netflix(env: &ServiceEnv<'_>) -> ServiceItem {
 
     let first = env.get("https://www.netflix.com/title/81280792", 0).await;
     let first_item = item_from(&first);
-    let Some(first) = answered(&first_item, &first) else {
+    let Some(first) = answered(&first) else {
         return first_item;
     };
     let second = env.get("https://www.netflix.com/title/70143836", 0).await;
     let second_item = item_from(&second);
-    let Some(second) = answered(&second_item, &second) else {
+    let Some(second) = answered(&second) else {
         return second_item;
     };
 
@@ -448,22 +446,18 @@ async fn netflix_from_cdn(env: &ServiceEnv<'_>) -> ServiceItem {
     const URL: &str = "https://api.fast.com/netflix/speedtest/v2?https=true&token=YXNkZmFzZGxmbnNkYWZoYXNkZmhrYWxm&urlCount=5";
     let result = env.get(URL, SMALL_MAX_BODY).await;
     let mut item = item_from(&result);
-    let Some(result) = answered(&item, &result) else {
+    let Some(result) = answered(&result) else {
         return item;
     };
     if result.status == 403 {
         item.status = BLOCKED;
         return item;
     }
-    match serde_json::from_str::<FastPayload>(&result.body)
-        .ok()
-        .and_then(|payload| payload.targets.into_iter().next())
+    if let Ok(payload) = serde_json::from_str::<FastPayload>(&result.body)
+        && let Some(target) = payload.targets.first()
     {
-        Some(target) => {
-            item.region = normalize_region(&target.location.country);
-            item.status = AVAILABLE;
-        }
-        None => item.status = FAILED,
+        item.region = normalize_region(&target.location.country);
+        item.status = AVAILABLE;
     }
     item
 }
@@ -494,7 +488,7 @@ pub async fn disney_plus(env: &ServiceEnv<'_>) -> ServiceItem {
         ))
         .await;
     let mut item = item_from(&device);
-    let Some(device) = answered(&item, &device) else {
+    let Some(device) = answered(&device) else {
         return item;
     };
     if device.status == 403 {
@@ -503,13 +497,12 @@ pub async fn disney_plus(env: &ServiceEnv<'_>) -> ServiceItem {
     }
     let assertion = first_submatch(&patterns.disney_assertion, &device.body);
     if assertion.is_empty() {
-        item.status = FAILED;
         return item;
     }
 
     let form = format!(
         "grant_type=urn:ietf:params:oauth:grant-type:token-exchange&latitude=0&longitude=0&platform=browser&subject_token={}&subject_token_type=urn:bamtech:params:oauth:token-type:device",
-        query_escape(&assertion),
+        query_escape(assertion.as_bytes()),
     );
     let token = env
         .send(disney_request(
@@ -518,7 +511,7 @@ pub async fn disney_plus(env: &ServiceEnv<'_>) -> ServiceItem {
             form,
         ))
         .await;
-    let Some(token) = answered(&item_from(&token), &token) else {
+    let Some(token) = answered(&token) else {
         return item_from(&token);
     };
     if token.body.contains("forbidden-location") || token.body.contains("403 ERROR") {
@@ -527,7 +520,6 @@ pub async fn disney_plus(env: &ServiceEnv<'_>) -> ServiceItem {
     }
     let refresh = first_submatch(&patterns.disney_refresh, &token.body);
     if refresh.is_empty() {
-        item.status = FAILED;
         return item;
     }
 
@@ -542,11 +534,10 @@ pub async fn disney_plus(env: &ServiceEnv<'_>) -> ServiceItem {
         ))
         .await;
     let session_item = item_from(&session);
-    let Some(session) = answered(&session_item, &session) else {
+    let Some(session) = answered(&session) else {
         return session_item;
     };
     if session.body.is_empty() || session.status >= 400 {
-        item.status = FAILED;
         return item;
     }
     let region = normalize_region(&first_submatch(&patterns.disney_country, &session.body));
@@ -561,19 +552,4 @@ pub async fn disney_plus(env: &ServiceEnv<'_>) -> ServiceItem {
         _ => FAILED,
     };
     item
-}
-
-/// Go's `url.QueryEscape`: everything but the unreserved set, a space as `+`.
-fn query_escape(text: &str) -> String {
-    let mut escaped = String::with_capacity(text.len());
-    for byte in text.bytes() {
-        match byte {
-            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
-                escaped.push(char::from(byte));
-            }
-            b' ' => escaped.push('+'),
-            _ => escaped.push_str(&format!("%{byte:02X}")),
-        }
-    }
-    escaped
 }

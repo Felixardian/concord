@@ -29,6 +29,7 @@ fn env() -> (tempfile::TempDir, ParseEnv) {
             resources,
             scripts,
             ceilings: None,
+            regexes: Default::default(),
         },
     )
 }
@@ -353,10 +354,7 @@ fn every_line_error_keeps_its_wire_kind() {
         (Resource, "resource"),
         (Script, "script"),
     ] {
-        assert_eq!(
-            serde_json::to_value(crate::view::issue_kind(kind)).unwrap(),
-            name
-        );
+        assert_eq!(serde_json::to_value(kind).unwrap(), name);
     }
 }
 

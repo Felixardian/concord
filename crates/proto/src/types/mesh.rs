@@ -44,7 +44,6 @@ pub enum MeshLogin {
 pub enum MeshPath {
     Direct,
     Relay,
-    Peer,
 }
 
 dto! {
@@ -97,14 +96,6 @@ dto! {
         pub peers: Vec<MeshPeer>,
     }
 
-    /// Acts on the node running when the call is served. Success means that node took the
-    /// choice, even if another replaced it before the reply; the replacement is not changed.
-    pub struct MeshExitNodeParams {
-        pub network: MeshNetwork,
-        /// A peer's address or name, `auto:any`, or empty for none.
-        pub exit_node: String,
-    }
-
     pub struct MeshPingParams {
         pub network: MeshNetwork,
         /// A peer's address in the network.
@@ -116,8 +107,7 @@ dto! {
     pub struct MeshPingResult {
         pub latency_us: u64,
         pub path: MeshPath,
-        /// The peer's endpoint for `direct`, the relay's region for `relay`, the peer relay's
-        /// endpoint (`ip:port:vni:<id>`) for `peer`.
+        /// The peer's endpoint for `direct`, the relay's region for `relay`.
         pub via: String,
     }
 }

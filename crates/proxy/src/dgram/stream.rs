@@ -1,12 +1,17 @@
 use std::future::poll_fn;
 use std::io;
+use std::ops::Range;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll, Waker, ready};
 
+use concord_common::packet::{Take, poll_recv_lent};
+use concord_common::stream_buffer::StreamBuffer;
 use concord_common::waiters::{Ticket, Waiters};
-use concord_common::{Address, BoxRead, BoxStream, BoxWrite, PacketBuf, PacketSession, Tasks};
+use concord_common::{
+    Address, BoxRead, BoxStream, BoxWrite, PacketBuf, PacketSession, Tasks, UdpPayload,
+};
 use tokio::io::{AsyncRead, AsyncWriteExt, ReadBuf};
 
 use super::{Decoded, Decoder, Encoder};
@@ -113,13 +118,15 @@ impl<S> Drop for StreamOutbox<S> {
 struct Reader<D> {
     io: BoxRead,
     decoder: D,
-    buf: Vec<u8>,
+    buf: StreamBuffer,
     start: usize,
     end: usize,
+    /// Where in `buf`, before `start`, the datagram to lend next is, and its source.
+    lent: Option<(Range<usize>, Address)>,
 }
 
 /// Datagrams over a byte stream (trojan, VLESS, VMess, UDP-over-TCP). A packet is
-/// copied out of the session's read buffer once.
+/// lent from the session's read buffer.
 ///
 /// A send only queues its frame and wakes the session's writer task. Woken from a
 /// runtime worker, the writer waits in that worker's LIFO slot until the sending task
@@ -154,9 +161,10 @@ impl<E: Encoder, D: Decoder> StreamSession<E, D> {
             reader: Mutex::new(Reader {
                 io: read,
                 decoder,
-                buf: vec![0; INITIAL_READ_BUFFER],
+                buf: StreamBuffer::default(),
                 start: 0,
                 end: 0,
+                lent: None,
             }),
             remote,
             closed: AtomicBool::new(false),
@@ -242,16 +250,42 @@ impl<E: Encoder, D: Decoder> PacketSession for StreamSession<E, D> {
         })
     }
 
+    fn poll_send_slice(
+        &self,
+        cx: &mut Context<'_>,
+        ticket: Option<&mut Ticket>,
+        _copy: &mut Option<PacketBuf>,
+        payload: &[u8],
+        dst: &Address,
+    ) -> Poll<io::Result<()>> {
+        self.outbox.poll_enqueue(cx, ticket, |encoder, frames| {
+            encoder.encode_slice_into(payload, dst, frames)
+        })
+    }
+
     fn poll_recv(&self, cx: &mut Context<'_>, out: &mut PacketBuf) -> Poll<io::Result<Address>> {
+        poll_recv_lent(self, cx, out)
+    }
+
+    fn poll_lend(&self, cx: &mut Context<'_>, take: &mut Take<'_>) -> Poll<io::Result<()>> {
         if self.closed.load(Ordering::Relaxed) {
             return Poll::Ready(Err(closed_error()));
         }
         let mut guard = lock(&self.reader);
         let reader = &mut *guard;
         loop {
+            if let Some((at, from)) = reader.lent.take() {
+                let data = reader.buf.as_slice().get(at.clone()).unwrap_or_default();
+                let Err(from) = take(cx, UdpPayload::Borrowed(data), from) else {
+                    return Poll::Ready(Ok(()));
+                };
+                reader.lent = Some((at, from));
+                return Poll::Pending;
+            }
             if reader.end > reader.start {
                 let input = reader
                     .buf
+                    .as_mut_slice()
                     .get_mut(reader.start..reader.end)
                     .unwrap_or_default();
                 match reader.decoder.decode(input)? {
@@ -265,25 +299,33 @@ impl<E: Encoder, D: Decoder> PacketSession for StreamSession<E, D> {
                         payload,
                         consumed,
                     } => {
-                        if let Some(data) = input.get(payload) {
-                            out.extend_from_slice(data);
-                        }
+                        let at = reader.start + payload.start..reader.start + payload.end;
+                        let from = addr.unwrap_or_else(|| self.remote.clone());
+                        reader.lent = Some((at, from));
                         reader.start += consumed;
-                        return Poll::Ready(Ok(addr.unwrap_or_else(|| self.remote.clone())));
+                        continue;
                     }
                 }
             }
             if reader.start == reader.end {
                 reader.start = 0;
                 reader.end = 0;
+                if reader.buf.is_empty() {
+                    reader.buf = StreamBuffer::stale(INITIAL_READ_BUFFER);
+                }
             } else if reader.end == reader.buf.len() {
                 if reader.start > 0 {
-                    reader.buf.copy_within(reader.start..reader.end, 0);
+                    reader
+                        .buf
+                        .as_mut_slice()
+                        .copy_within(reader.start..reader.end, 0);
                     reader.end -= reader.start;
                     reader.start = 0;
                 } else if reader.buf.len() < MAX_READ_BUFFER {
-                    let grown = reader.buf.len() * 2;
-                    reader.buf.resize(grown, 0);
+                    let mut grown = StreamBuffer::stale(reader.buf.len() * 2);
+                    let (held, _) = grown.as_mut_slice().split_at_mut(reader.end);
+                    held.copy_from_slice(reader.buf.as_slice());
+                    reader.buf = grown;
                 } else {
                     return Poll::Ready(Err(io::Error::new(
                         io::ErrorKind::InvalidData,
@@ -292,10 +334,14 @@ impl<E: Encoder, D: Decoder> PacketSession for StreamSession<E, D> {
                 }
             }
             let end = reader.end;
-            let space = reader.buf.get_mut(end..).unwrap_or_default();
-            let mut read = ReadBuf::new(space);
-            ready!(Pin::new(&mut reader.io).poll_read(cx, &mut read))?;
+            let space = reader.buf.as_mut_slice().get_mut(end..);
+            let mut read = ReadBuf::new(space.unwrap_or_default());
+            let polled = Pin::new(&mut reader.io).poll_read(cx, &mut read);
             let n = read.filled().len();
+            if polled.is_pending() && end == 0 {
+                reader.buf = StreamBuffer::default();
+            }
+            ready!(polled)?;
             if n == 0 {
                 return Poll::Ready(Err(io::ErrorKind::UnexpectedEof.into()));
             }
@@ -319,6 +365,29 @@ pub(super) mod tests {
     use tokio::io::{AsyncReadExt, AsyncWriteExt, duplex};
 
     use super::*;
+
+    fn assert_slice_framed_alike(codec: &impl Encoder) {
+        let dst = Address::new("203.0.113.9", 53);
+        for len in [0, 1200, 20_000] {
+            let payload = vec![7; len];
+            let (mut whole, mut sliced) = (b"queued".to_vec(), b"queued".to_vec());
+            codec
+                .encode_into(&mut PacketBuf::from_slice(&payload), &dst, &mut whole)
+                .unwrap();
+            codec
+                .encode_slice_into(&payload, &dst, &mut sliced)
+                .unwrap();
+            assert!(sliced == whole, "{len}");
+        }
+    }
+
+    #[test]
+    fn a_reply_is_framed_from_a_slice_as_from_a_packet() {
+        assert_slice_framed_alike(&crate::mieru::udp::Frames);
+        assert_slice_framed_alike(&crate::trojan::TrojanFrames);
+        assert_slice_framed_alike(&crate::uot::AddrFrames(crate::addr_codec::UOT));
+        assert_slice_framed_alike(&crate::vless::PacketAddrFrames);
+    }
 
     struct LenPrefix;
 
@@ -400,6 +469,54 @@ pub(super) mod tests {
         assert_eq!(from, remote());
         let (second, _) = recv_packet(&session).await.unwrap();
         assert_eq!(second.as_slice(), b"ok");
+    }
+
+    #[tokio::test]
+    async fn only_whole_datagrams_are_lent_and_each_from_the_read_buffer() {
+        let (near, mut far) = duplex(64 * 1024);
+        let session = StreamSession::new(
+            Box::new(near),
+            LenPrefix,
+            LenPrefix,
+            remote(),
+            &crate::testing::test_tasks(),
+        );
+        let nothing = &mut |_: &mut Context<'_>, _: UdpPayload<'_>, _: Address| {
+            panic!("lent what is not a datagram");
+        };
+        far.write_all(b"\0\x03one\0\x03two\0\x05ha").await.unwrap();
+        for data in [b"one", b"two"] {
+            let (got, from) = crate::testing::recv_in_place(&session).await;
+            assert_eq!((got.as_slice(), from), (&data[..], remote()));
+        }
+        let cx = &mut Context::from_waker(Waker::noop());
+        assert!(session.poll_lend(cx, nothing).is_pending());
+        far.write_all(b"lf!").await.unwrap();
+        let (got, _) = crate::testing::recv_in_place(&session).await;
+        assert_eq!(got, b"half!");
+
+        far.write_all(b"\0\x05ha").await.unwrap();
+        drop(far);
+        let ended = poll_fn(|cx| session.poll_lend(cx, nothing)).await;
+        assert_eq!(ended.unwrap_err().kind(), io::ErrorKind::UnexpectedEof);
+    }
+
+    #[tokio::test]
+    async fn a_datagram_that_fails_its_check_is_not_lent() {
+        struct Forged;
+        impl Decoder for Forged {
+            fn decode(&mut self, _input: &mut [u8]) -> io::Result<Decoded> {
+                Err(io::ErrorKind::InvalidData.into())
+            }
+        }
+
+        let (near, mut far) = duplex(64);
+        let tasks = crate::testing::test_tasks();
+        let session = StreamSession::new(Box::new(near), LenPrefix, Forged, remote(), &tasks);
+        far.write_all(b"\0\x03bad").await.unwrap();
+        let failed =
+            poll_fn(|cx| session.poll_lend(cx, &mut |_, _, _| panic!("lent a forged datagram")));
+        assert_eq!(failed.await.unwrap_err().kind(), io::ErrorKind::InvalidData);
     }
 
     #[tokio::test]
@@ -1116,5 +1233,54 @@ pub(super) mod tests {
                 held.0.load(Ordering::Relaxed) == 1 && Arc::strong_count(held) == 1
             }));
         }
+    }
+
+    #[tokio::test]
+    async fn an_idle_session_holds_no_read_buffer_and_half_a_datagram_stays() {
+        let (near, mut far) = duplex(64 * 1024);
+        let session = StreamSession::new(
+            Box::new(near),
+            LenPrefix,
+            LenPrefix,
+            remote(),
+            &crate::testing::test_tasks(),
+        );
+        let held_while_waiting = || {
+            let mut cx = Context::from_waker(Waker::noop());
+            let mut out = PacketBuf::with_headroom(0);
+            assert!(session.poll_recv(&mut cx, &mut out).is_pending());
+            lock(&session.reader).buf.len()
+        };
+        assert_eq!(held_while_waiting(), 0);
+
+        let big = crate::testing::pattern(40_000);
+        far.write_all(&40_000u16.to_be_bytes()).await.unwrap();
+        far.write_all(&big[..20_000]).await.unwrap();
+        assert_eq!(held_while_waiting(), 2 * INITIAL_READ_BUFFER);
+        far.write_all(&big[20_000..]).await.unwrap();
+        let (packet, _) = recv_packet(&session).await.unwrap();
+        assert!(packet.as_slice() == big);
+        assert_eq!(held_while_waiting(), 0);
+
+        // The second datagram starts behind the first and runs over the buffer's end.
+        let frames = [
+            &[0, 100][..],
+            &big[..100],
+            &16_300u16.to_be_bytes(),
+            &big[..16_300],
+        ];
+        far.write_all(&frames.concat()).await.unwrap();
+        for len in [100, 16_300] {
+            let (packet, _) = recv_packet(&session).await.unwrap();
+            assert!(packet.as_slice() == &big[..len]);
+        }
+        assert_eq!(held_while_waiting(), 0);
+
+        far.write_all(b"\0").await.unwrap();
+        assert_eq!(held_while_waiting(), INITIAL_READ_BUFFER);
+        far.write_all(b"\x02ok").await.unwrap();
+        let (packet, _) = recv_packet(&session).await.unwrap();
+        assert_eq!(packet.as_slice(), b"ok");
+        assert_eq!(held_while_waiting(), 0);
     }
 }

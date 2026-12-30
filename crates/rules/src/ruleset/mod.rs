@@ -13,9 +13,9 @@ use arc_swap::{ArcSwap, Guard};
 use concord_common::cidr::IpCidrSet;
 use concord_common::sync::lock;
 use concord_common::{Address, FlowMeta, InboundInfo, InboundKind, Network, RouteState};
-use concord_config::provider::{RuleBehavior, RuleFormat};
 
-pub use convert::{CompileSetError, CompiledRuleSet, SetInfo, compile_rule_set, dump_mrs};
+pub use concord_config::provider::{RuleBehavior as Behavior, RuleFormat as Format};
+pub use convert::{CompileSetError, SetInfo, dump_mrs};
 pub use detect::inspect_rule_set;
 
 use crate::domain_set::{DomainSet, DomainSetBuilder};
@@ -25,63 +25,6 @@ use crate::geo::{GeoFile, GeoStore};
 use crate::mrs::{self, MrsBehavior, MrsPayload};
 use crate::prog::Prog;
 use crate::program::{CompileEnv, CompileError, Demands};
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum Behavior {
-    Domain,
-    IpCidr,
-    Classical,
-}
-
-impl Behavior {
-    pub fn name(self) -> &'static str {
-        match self {
-            Behavior::Domain => "domain",
-            Behavior::IpCidr => "ipcidr",
-            Behavior::Classical => "classical",
-        }
-    }
-}
-
-impl From<RuleBehavior> for Behavior {
-    fn from(value: RuleBehavior) -> Self {
-        match value {
-            RuleBehavior::Domain => Behavior::Domain,
-            RuleBehavior::IpCidr => Behavior::IpCidr,
-            RuleBehavior::Classical => Behavior::Classical,
-        }
-    }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum Format {
-    Yaml,
-    Text,
-    Mrs,
-    DomainSet,
-}
-
-impl Format {
-    pub fn name(self) -> &'static str {
-        match self {
-            Format::Yaml => "yaml",
-            Format::Text => "text",
-            Format::Mrs => "mrs",
-            Format::DomainSet => "domain-set",
-        }
-    }
-}
-
-impl From<RuleFormat> for Format {
-    fn from(value: RuleFormat) -> Self {
-        match value {
-            RuleFormat::Yaml => Format::Yaml,
-            RuleFormat::Text => Format::Text,
-            RuleFormat::Mrs => Format::Mrs,
-            RuleFormat::DomainSet => Format::DomainSet,
-        }
-    }
-}
 
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum RuleSetError {
@@ -104,6 +47,7 @@ enum Body {
         prog: Prog,
         heap_bytes: usize,
         demands: Demands,
+        looked_outside: bool,
     },
     /// Bare domains and bare IP ranges in one list; it counts as classical.
     Mixed {
@@ -175,6 +119,7 @@ impl RuleSet {
                 prog: Prog::default(),
                 heap_bytes: 0,
                 demands: Demands::default(),
+                looked_outside: false,
             },
         };
         RuleSet {
@@ -210,6 +155,17 @@ impl RuleSet {
             Body::Ip(_) => Behavior::IpCidr,
             Body::Classical { .. } | Body::Mixed { .. } => Behavior::Classical,
         }
+    }
+
+    /// Its source alone decided it: no geo file or other rule set had a part.
+    pub fn is_self_contained(&self) -> bool {
+        !matches!(
+            self.body,
+            Body::Classical {
+                looked_outside: true,
+                ..
+            }
+        )
     }
 
     pub fn ip_ranges(&self) -> Option<&IpCidrSet> {
@@ -286,6 +242,7 @@ impl RuleSet {
                     heap_bytes: built.prog.heap_bytes(),
                     prog: built.prog,
                     demands: built.demands,
+                    looked_outside: built.looked_outside,
                 }
             }
         };
@@ -392,7 +349,6 @@ impl RuleSet {
             &state,
             &names,
             geo,
-            0,
             0,
             Default::default(),
             None,
@@ -519,14 +475,6 @@ impl RuleSetStore {
             .filter(|set| seen.insert(Arc::as_ptr(set)))
             .try_fold(0u64, |sum, set| sum.checked_add(set.heap_bytes() as u64))?;
         Some((seen.len(), bytes))
-    }
-
-    pub fn names(&self) -> Vec<String> {
-        self.lock().keys().cloned().collect()
-    }
-
-    pub fn remove(&self, name: &str) -> Option<Arc<RuleSetHandle>> {
-        self.lock().remove(name)
     }
 }
 

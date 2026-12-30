@@ -9,9 +9,12 @@ use std::future::poll_fn;
 use std::net::SocketAddr;
 use std::sync::Mutex;
 
+use base64::Engine;
+use base64::engine::general_purpose::STANDARD;
 use bytes::{Buf, Bytes};
 use concord_common::serve::RunningUdpEndpoint;
 use concord_common::{BoxStream, FlowHandler, FlowMeta, Tasks, UdpFlow, UdpPayload, UdpReply};
+use concord_config::congestion::{BbrProfile, Congestion};
 use concord_config::listener::{ClientAuth, Networks, ServerTls, TcpTls};
 use concord_platform::HomeDir;
 use concord_transport::h3io::H3_NO_ERROR;
@@ -101,9 +104,9 @@ impl Server {
                 tcp: true,
                 udp: true,
             },
-            congestion: String::new(),
+            congestion: Congestion::default(),
             cwnd: 0,
-            bbr_profile: String::new(),
+            bbr_profile: BbrProfile::default(),
         };
         let dir = tempfile::tempdir().unwrap();
         let tracker = TaskTracker::new();
@@ -117,6 +120,7 @@ impl Server {
             clock: &Arc::new(concord_common::ClockOffset::default()),
             resolver: None,
             trust: None,
+            tunnels: None,
         };
         let protocol = build(&def, env).unwrap();
         let Some(OnUdp::Endpoint(service)) = protocol.udp else {
@@ -126,7 +130,7 @@ impl Server {
         let cx = inbound_cx_on(handed.clone(), tasks);
         let socket = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
         let quic = socket.local_addr().unwrap();
-        let (endpoint, serving) = service.start(socket, cx.clone()).unwrap();
+        let (endpoint, serving) = service.start(socket, cx.clone(), cx.clone()).unwrap();
         cx.tasks.spawn(serving.into_parts().0);
         Server {
             stream: protocol.stream.unwrap(),

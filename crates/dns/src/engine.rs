@@ -1,6 +1,5 @@
 use std::io;
 use std::net::{IpAddr, SocketAddr};
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Weak};
 
 use async_trait::async_trait;
@@ -82,7 +81,6 @@ pub struct Resolver {
     pub(crate) default: Arc<Group>,
     pub(crate) hosts: Hosts,
     pub(crate) enhancer: Enhancer,
-    pub(crate) ipv6: AtomicBool,
     pub(crate) clients: Vec<ClientRef>,
     pub(crate) system: Arc<SystemServers>,
     pub(crate) scripts: crate::scripted::ScriptAnswers,
@@ -137,12 +135,8 @@ impl Resolver {
 
     pub fn set_ipv6(&self, enabled: bool) {
         for resolver in self.with_own() {
-            resolver.ipv6.store(enabled, Ordering::Relaxed);
+            resolver.dial.set_ipv6(enabled);
         }
-    }
-
-    pub fn mode(&self) -> DnsMode {
-        self.enhancer.mode
     }
 
     pub fn hosts(&self) -> &Hosts {
@@ -159,14 +153,6 @@ impl Resolver {
 
     pub fn is_fake_ip(&self, ip: IpAddr) -> bool {
         self.enhancer.fake_ip_enabled() && self.enhancer.pools().any(|pool| pool.is_fake(ip))
-    }
-
-    pub fn fake_ip_reverse(&self, ip: IpAddr) -> Option<Host> {
-        self.fake_ip_host(ip)
-    }
-
-    pub fn find_host_by_ip(&self, ip: IpAddr) -> Option<Host> {
-        self.host_for(ip).map(|(host, _)| host)
     }
 
     pub fn find_answer_by_ip(&self, ip: IpAddr) -> Option<(Host, Option<u64>)> {
@@ -237,7 +223,7 @@ impl Resolver {
 
     pub fn clear_cache(&self) {
         self.system.flush();
-        self.clear_groups();
+        self.clear_answers();
     }
 
     /// Queries still in flight went out on the old network, so no later one may join them.
@@ -250,18 +236,20 @@ impl Resolver {
     pub fn reset_connections_and_clear_cache(&self) {
         self.system.flush();
         self.reset_clients();
-        self.clear_groups();
+        self.clear_answers();
     }
 
-    fn clear_groups(&self) {
-        for group in self.with_own().flat_map(Self::groups) {
-            group.clear_cache();
+    fn clear_answers(&self) {
+        for resolver in self.with_own() {
+            resolver.groups().for_each(|group| group.clear_cache());
+            resolver.scripts.clear();
         }
     }
 
     fn forget_flights(&self) {
-        for group in self.with_own().flat_map(Self::groups) {
-            group.forget_flights();
+        for resolver in self.with_own() {
+            resolver.groups().for_each(|group| group.forget_flights());
+            resolver.scripts.forget_running();
         }
     }
 
@@ -345,7 +333,7 @@ impl Resolver {
         initiator: Initiator,
         view: &Scope,
     ) -> io::Result<LookupIps> {
-        if version == IpVersion::Ipv6 && !self.ipv6.load(Ordering::Relaxed) {
+        if version == IpVersion::Ipv6 && !self.dial.ipv6() {
             return Err(CoreError::Ipv6Disabled.into());
         }
         let lookup = self.hosts.lookup(host);
@@ -361,7 +349,7 @@ impl Resolver {
             return Ok(found);
         }
         if self.mesh.is_some()
-            && let ipv6 = self.ipv6.load(Ordering::Relaxed)
+            && let ipv6 = self.dial.ipv6()
             && let Some(found) = self.mesh_lookup(host, version, ipv6).await
         {
             return found;
@@ -370,7 +358,7 @@ impl Resolver {
         match version {
             IpVersion::Ipv4 => group.lookup_v4(host, initiator).await,
             IpVersion::Ipv6 => group.lookup_v6(host, initiator).await,
-            _ if self.ipv6.load(Ordering::Relaxed) => group.lookup_dual(host, initiator).await,
+            _ if self.dial.ipv6() => group.lookup_dual(host, initiator).await,
             _ => group.lookup_v4(host, initiator).await,
         }
     }
@@ -384,7 +372,7 @@ impl Resolver {
         initiator: Initiator,
         view: &Scope,
     ) -> Option<io::Result<LookupIps>> {
-        let ipv6 = self.ipv6.load(Ordering::Relaxed);
+        let ipv6 = self.dial.ipv6();
         if version == IpVersion::Ipv6 && !ipv6 {
             return Some(Err(CoreError::Ipv6Disabled.into()));
         }

@@ -12,30 +12,7 @@ use crate::resources;
 use crate::views::RuleSetInfo;
 
 impl Engine {
-    pub async fn compile_rule_set(
-        &self,
-        name: &str,
-        url: &str,
-        refuse_empty: bool,
-    ) -> Result<RuleSetInfo, Failure> {
-        let (home, source, from) = self.rule_set_source(name, url, refuse_empty).await?;
-        let (spilled, compiled) = ops::read_rule_set(from, concord_rules::compile_rule_set).await?;
-        if let Some(spilled) = spilled {
-            spilled.store(&home, &source)?;
-        }
-        if let Some(mrs) = &compiled.mrs {
-            let mut target = source.clone().into_os_string();
-            target.push(".mrs");
-            home.write_atomic(std::path::PathBuf::from(target), mrs)?;
-        }
-        Ok(RuleSetInfo {
-            behavior: compiled.info.behavior.name(),
-            format: compiled.info.format.name(),
-        })
-    }
-
-    /// As `compile_rule_set` without writing an `.mrs`: what a provider that declares neither
-    /// behavior nor format would read the source as.
+    /// What a provider that declares neither behavior nor format would read the source as.
     pub async fn inspect_rule_set(
         &self,
         name: &str,
@@ -43,7 +20,7 @@ impl Engine {
         refuse_empty: bool,
     ) -> Result<RuleSetInfo, Failure> {
         let (home, source, from) = self.rule_set_source(name, url, refuse_empty).await?;
-        let (spilled, info) = ops::read_rule_set(from, concord_rules::inspect_rule_set).await?;
+        let (spilled, info) = ops::read_rule_set(from).await?;
         if let Some(spilled) = spilled {
             spilled.store(&home, &source)?;
         }
@@ -93,6 +70,10 @@ impl Engine {
             )
         };
         Ok((home, source, from))
+    }
+
+    pub fn geo_kinds() -> [&'static str; GeoFile::ALL.len()] {
+        GeoFile::ALL.map(GeoFile::kind)
     }
 
     /// Starts an update of `kind`, or joins the one already running, and resolves with how it

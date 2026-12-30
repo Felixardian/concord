@@ -43,7 +43,7 @@ pub struct StatsSnapshot {
 pub(crate) fn report(gauge: &AtomicUsize, last: &mut usize, now: usize) {
     if now > *last {
         gauge.fetch_add(now - *last, Ordering::Relaxed);
-    } else {
+    } else if now < *last {
         gauge.fetch_sub(*last - now, Ordering::Relaxed);
     }
     *last = now;

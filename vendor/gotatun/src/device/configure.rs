@@ -361,6 +361,9 @@ impl<T: DeviceTransports> DeviceWrite<'_, T> {
                 .insert(allowed_ip.network(), allowed_ip.prefix(), ());
         }
 
+        // Concord: the timer task sleeps until the deadlines of the old configuration.
+        existing_peer.tunnel.arm_timers();
+
         // Update device.peers_by_ip by clearing all entries that refer to this peer and
         // adding them again.
         let mut remove_list = vec![];

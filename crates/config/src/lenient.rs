@@ -285,6 +285,8 @@ impl<'a> Fields<'a> {
         } else {
             key
         };
+        #[cfg(test)]
+        crate::config_doc_tests::note_read(&self.path, key);
         match &self.folded {
             None => self.map.get(key),
             Some(folded) => folded.get(key).map(|field| {

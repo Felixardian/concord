@@ -2,14 +2,14 @@ use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::Arc;
 
-use concord_common::addr::unmap;
+use concord_common::addr::{join_host_port, unmap};
 use concord_common::mesh::TAILSCALE;
 use concord_common::{
     Address, CORE_NAME, ConnMeta, ConnTiming, DialCx, DialEnv, DnsMode, FlowKey, FlowMeta, Host,
     HttpFacts, InboundKind, Initiator, ProcessInfo, RouteState,
 };
 use concord_dns::{Hosted, Resolver};
-use concord_rules::Observed;
+use concord_rules::{Observed, Undecided};
 use tokio::time::Instant;
 
 use crate::intercept::{FlowName, InterceptFlow};
@@ -54,10 +54,11 @@ pub(crate) struct FlowState {
     pub process: Option<Arc<ProcessInfo>>,
     pub process_looked_up: bool,
     pub ip_resolved: bool,
-    pub dscp: u8,
     pub observed: Observed,
     /// The request a MITM upstream is dialed for, which HTTP rules read.
     pub http: Option<Arc<HttpFacts>>,
+    /// See `UpstreamRequest::retry`.
+    pub retry: bool,
     /// Every address the rules' lookup gave.
     pub resolved: Vec<IpAddr>,
     pub mesh_use: MeshUse,
@@ -65,6 +66,8 @@ pub(crate) struct FlowState {
     pub dns_queries: Vec<u64>,
     /// The walk may ask nobody: what it would have to ask for fails it.
     pub cached_only: bool,
+    /// Set when no connection is behind the flow, to the rules left undecided for want of one.
+    pub trial: Option<Box<[Undecided]>>,
 }
 
 /// `netip.ParseAddr`: an IPv6 literal may carry a `%zone`, which the address drops.
@@ -108,7 +111,6 @@ impl FlowState {
     }
 
     pub fn new(meta: FlowMeta) -> Self {
-        let dscp = meta.dscp;
         let (host, dst_ip) = match &meta.dst {
             Address::Socket(addr) => (None, Some(unmap(addr.ip()))),
             Address::Domain(host, _) => match host_ip(host) {
@@ -140,14 +142,15 @@ impl FlowState {
             }),
             process_looked_up: inner,
             ip_resolved: false,
-            dscp,
             observed: Observed::default(),
             http: None,
+            retry: false,
             resolved: Vec::new(),
             mesh_use: MeshUse::Allowed,
             timing: ConnTiming::start(),
             dns_queries: Vec::new(),
             cached_only: false,
+            trial: None,
         }
     }
 
@@ -254,11 +257,7 @@ impl FlowState {
             .map(ToString::to_string)
             .or_else(|| self.dst_ip.map(|ip| ip.to_string()))
             .unwrap_or_else(|| "<nil>".to_string());
-        if host.contains(':') {
-            format!("[{host}]:{}", self.port)
-        } else {
-            format!("{host}:{}", self.port)
-        }
+        join_host_port(&host, self.port)
     }
 
     pub fn source_detail(&self) -> String {
@@ -320,6 +319,7 @@ impl FlowState {
                 .as_deref()
                 .map(str::to_string)
                 .unwrap_or_default(),
+            dscp: self.meta.dscp,
         }
     }
 }

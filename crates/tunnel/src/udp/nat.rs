@@ -4,6 +4,9 @@ use tokio::task::coop::consume_budget;
 use super::assoc::AssocScope;
 use super::session::{aborted, dispatch, send};
 use super::*;
+use crate::intercept::{ConnInterceptor, SERVER_NAME_WAIT};
+use crate::sniff::opens_quic;
+use crate::tcp::DIAL_TIMEOUT;
 
 pub(super) enum FlowSlot {
     Created(Arc<Flow>),
@@ -22,6 +25,8 @@ pub(super) struct FlowInit {
     pub(super) scope: Option<Arc<AssocScope>>,
     pub(super) id: FlowId,
     pub(super) state: FlowState,
+    /// Its first datagram opens a QUIC connection.
+    pub(super) quic: bool,
     pub(super) reply: Arc<dyn UdpReply>,
     pub(super) closing: CancellationToken,
 }
@@ -53,12 +58,14 @@ pub(crate) struct UdpNat {
     /// How many flows the table holds, and how many targets one fixed-target listener holds.
     pub(crate) max_flows: usize,
     pub(super) flows: DashMap<FlowId, Arc<Flow>>,
-    /// The flows by the sweep tick each was queued under, in queueing order within a tick.
     pub(super) recency: Mutex<BTreeMap<u32, VecDeque<Recent>>>,
     pub(super) slots: DashMap<SessionKey, SessionSlot>,
-    /// Counts the idle sweep's ticks.
-    pub(super) clock: AtomicU32,
+    departed: AtomicUsize,
+    pub(super) started: Instant,
     pub(super) scanning: AtomicBool,
+    /// The scanner's next sweep, never later than any entry's end; `u32::MAX` for none.
+    pub(super) sweep_at: AtomicU32,
+    pub(super) sweep_sooner: Notify,
     #[cfg(test)]
     pub(super) before_plain_publish: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
 }
@@ -85,8 +92,11 @@ impl UdpNat {
             flows: DashMap::default(),
             recency: Mutex::default(),
             slots: DashMap::default(),
-            clock: AtomicU32::default(),
+            departed: AtomicUsize::default(),
+            started: Instant::now(),
             scanning: AtomicBool::default(),
+            sweep_at: AtomicU32::new(u32::MAX),
+            sweep_sooner: Notify::default(),
             #[cfg(test)]
             before_plain_publish: Mutex::default(),
         }
@@ -97,7 +107,20 @@ impl UdpNat {
     }
 
     pub(super) fn now(&self) -> u32 {
-        self.clock.load(Ordering::Relaxed)
+        idle::seconds(self.started.elapsed())
+    }
+
+    pub(super) fn sweep_by(&self, at: u32) {
+        if self.sweep_at.fetch_min(at, Ordering::AcqRel) > at {
+            self.sweep_sooner.notify_one();
+        }
+    }
+
+    /// Ends the scanner's sleep once nothing is left to expire: shutdown waits for it.
+    fn release_scanner(&self) {
+        if self.flows.is_empty() && self.slots.is_empty() {
+            self.sweep_by(0);
+        }
     }
 
     pub(super) fn take_flow(
@@ -109,6 +132,7 @@ impl UdpNat {
         let (_, flow) = self.flows.remove_if(id, |_, cur| {
             std::ptr::eq(Arc::as_ptr(cur), ptr) && binding.replace(cur.take_for_retire()).is_none()
         })?;
+        self.departed.fetch_add(1, Ordering::Relaxed);
         Some((flow, binding?))
     }
 
@@ -148,6 +172,7 @@ impl UdpNat {
             }
         }
         session.inner.close();
+        self.release_scanner();
     }
 
     pub(super) fn get_or_create_flow(
@@ -173,7 +198,11 @@ impl UdpNat {
             // excess, and the new flow, queued last, is not the one to go.
             let victim = {
                 let mut recency = lock(&self.recency);
-                let full = self.flows.len() > self.max_flows;
+                let held = self.flows.len();
+                if self.departed.load(Ordering::Relaxed) > held {
+                    self.forget_departed(&mut recency);
+                }
+                let full = held > self.max_flows;
                 let victim = full.then(|| self.take_oldest(&mut recency)).flatten();
                 recency.entry(tick).or_default().push_back(recent);
                 victim
@@ -208,8 +237,9 @@ impl UdpNat {
         }
     }
 
-    pub(super) fn forget_departed(&self) {
-        lock(&self.recency).retain(|_, queued| {
+    pub(super) fn forget_departed(&self, recency: &mut BTreeMap<u32, VecDeque<Recent>>) {
+        self.departed.store(0, Ordering::Relaxed);
+        recency.retain(|_, queued| {
             queued.retain(|recent| recent.flow.strong_count() > 0);
             !queued.is_empty()
         });
@@ -293,7 +323,8 @@ pub(super) fn handle_scoped(
             }
         }
     };
-    deliver(inner, &known, payload, reply);
+    let now = lease.now.unwrap_or_else(|| inner.nat.now());
+    deliver_at(inner, now, &known, payload, reply);
     lease.keep(id, known);
 }
 
@@ -303,9 +334,19 @@ pub(super) fn deliver(
     payload: UdpPayload<'_>,
     reply: &Arc<dyn UdpReply>,
 ) {
-    if let Some((session, target)) = flow.ready_or_queue(inner.nat.now(), payload.as_slice()) {
+    deliver_at(inner, inner.nat.now(), flow, payload, reply);
+}
+
+fn deliver_at(
+    inner: &Arc<Inner>,
+    now: u32,
+    flow: &Flow,
+    payload: UdpPayload<'_>,
+    reply: &Arc<dyn UdpReply>,
+) {
+    if let Some((session, target)) = flow.ready_or_queue(now, payload.as_slice()) {
         session.update_reply(reply);
-        send(inner, &session, payload, target);
+        send(inner, &session, now, payload, target);
     }
 }
 
@@ -341,7 +382,7 @@ fn build_flow(inner: &Inner, plan: Option<QuicPlan>, idle: Duration) -> Arc<Flow
 }
 
 fn spawn_established(inner: &Arc<Inner>, init: FlowInit) {
-    start_scanner(inner);
+    sweep_by(inner, init.flow.end());
     inner.tasks.spawn_to_end(establish(inner.clone(), init));
 }
 
@@ -358,6 +399,7 @@ fn start_flow(
         return;
     };
     let idle = idle_for(id.dst.port(), payload.as_slice());
+    let quic = opens_quic(payload.as_slice());
     let slot = inner
         .nat
         .get_or_create_flow(id.clone(), move || build_flow(inner, plan, idle));
@@ -375,6 +417,7 @@ fn start_flow(
                 scope,
                 id,
                 state,
+                quic,
                 reply,
                 closing,
             },
@@ -388,12 +431,13 @@ pub(super) async fn establish(inner: Arc<Inner>, mut init: FlowInit) {
     let flow = init.flow.clone();
     let set_up = async {
         finish_sniffing(&init.flow, &mut init.state).await;
+        sweep_by(&inner, init.flow.end());
         if !matches!(*read(&init.flow.phase), FlowPhase::Setting) {
             return Ok(());
         }
         let _ = pre_handle(&mut init.state, &init.runtime.dns);
         if let Some(slot) = inner.interceptor.load_full()
-            && slot.0.drop_quic(&init.state.intercept())
+            && drops_quic(&*slot.0, &init).await
         {
             return Err(io::Error::other("QUIC dropped for MITM"));
         }
@@ -413,26 +457,68 @@ pub(super) async fn establish(inner: Arc<Inner>, mut init: FlowInit) {
             );
         }
         inner.nat.retire_flow_instance(&init.id, &flow);
+        inner.nat.release_scanner();
+    }
+}
+
+async fn drops_quic(interceptor: &dyn ConnInterceptor, init: &FlowInit) -> bool {
+    let mut known = init.state.intercept();
+    if interceptor.drop_quic(&known) {
+        return true;
+    }
+    if !init.quic || !interceptor.reads_quic_name(&known) {
+        return false;
+    }
+    let Some(sniffed) = server_name(&init.flow).await else {
+        return false;
+    };
+    known.name.sniff(sniffed.host());
+    interceptor.drop_quic(&known)
+}
+
+/// Read for the interceptor alone; the flow is not routed by it.
+async fn server_name(flow: &Flow) -> Option<SniffOutcome> {
+    {
+        let mut pending = lock(&flow.pending);
+        let Pending { queue, sniff } = &mut *pending;
+        *sniff = SniffState::Waiting {
+            sniffer: Box::new(QuicSniffer::for_name()),
+            deadline: Instant::now() + SERVER_NAME_WAIT,
+        };
+        for queued in queue.iter() {
+            if sniff.feed(queued.as_slice()).is_some() {
+                break;
+            }
+        }
+    }
+    sniffed(flow).await
+}
+
+async fn sniffed(flow: &Flow) -> Option<SniffOutcome> {
+    loop {
+        let notified = flow.sniffed.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+        let deadline = match &lock(&flow.pending).sniff {
+            SniffState::Waiting { deadline, .. } => *deadline,
+            _ => break,
+        };
+        // A wake may be left from an earlier sniffer.
+        if timeout_at(deadline, notified).await.is_err() {
+            break;
+        }
+    }
+    let prev = std::mem::replace(&mut lock(&flow.pending).sniff, SniffState::Idle);
+    match prev {
+        SniffState::Done(outcome) => Some(outcome),
+        SniffState::Idle | SniffState::Waiting { .. } => None,
     }
 }
 
 pub(super) async fn finish_sniffing(flow: &Flow, state: &mut FlowState) {
-    let notified = flow.sniffed.notified();
-    tokio::pin!(notified);
-    notified.as_mut().enable();
-    let deadline = match &lock(&flow.pending).sniff {
-        SniffState::Waiting { deadline, .. } => Some(*deadline),
-        _ => None,
-    };
-    if let Some(deadline) = deadline
-        && Instant::now() < deadline
-    {
-        let _ = timeout_at(deadline, notified).await;
-    }
-    let prev = std::mem::replace(&mut lock(&flow.pending).sniff, SniffState::Idle);
-    if let SniffState::Done(outcome) = prev {
+    if let Some(outcome) = sniffed(flow).await {
         flow.idle
-            .store(idle::ticks(idle::QUIC_IDLE), Ordering::Relaxed);
+            .store(idle::seconds(idle::QUIC_IDLE), Ordering::Relaxed);
         outcome.apply(&mut state.sniff_target());
     }
 }
@@ -492,7 +578,7 @@ pub(super) async fn connect(inner: &Arc<Inner>, init: &mut FlowInit) -> io::Resu
             tracing::warn!("[UDP] Parse metadata failed: {err}");
         })?;
 
-    let deadline = Instant::now() + ASSOCIATE_TIMEOUT;
+    let deadline = Instant::now() + DIAL_TIMEOUT;
     let preparing = datagram_target(&init.runtime, &init.state, &mut decision, deadline);
     let (target, queries) =
         concord_common::query_trail::traced(timeout_at(deadline, preparing)).await;
@@ -510,7 +596,14 @@ pub(super) async fn connect(inner: &Arc<Inner>, init: &mut FlowInit) -> io::Resu
         closing: &init.closing,
         deadline,
     };
-    connect_and_flush(inner, &init.runtime, &init.flow, &init.id, &spec).await
+    let outbounds = &init.runtime.outbounds;
+    let tap = (init.quic && decision.smart)
+        .then(|| {
+            let traffic = outbounds.smart_traffic(&init.state.meta, init.state.host.as_deref());
+            outbounds.smart_flow(&decision.chain, traffic)
+        })
+        .flatten();
+    connect_and_flush(inner, &init.runtime, &init.flow, &init.id, tap, &spec).await
 }
 
 pub(super) async fn connect_and_flush(
@@ -518,11 +611,22 @@ pub(super) async fn connect_and_flush(
     runtime: &Arc<Runtime>,
     flow: &Arc<Flow>,
     id: &FlowId,
+    tap: Option<SmartFlow>,
     spec: &session::SessionSpec<'_>,
 ) -> io::Result<()> {
+    let started = Instant::now();
     let (session, target) = session_for(inner, runtime, spec).await?;
-    let bound =
-        bind_flow_to_session(flow.clone(), id, session, target, spec.reply).ok_or_else(aborted)?;
+    if let Some(tap) = tap {
+        let tap = tap.with_handshake(true);
+        tap.dial_took(started.elapsed());
+        tap.on_upload();
+        let _ = flow.tap.set(Box::new(tap));
+    }
+    let bound = bind_flow_to_session(flow.clone(), id, session.clone(), target, spec.reply);
+    let Some(bound) = bound else {
+        sweep_by(inner, idle::end(&session.last_active, &session.idle));
+        return Err(aborted());
+    };
     flush_bound(inner, &bound)
         .await
         .then_some(())

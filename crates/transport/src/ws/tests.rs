@@ -1,4 +1,7 @@
-use tokio::io::{AsyncReadExt, AsyncWriteExt, DuplexStream, duplex};
+use std::pin::Pin;
+use std::task::{Context, Poll};
+
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt, DuplexStream, ReadBuf, duplex};
 
 use super::*;
 
@@ -648,7 +651,7 @@ impl tokio::io::AsyncWrite for Rejecting {
 }
 
 impl concord_common::Stream for Rejecting {
-    concord_common::stream_policy!(default: read_requirements, write_requirements, poll_read_buffer, poll_write_buffer, tcp, peer_addr, needs_handshake, direct, into_tcp, into_split);
+    concord_common::stream_policy!(default: read_requirements, write_requirements, poll_read_buffer, poll_write_buffer, tcp, peer_addr, needs_handshake, direct, into_tcp, into_split, write_closed);
 }
 
 fn assert_rejected(err: &std::io::Error) {
@@ -729,4 +732,38 @@ async fn a_read_waiting_for_the_handshake_wakes_when_the_stream_closes_first() {
         stream.read(&mut buf).await.unwrap_err().kind(),
         std::io::ErrorKind::BrokenPipe
     );
+}
+
+#[tokio::test]
+async fn early_data_is_copied_and_what_follows_is_framed_in_the_relay_buffer() {
+    use crate::wire_gate::{WireGate, payload, relay_buffer};
+
+    let gate = WireGate::default();
+    gate.lock().input = SWITCH.iter().copied().collect();
+    let mut o = opts("/");
+    o.max_early_data = 4;
+    o.early_data_header_name = "Sec-WebSocket-Protocol".into();
+    let tasks = concord_common::Tasks::current(Default::default(), Default::default());
+    let mut stream = apply(Box::new(gate.clone()), &o, "h", &tasks)
+        .await
+        .unwrap();
+    let (mut buffer, _) = relay_buffer(&stream, b"early");
+    for left in [&b"y"[..], b""] {
+        std::future::poll_fn(|cx| stream.poll_write_buffer(cx, &mut buffer))
+            .await
+            .unwrap();
+        assert_eq!(buffer.as_slice(), left);
+    }
+    let head = String::from_utf8_lossy(&gate.lock().written).into_owned();
+    assert!(
+        head.contains("Sec-Websocket-Protocol: ZWFybA\r\n")
+            || head.contains("Sec-WebSocket-Protocol: ZWFybA\r\n"),
+        "{head}"
+    );
+
+    let (mut buffer, at) = relay_buffer(&stream, &payload(32 * 1024));
+    std::future::poll_fn(|cx| stream.poll_write_buffer(cx, &mut buffer))
+        .await
+        .unwrap();
+    assert_eq!(gate.lock().writes.last().unwrap().at, at - 8);
 }

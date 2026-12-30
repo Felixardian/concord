@@ -3,6 +3,7 @@ use std::io;
 use std::num::NonZeroU64;
 
 use bytes::BytesMut;
+use concord_common::http_text::{canonical_header, is_token, trim_ows};
 use concord_common::stream_buffer::COPY_BUFFER_SIZE;
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
 
@@ -65,51 +66,15 @@ fn bad(message: &'static str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, message)
 }
 
-fn trim_ows(mut bytes: &[u8]) -> &[u8] {
-    while let Some((&b, rest)) = bytes.split_first() {
-        if !matches!(b, b' ' | b'\t') {
-            break;
-        }
-        bytes = rest;
-    }
-    while let Some((&b, rest)) = bytes.split_last() {
-        if !matches!(b, b' ' | b'\t') {
-            break;
-        }
-        bytes = rest;
-    }
-    bytes
-}
-
 fn is_forbidden_trailer(name: &[u8]) -> bool {
     name.eq_ignore_ascii_case(b"Transfer-Encoding")
         || name.eq_ignore_ascii_case(b"Trailer")
         || name.eq_ignore_ascii_case(b"Content-Length")
 }
 
-fn is_header_token(bytes: &[u8]) -> bool {
-    !bytes.is_empty()
-        && bytes
-            .iter()
-            .all(|b| b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(b))
-}
-
 fn canonical_header_key(bytes: &[u8]) -> Option<String> {
-    if !is_header_token(bytes) {
-        return None;
-    }
-    let mut out = String::with_capacity(bytes.len());
-    let mut upper = true;
-    for &b in bytes {
-        let c = if upper {
-            b.to_ascii_uppercase()
-        } else {
-            b.to_ascii_lowercase()
-        };
-        out.push(c as char);
-        upper = b == b'-';
-    }
-    Some(out)
+    let name = std::str::from_utf8(bytes).ok()?;
+    is_token(bytes).then(|| canonical_header(name))
 }
 
 fn is_valid_header_value(bytes: &[u8]) -> bool {

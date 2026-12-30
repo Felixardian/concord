@@ -1,9 +1,8 @@
 //! Profiles keep the maps their aliases copy under keys of their own, such as `rule-anchor:` with
 //! `ip: &ip {...}` under it. mihomo ignores such keys once the aliases are expanded, so they are
-//! neither reported nor kept, whichever way the profile is read: on its own (`-t`, an apply) or
-//! for `profile.inspect`.
+//! neither reported nor kept.
 
-use concord_config::{LoadOptions, RawConfig, load_raw, parse_raw, profile_base};
+use concord_config::{LoadOptions, RawConfig, load_raw, parse_raw};
 use serde_json::Value;
 
 /// The load's report carries the raw config's.
@@ -16,31 +15,25 @@ fn warned(raw: &RawConfig) -> Vec<String> {
         .collect()
 }
 
-/// Each way in: what it warns about and the config it keeps.
-fn every_path(text: &str) -> Vec<(&'static str, Vec<String>, Value)> {
-    let direct = parse_raw(text.as_bytes()).unwrap();
-
-    let base = profile_base(text.as_bytes(), None).unwrap();
-    vec![
-        ("profile", warned(&direct), direct.to_json()),
-        ("inspect", Vec::new(), base.config),
-    ]
+/// What the profile warns about and the config it keeps.
+fn read(text: &str) -> (Vec<String>, Value) {
+    let raw = parse_raw(text.as_bytes()).unwrap();
+    (warned(&raw), raw.to_json())
 }
 
 fn assert_dropped(text: &str, templates: &[&str]) {
-    for (way, warned, config) in every_path(text) {
-        assert_eq!(warned, Vec::<String>::new(), "{way} warns");
-        for template in templates {
-            let mut at = &config;
-            let mut kept = true;
-            for part in template.split('.') {
-                match at.get(part) {
-                    Some(next) => at = next,
-                    None => kept = false,
-                }
+    let (warned, config) = read(text);
+    assert_eq!(warned, Vec::<String>::new());
+    for template in templates {
+        let mut at = &config;
+        let mut kept = true;
+        for part in template.split('.') {
+            match at.get(part) {
+                Some(next) => at = next,
+                None => kept = false,
             }
-            assert!(!kept, "{way} keeps {template}");
         }
+        assert!(!kept, "keeps {template}");
     }
 }
 
@@ -128,29 +121,20 @@ fn a_known_key_that_holds_an_anchor_is_read_as_usual() {
     let text = "dns: &dns {enable: true, ipv6: true}\n\
                 proxy-providers:\n  a: &a {type: http, url: 'https://x/a', interval: 3600}\n  \
                 b: {<<: *a, url: 'https://x/b'}\n";
-    for (way, warned, config) in every_path(text) {
-        assert_eq!(warned, Vec::<String>::new(), "{way} warns");
-        assert_eq!(config["dns"]["ipv6"], true, "{way}");
-        assert_eq!(config["proxy-providers"]["b"]["interval"], 3600, "{way}");
-        assert_eq!(
-            config["proxy-providers"]["a"]["url"], "https://x/a",
-            "{way}"
-        );
-    }
+    let (warned, config) = read(text);
+    assert_eq!(warned, Vec::<String>::new());
+    assert_eq!(config["dns"]["ipv6"], true);
+    assert_eq!(config["proxy-providers"]["b"]["interval"], 3600);
+    assert_eq!(config["proxy-providers"]["a"]["url"], "https://x/a");
 }
 
 #[test]
 fn a_key_that_only_uses_a_template_is_unknown() {
     let text = "base: &base {type: http, interval: 3600}\ncopy: *base\nmerged: {<<: *base, url: 'https://x'}\n";
-    for (way, mut warned, config) in every_path(text) {
-        warned.sort_unstable();
-        if way == "inspect" {
-            assert!(config.get("copy").is_some() && config.get("merged").is_some());
-            continue;
-        }
-        assert_eq!(warned, ["copy", "merged"], "{way}");
-        assert!(config.get("base").is_none(), "{way}");
-    }
+    let (mut warned, config) = read(text);
+    warned.sort_unstable();
+    assert_eq!(warned, ["copy", "merged"]);
+    assert!(config.get("base").is_none());
 }
 
 #[test]
@@ -172,25 +156,21 @@ fn a_field_of_a_fixed_section_that_holds_an_anchor_is_read_as_usual() {
                 hostname-disabled: &off [a.com]\n  skip-server-cert-verify-hostname: *off\n  \
                 module-language: &lang zh-Hans\n\
                 experimental:\n  quic-go-disable-gso: &gso true\n";
-    for (way, warned, config) in every_path(text) {
-        assert_eq!(warned, Vec::<String>::new(), "{way} warns");
-        let at = |section: &str, key: &str| config[section][key].clone();
-        assert_eq!(
-            at("tls", "custom-certificates"),
-            serde_json::json!(["/c.pem"]),
-            "{way}"
-        );
-        assert_eq!(
-            at("mitm", "client-source-address"),
-            serde_json::json!(["192.168.1.0/24"]),
-            "{way}"
-        );
-        assert_eq!(
-            at("mitm", "hostname-disabled"),
-            serde_json::json!(["a.com"]),
-            "{way}"
-        );
-        assert_eq!(at("mitm", "module-language"), "zh-Hans", "{way}");
-        assert_eq!(at("experimental", "quic-go-disable-gso"), true, "{way}");
-    }
+    let (warned, config) = read(text);
+    assert_eq!(warned, Vec::<String>::new());
+    let at = |section: &str, key: &str| config[section][key].clone();
+    assert_eq!(
+        at("tls", "custom-certificates"),
+        serde_json::json!(["/c.pem"])
+    );
+    assert_eq!(
+        at("mitm", "client-source-address"),
+        serde_json::json!(["192.168.1.0/24"])
+    );
+    assert_eq!(
+        at("mitm", "hostname-disabled"),
+        serde_json::json!(["a.com"])
+    );
+    assert_eq!(at("mitm", "module-language"), "zh-Hans");
+    assert_eq!(at("experimental", "quic-go-disable-gso"), true);
 }

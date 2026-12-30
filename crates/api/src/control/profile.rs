@@ -3,7 +3,7 @@ use concord_proto::ApiError;
 use concord_proto::types::*;
 use serde_json::{Map, Value};
 
-use super::{Control, data_error};
+use super::{Control, core_error};
 use crate::convert;
 
 fn mappings(values: Vec<Value>, field: &str) -> Result<Vec<Map<String, Value>>, ApiError> {
@@ -31,22 +31,13 @@ fn issues(found: Vec<concord_engine::ValidationIssue>) -> IssueList {
 }
 
 impl Control {
-    pub(super) async fn profile_inspect(
-        &self,
-        params: ProfileParams,
-    ) -> Result<ProfileInspect, ApiError> {
-        let base = ops::profile_base(self.read_scope(), params.profile.path)
-            .await
-            .map_err(data_error)?;
-        Ok(convert::profile_inspect(base))
-    }
-
     pub(super) async fn validate_proxies(
         &self,
         params: ValidateProxiesParams,
     ) -> Result<IssueList, ApiError> {
         let proxies = mappings(params.proxies, "proxies")?;
-        Ok(issues(ops::validate_proxies(&proxies)))
+        let found = self.engine.validate_proxies(proxies).await;
+        Ok(issues(found.map_err(core_error)?))
     }
 
     pub(super) async fn validate_filters(
@@ -54,18 +45,6 @@ impl Control {
         params: ValidateFiltersParams,
     ) -> Result<IssueList, ApiError> {
         Ok(issues(ops::validate_filters(&params.filters)))
-    }
-
-    pub(super) async fn convert_subscription(
-        &self,
-        params: ConvertSubscriptionParams,
-    ) -> Result<ProxyList, ApiError> {
-        let proxies = ops::convert_proxies(self.read_scope(), params.profile.path)
-            .await
-            .map_err(data_error)?;
-        Ok(ProxyList {
-            proxies: proxies.into_iter().map(Value::Object).collect(),
-        })
     }
 
     pub(super) async fn convert_encode_links(

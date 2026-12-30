@@ -43,7 +43,6 @@ http = { workspace = true }
 md-5 = { workspace = true }
 rand = { workspace = true }
 time = { workspace = true }
-base64 = { workspace = true }
 percent-encoding = { workspace = true }
 url = { workspace = true }
 tokio ={ workspace = true, features = ["full"] }
@@ -64,6 +63,7 @@ concord-common = { workspace = true, features = ["io", "testing"] }
 concord-mesh = { workspace = true, features = ["test-support"] }
 concord-mitm = { workspace = true, default-features = false, features = ["testing"] }
 concord-proxy = { workspace = true, features = ["testing"] }
+concord-tailscale = { workspace = true }
 concord-test-support = { workspace = true }
 concord-tun = { workspace = true, features = ["testing"] }
 tempfile = { workspace = true }

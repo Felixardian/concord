@@ -1,11 +1,13 @@
-use concord_common::Network;
+use concord_common::{Network, RouteState};
 use indexmap::IndexMap;
 
 use crate::geo::GeoFile;
 use crate::geo::dat::testing::site;
 use crate::geo::test_mmdb::{Value, build};
 use crate::testkit::{Flow, Kit, defs, drive};
-use crate::{Behavior, CompileError, Cond, Demands, GeoFault, RouteProgram, RuleDef, RuleSet};
+use crate::{
+    Behavior, CompileError, Cond, Demands, GeoFault, MatchCtx, RouteProgram, RuleDef, RuleSet, Step,
+};
 
 const MERGES: [usize; 2] = [2, 1000];
 
@@ -900,24 +902,6 @@ fn compile_errors_read_like_mihomo() {
         .err()
         .unwrap();
     assert!(matches!(err, CompileError::Invalid { .. }), "{err}");
-
-    let mut env = kit.env(8);
-    env.known_target = Some(Box::new(|name| name == "DIRECT"));
-    let rules = ["DOMAIN,a.com,DIRECT", "DOMAIN,b.com,GHOST"]
-        .into_iter()
-        .collect();
-    let err = RouteProgram::compile_lines(&rules, &Default::default(), &env)
-        .err()
-        .unwrap();
-    assert!(
-        matches!(err, CompileError::UnknownTarget { index: 1, .. }),
-        "{err}"
-    );
-    let sub = ["SUB-RULE,(DOMAIN,a.com),missing"].into_iter().collect();
-    let err = RouteProgram::compile_lines(&sub, &Default::default(), &env)
-        .err()
-        .unwrap();
-    assert!(matches!(err, CompileError::UnknownSubRule { .. }), "{err}");
 }
 
 #[test]
@@ -1764,22 +1748,17 @@ fn a_broken_url_run_matches_lone_rule_demands_and_error_order() {
         }
     }
 
-    let env_known = |merge: usize| {
-        let mut env = kit.env(merge);
-        env.known_target = Some(Box::new(|target| target == "A"));
-        env
-    };
     let bad_rule = format!("URL-REGEX,{oversized},A");
     let cases: [&[&str]; 2] = [
-        &[bad_rule.as_str(), "URL-REGEX,/ok,UNKNOWN"],
-        &[bad_rule.as_str(), "DOMAIN,a.test,UNKNOWN"],
+        &[bad_rule.as_str(), "URL-REGEX,/ok,A", "RULE-SET,missing,A"],
+        &[bad_rule.as_str(), "RULE-SET,missing,A"],
     ];
     for lines in cases {
         let rules = lines.iter().copied().collect();
-        let merged = RouteProgram::compile_lines(&rules, &IndexMap::new(), &env_known(8))
+        let merged = RouteProgram::compile_lines(&rules, &IndexMap::new(), &kit.env(8))
             .err()
             .unwrap();
-        let lone = RouteProgram::compile_lines(&rules, &IndexMap::new(), &env_known(1))
+        let lone = RouteProgram::compile_lines(&rules, &IndexMap::new(), &kit.env(1))
             .err()
             .unwrap();
         assert!(
@@ -1789,13 +1768,13 @@ fn a_broken_url_run_matches_lone_rule_demands_and_error_order() {
         assert_eq!(merged.to_string(), lone.to_string());
     }
 
-    let sub_lines = defs(&[bad_rule.as_str(), "URL-REGEX,/ok,UNKNOWN"]);
+    let sub_lines = defs(&[bad_rule.as_str(), "RULE-SET,missing,A"]);
     let sub_rules = IndexMap::from([("inner".to_string(), sub_lines)]);
     let main_rules = ["SUB-RULE,(DOMAIN,a.test),inner"].into_iter().collect();
-    let merged = RouteProgram::compile_lines(&main_rules, &sub_rules, &env_known(8))
+    let merged = RouteProgram::compile_lines(&main_rules, &sub_rules, &kit.env(8))
         .err()
         .unwrap();
-    let lone = RouteProgram::compile_lines(&main_rules, &sub_rules, &env_known(1))
+    let lone = RouteProgram::compile_lines(&main_rules, &sub_rules, &kit.env(1))
         .err()
         .unwrap();
     assert!(
@@ -2461,4 +2440,32 @@ fn a_classical_set_carries_subnet_to_the_main_match() {
     assert_eq!(on(Some(NetworkType::Wifi)), pick(0, "DIRECT"));
     assert_eq!(on(Some(NetworkType::Cellular)), pick(1, "PROXY"));
     assert_eq!(on(None), pick(1, "PROXY"));
+}
+
+#[test]
+fn a_trial_takes_what_it_cannot_decide_not_to_match_and_says_what_it_lacked() {
+    let kit = Kit::new();
+    let meta = Flow::domain("a.test").meta();
+    let state = RouteState::seed(&meta.dst);
+    for (condition, answer) in [
+        ("PROCESS-NAME,x", "F [Process]"),
+        ("URL-REGEX,/ad", "F [Http]"),
+        ("NOT,((PROCESS-NAME,x))", "F [Process]"),
+        ("NOT,((OR,((PROCESS-NAME,x),(DOMAIN,b))))", "F [Process]"),
+        ("NOT,((AND,((PROCESS-NAME,x),(DOMAIN,b))))", "A []"),
+        ("AND,((DOMAIN,a.test),(IN-PORT,1))", "F [Inbound]"),
+        ("AND,((PROCESS-NAME,x),(DOMAIN,b))", "F []"),
+        ("OR,((PROCESS-NAME,x),(SRC-PORT,1))", "F [Process, Source]"),
+        ("OR,((PROCESS-NAME,x),(DOMAIN,a.test))", "A []"),
+    ] {
+        let program = kit.compile(&[&format!("{condition},A"), "MATCH,F"], 8);
+        let mut run = program.start_trial();
+        let Step::Candidate { target, .. } = run.step(&meta, &state, &MatchCtx::new(&kit.geo))
+        else {
+            panic!("{condition} asked for something");
+        };
+        let undecided = run.undecided();
+        let needs: Vec<_> = undecided.iter().flat_map(|rule| &rule.needs).collect();
+        assert_eq!(format!("{target} {needs:?}"), answer, "{condition}");
+    }
 }

@@ -39,9 +39,17 @@ impl ReadLayer for Keep {
     ) -> Poll<io::Result<()>> {
         Pin::new(io).poll_read(cx, buf)
     }
+
+    fn finished(&self) -> bool {
+        true
+    }
 }
 
 impl WriteLayer for Keep {
+    fn passes_owned(&self) -> bool {
+        true
+    }
+
     fn poll_write<W: AsyncWrite + Unpin + ?Sized>(
         &mut self,
         io: &mut W,
@@ -224,7 +232,7 @@ mod tests {
     }
 
     impl concord_common::Stream for Tracked {
-        concord_common::stream_policy!(default: read_requirements, write_requirements, poll_read_buffer, poll_write_buffer, tcp, peer_addr, needs_handshake, direct, into_tcp, into_split);
+        concord_common::stream_policy!(default: read_requirements, write_requirements, poll_read_buffer, poll_write_buffer, tcp, peer_addr, needs_handshake, direct, into_tcp, into_split, write_closed);
     }
 
     #[tokio::test(start_paused = true)]

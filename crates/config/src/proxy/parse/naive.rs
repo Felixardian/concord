@@ -1,6 +1,5 @@
 use super::*;
-
-const CONGESTION: &[&str] = &["", "bbr", "cubic", "reno"];
+use crate::congestion::Congestion;
 
 pub(super) fn parse(f: &mut Fields<'_>) -> R<NaiveOpts> {
     let (server, port) = server_port(f)?;
@@ -19,15 +18,19 @@ pub(super) fn parse(f: &mut Fields<'_>) -> R<NaiveOpts> {
     tls.alpn.clear();
     tls.alpn_set = false;
     tls.client_fingerprint.clear();
-    let quic_congestion_control = f.string("quic-congestion-control")?;
-    if quic_congestion_control == "bbr2" {
-        return quarantine("quic-congestion-control 'bbr2' is not supported by this core");
-    }
-    if !CONGESTION.contains(&quic_congestion_control.as_str()) {
-        return Err(Fail::Hard(ConfigError::new(format!(
-            "'quic-congestion-control': unknown quic congestion control: {quic_congestion_control}"
-        ))));
-    }
+    let quic_congestion_control = match f.string("quic-congestion-control")?.as_str() {
+        "" | "cubic" => Congestion::Cubic,
+        "reno" => Congestion::NewReno,
+        "bbr" => Congestion::Bbr,
+        "bbr2" => {
+            return quarantine("quic-congestion-control 'bbr2' is not supported by this core");
+        }
+        other => {
+            return Err(Fail::Hard(ConfigError::new(format!(
+                "'quic-congestion-control': unknown quic congestion control: {other}"
+            ))));
+        }
+    };
     let udp_over_tcp_version = uot_version(f, "udp-over-tcp-version")?;
     Ok(NaiveOpts {
         server,
@@ -53,6 +56,7 @@ mod tests {
 
     use serde_json::{Value, json};
 
+    use crate::congestion::Congestion;
     use crate::proxy::{ProxyDef, ProxyKind, ProxyParse};
     use crate::{Capabilities, parse_proxy};
 
@@ -91,7 +95,7 @@ mod tests {
         assert_eq!(opts.udp_over_tcp_version, 2);
         assert_eq!(opts.stream_receive_window, 1 << 20);
         assert_eq!(opts.quic_session_receive_window, 2 << 20);
-        assert_eq!(opts.quic_congestion_control, "bbr");
+        assert_eq!(opts.quic_congestion_control, Congestion::Bbr);
         assert!(opts.tls.enabled && opts.tls.skip_cert_verify);
         assert_eq!(opts.tls.server_name, "b.example.com");
         assert!(opts.tls.alpn.is_empty());
@@ -123,6 +127,22 @@ mod tests {
             "insecure-concurrency": 0,
         }));
         assert_eq!(opts.insecure_concurrency, 1);
+    }
+
+    #[test]
+    fn a_congestion_control_name_picks_its_controller() {
+        for (name, congestion) in [
+            ("", Congestion::Cubic),
+            ("cubic", Congestion::Cubic),
+            ("reno", Congestion::NewReno),
+            ("bbr", Congestion::Bbr),
+        ] {
+            let (_, opts) = naive(json!({
+                "name": "n", "type": "naive", "server": "a.example.com", "port": 443,
+                "quic-congestion-control": name,
+            }));
+            assert_eq!(opts.quic_congestion_control, congestion, "{name}");
+        }
     }
 
     #[test]

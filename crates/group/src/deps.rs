@@ -9,8 +9,9 @@ use concord_tls::TrustStore;
 use serde_json::{Map, Value};
 
 use crate::selection::SelectionStore;
+use crate::smart::SmartMemory;
 
-pub const DEFAULT_TEST_TIMEOUT: Duration = Duration::from_secs(5);
+pub(crate) const DEFAULT_TEST_TIMEOUT: Duration = Duration::from_secs(5);
 
 pub trait RouteMoved: Send + Sync {
     fn moved(&self);
@@ -66,6 +67,7 @@ pub type EnvFactory = Arc<dyn Fn(Arc<dyn NodeDialer>) -> DialEnv + Send + Sync>;
 #[derive(Clone)]
 pub struct GroupDeps {
     pub selections: Arc<SelectionStore>,
+    pub memory: Arc<SmartMemory>,
     pub env: EnvFactory,
     pub fetcher: Arc<dyn concord_download::Fetcher>,
     pub events: Arc<dyn EventSink>,

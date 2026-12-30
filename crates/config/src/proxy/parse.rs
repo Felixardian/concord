@@ -22,6 +22,8 @@ use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use indexmap::IndexMap;
 use serde_json::Value;
 
+use concord_common::IpVersion;
+
 use super::ProxyKind;
 use super::types::*;
 use crate::Map;
@@ -174,6 +176,7 @@ pub fn parse_proxy(map: &Map, caps: &Capabilities) -> Result<ProxyParse> {
                         | "up"
                         | "down"
                         | "name-cert-verify"
+                        | "standalone"
                 )
             });
             let mut ignored = f.take_ignored();
@@ -244,7 +247,7 @@ fn parse_typed(
         "gost-relay" => ProxyKind::GostRelay(Box::new(gost_relay_opts(f)?)),
         "http" => ProxyKind::Http(parse_http(f)?),
         "wireguard" => ProxyKind::WireGuard(Box::new(parse_wireguard(f)?)),
-        "masque" => ProxyKind::Masque(Box::new(masque::parse(f)?)),
+        "masque" => masque::kind(f)?,
         "openvpn" => ProxyKind::OpenVpn(Box::new(super::openvpn::parse(f)?)),
         "hysteria" => ProxyKind::Hysteria(Box::new(parse_hysteria(f)?)),
         "ssr" => ProxyKind::Ssr(parse_ssr(f)?),
@@ -267,7 +270,7 @@ fn common_opts(f: &mut Fields<'_>) -> R<CommonOpts> {
         mptcp: f.boolean("mptcp")?,
         interface_name: f.string("interface-name")?,
         routing_mark: f.mark("routing-mark")?,
-        ip_version: IpVersionPref::parse(&f.string("ip-version")?),
+        ip_version: IpVersion::parse(&f.string("ip-version")?),
         dialer_proxy: f.string("dialer-proxy")?,
         udp: f.boolean("udp")?,
     })
@@ -643,9 +646,7 @@ fn parse_snell(f: &mut Fields<'_>) -> R<SnellOpts> {
         } else if out.obfs_mode == "jls" {
             out.jls = Some(jls_plugin(o)?);
         } else {
-            out.obfs_host = o
-                .opt_string("host")?
-                .unwrap_or_else(|| "bing.com".to_string());
+            out.obfs_host = o.string("host")?;
         }
     }
     Ok(out)
@@ -1361,13 +1362,17 @@ mod tests {
             "uri":"https://cloudflareaccess.com/","sni":"warp.test","mtu":1280,
             "handshake-timeout":7,"skip-cert-verify":true,"remote-dns-resolve":true,
             "dns":["tcp://10.0.0.1"],"ip-stack":{"mode":"mips","congestion-controller":"reno"}});
-        for mode in ["", "h2", "h3-l4proxy"] {
+        for (mode, network) in [
+            ("", MasqueNetwork::H3),
+            ("h2", MasqueNetwork::H2),
+            ("h3-l4proxy", MasqueNetwork::H3L4Proxy),
+        ] {
             let mut raw = base.clone();
             raw["network"] = json!(mode);
             let ProxyKind::Masque(opts) = def(raw).kind else {
                 panic!("MASQUE was not parsed");
             };
-            assert_eq!(opts.network, mode);
+            assert_eq!(opts.network, network);
             assert_eq!(opts.handshake_timeout, 7);
             assert_eq!(opts.ip_stack_congestion_controller, "reno");
             assert_eq!(opts.dns, ["tcp://10.0.0.1"]);

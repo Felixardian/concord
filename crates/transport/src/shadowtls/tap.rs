@@ -4,6 +4,7 @@ use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll, ready};
 
 use concord_common::sync::lock;
+use concord_common::tls_wire::Extensions;
 use concord_common::{BoxStream, Stream};
 use sha2::{Digest, Sha256};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
@@ -13,6 +14,7 @@ use super::frames::{APPLICATION_DATA, FrameReader, HANDSHAKE, HEADER};
 use crate::http1::invalid;
 
 const SERVER_HELLO: u8 = 2;
+const EXT_SUPPORTED_VERSIONS: u16 = 43;
 const SERVER_RANDOM_INDEX: usize = HEADER + 1 + 3 + 2;
 pub(super) const RANDOM_SIZE: usize = 32;
 pub(super) const SESSION_ID_LENGTH_INDEX: usize = SERVER_RANDOM_INDEX + RANDOM_SIZE;
@@ -227,31 +229,13 @@ pub(super) fn server_hello_is_tls13(frame: &[u8]) -> bool {
     else {
         return false;
     };
-    let Some(mut extensions) = frame.get(ext_len_at + 2..ext_len_at + 2 + usize::from(ext_len))
-    else {
-        return false;
-    };
-    while extensions.len() >= 4 {
-        let (Some(kind), Some(len)) = (
-            extensions
-                .get(..2)
-                .and_then(|b| <[u8; 2]>::try_from(b).ok()),
-            extensions
-                .get(2..4)
-                .and_then(|b| <[u8; 2]>::try_from(b).ok()),
-        ) else {
-            return false;
-        };
-        let len = usize::from(u16::from_be_bytes(len));
-        let Some(body) = extensions.get(4..4 + len) else {
-            return false;
-        };
-        if u16::from_be_bytes(kind) == 43 {
-            return body == [0x03, 0x04];
-        }
-        extensions = extensions.get(4 + len..).unwrap_or_default();
-    }
-    false
+    frame
+        .get(ext_len_at + 2..ext_len_at + 2 + usize::from(ext_len))
+        .into_iter()
+        .flat_map(Extensions::new)
+        .map_while(Result::ok)
+        .find(|(kind, _)| *kind == EXT_SUPPORTED_VERSIONS)
+        .is_some_and(|(_, body)| body == [0x03, 0x04])
 }
 
 impl AsyncRead for V3Tap {

@@ -1,4 +1,4 @@
-use concord_config::mitm::text::canonical_header;
+use concord_common::http_text::canonical_header;
 use http::header::{CONTENT_LENGTH, HeaderMap, HeaderName, HeaderValue, TRANSFER_ENCODING};
 use http::{StatusCode, Version};
 

@@ -274,6 +274,7 @@ http-response ^https://a\.test/x script-path=https://a.test/s.js, argument=[{reg
         (mock.status.as_u16(), mock.content_type, mock.data.as_str()),
         (201, "application/json", "{}")
     );
+    assert!(mock.header.is_empty(), "the author wrote no header");
     assert_eq!(
         def.rules[0].def.rule,
         format!("RULE-SET,{}", def.rule_sets[0].name)
@@ -339,10 +340,7 @@ fn mock_request_body_answers_with_its_data() {
             true
         )
     );
-    assert_eq!(
-        mock.header["content-type"].to_str().unwrap(),
-        "application/json"
-    );
+    assert_eq!(mock.content_type, "application/json");
 }
 
 #[test]
@@ -603,5 +601,23 @@ fn a_cron_expression_an_argument_fills_in_keeps_every_field() {
             ),
             "{expression}"
         );
+    }
+}
+
+#[test]
+fn a_base64_mock_keeps_the_data_as_written() {
+    let def = read(
+        r#"[Rewrite]
+response if ${url} ~= /api/ then response.body.mock("json", "e30=", 200, true)
+^http://a\.test mock-response-body data-type=json data="e30=" mock-data-is-base64=true
+"#,
+        &[],
+    );
+    assert_eq!(ignored(&def), []);
+    assert_eq!(def.lists.map_local.len(), 2);
+    for line in &def.lists.map_local {
+        let mock = line.def.as_ref().unwrap();
+        assert_eq!(mock.body, MapLocalBody::Base64(b"{}".to_vec()));
+        assert_eq!(mock.data, "e30=");
     }
 }

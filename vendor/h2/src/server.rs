@@ -428,13 +428,13 @@ where
     ) -> Poll<Option<Result<(Request<RecvStream>, SendResponse<B>), crate::Error>>> {
         // Always try to advance the internal state. Getting Pending also is
         // needed to allow this function to return Pending.
-        if self.poll_closed(cx)?.is_ready() {
-            // If the socket is closed, don't return anything
-            // TODO: drop any pending streams
-            return Poll::Ready(None);
-        }
+        let closed = self.poll_closed(cx)?.is_ready();
 
-        if let Some(inner) = self.connection.next_incoming() {
+        while let Some(inner) = self.connection.next_incoming() {
+            // Concord: a request received in full outlives an orderly close.
+            if closed && !inner.is_closed_in_full() {
+                continue;
+            }
             tracing::trace!("received incoming");
             let (head, _) = inner.take_request().into_parts();
             let body = RecvStream::new(FlowControl::new(inner.clone_to_opaque()));
@@ -445,6 +445,9 @@ where
             return Poll::Ready(Some(Ok((request, respond))));
         }
 
+        if closed {
+            return Poll::Ready(None);
+        }
         Poll::Pending
     }
 
@@ -1271,6 +1274,15 @@ impl<B: Buf> SendResponse<B> {
             .send_response(response, end_of_stream)
             .map(|_| SendStream::new(self.inner.clone()))
             .map_err(Into::into)
+    }
+
+    // Concord: a peer may send its whole request and reset the stream before it is answered.
+    /// The send half of a stream whose peer sent its request in full and is gone, so that no
+    /// response can be sent: every send on it fails, while the body can still be read.
+    pub fn unanswerable(&self) -> Option<SendStream<B>> {
+        self.inner
+            .is_closed_in_full()
+            .then(|| SendStream::new(self.inner.clone()))
     }
 
     /// Push a request and response to the client

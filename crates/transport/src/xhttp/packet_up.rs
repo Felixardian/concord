@@ -4,6 +4,8 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::task::{Context, Poll};
 use std::time::Duration;
 
+use concord_common::linger::DRAIN_TIMEOUT;
+use concord_common::resets::Resets;
 use futures_util::task::AtomicWaker;
 use tokio::io::AsyncWrite;
 use tokio::sync::Notify;
@@ -28,13 +30,14 @@ struct Shared {
     max_bytes: usize,
 }
 
-struct Launcher {
-    factory: Arc<RequestFactory>,
-    transport: Lease,
-    scope: crate::DialScope,
-    session: String,
-    interval: Range,
-    tasks: concord_common::Tasks,
+pub(super) struct Launcher {
+    pub factory: Arc<RequestFactory>,
+    pub transport: Lease,
+    pub scope: crate::DialScope,
+    pub session: String,
+    pub interval: Range,
+    pub resets: Arc<Resets>,
+    pub tasks: concord_common::Tasks,
 }
 
 fn lock(shared: &Shared) -> MutexGuard<'_, State> {
@@ -54,15 +57,7 @@ pub(crate) struct PacketUp {
 }
 
 impl PacketUp {
-    pub fn start(
-        factory: Arc<RequestFactory>,
-        transport: Lease,
-        scope: crate::DialScope,
-        session: String,
-        max_bytes: usize,
-        interval: Range,
-        tasks: &concord_common::Tasks,
-    ) -> PacketUp {
+    pub fn start(launcher: Launcher, max_bytes: usize) -> PacketUp {
         let shared = Arc::new(Shared {
             state: Mutex::new(State::default()),
             data: Notify::new(),
@@ -72,26 +67,45 @@ impl PacketUp {
         });
         PacketUp {
             shared,
-            launcher: Some(Launcher {
-                factory,
-                transport,
-                scope,
-                session,
-                interval,
-                tasks: tasks.clone(),
-            }),
+            launcher: Some(launcher),
         }
     }
 }
 
-async fn upload_loop(
-    shared: Arc<Shared>,
-    factory: Arc<RequestFactory>,
-    transport: Lease,
-    scope: crate::DialScope,
-    session: String,
-    interval: Range,
-) {
+impl Shared {
+    async fn closed(&self) {
+        let closing = self.close.notified();
+        if !lock(self).closed {
+            closing.await;
+        }
+    }
+}
+
+/// Once closed, it has [`DRAIN_TIMEOUT`] in all, the POST under way included, or until a reset.
+async fn run_upload(shared: Arc<Shared>, up: Launcher) {
+    let resets = up.resets.clone();
+    let overdue = async {
+        shared.closed().await;
+        let ticket = resets.ticket();
+        tokio::select! {
+            () = ticket.reset() => io::ErrorKind::ConnectionAborted,
+            () = tokio::time::sleep(DRAIN_TIMEOUT) => io::ErrorKind::TimedOut,
+        }
+    };
+    let uploaded = tokio::select! {
+        uploaded = upload_loop(&shared, up) => uploaded,
+        kind = overdue => Err(kind.into()),
+    };
+    if let Err(failure) = uploaded {
+        let mut state = lock(&shared);
+        state.failure = Some(Arc::new(failure));
+        state.buf.clear();
+        drop(state);
+        shared.space.wake();
+    }
+}
+
+async fn upload_loop(shared: &Shared, up: Launcher) -> io::Result<()> {
     let mut seq: u64 = 0;
     loop {
         let closing = loop {
@@ -99,64 +113,37 @@ async fn upload_loop(
             tokio::pin!(notified);
             notified.as_mut().enable();
             {
-                let state = lock(&shared);
+                let state = lock(shared);
                 if !state.buf.is_empty() {
                     break state.closed;
                 }
                 if state.closed {
-                    return;
+                    return Ok(());
                 }
             }
             notified.await;
         };
         if !closing {
-            let wait = Duration::from_millis(interval.rand() as u64);
+            let wait = Duration::from_millis(up.interval.rand() as u64);
             if !wait.is_zero() {
-                let close_wait = shared.close.notified();
-                tokio::pin!(close_wait);
-                close_wait.as_mut().enable();
-                if !lock(&shared).closed {
-                    tokio::select! {
-                        biased;
-                        () = close_wait => {}
-                        () = tokio::time::sleep(wait) => {}
-                    }
-                }
+                let _ = tokio::time::timeout(wait, shared.closed()).await;
             }
         }
         let payload = {
-            let mut state = lock(&shared);
-            if state.buf.is_empty() {
-                if state.closed {
-                    return;
-                }
-                continue;
-            }
+            let mut state = lock(shared);
             state.posting = true;
             std::mem::take(&mut state.buf)
         };
         shared.space.wake();
-        let outcome = match factory.packet_request(&session, seq, payload) {
-            Ok((request, body)) => match transport.fixed(&request, body, &scope).await {
-                Ok(200) => Ok(()),
-                Ok(status) => Err(io::Error::other(format!(
-                    "xhttp packet-up bad status: {status}"
-                ))),
-                Err(err) => Err(err),
-            },
-            Err(err) => Err(err),
-        };
-        seq += 1;
-        let mut state = lock(&shared);
-        state.posting = false;
-        if let Err(failure) = outcome {
-            state.failure = Some(Arc::new(failure));
-            state.buf.clear();
-            drop(state);
-            shared.space.wake();
-            return;
+        let (request, body) = up.factory.packet_request(&up.session, seq, payload)?;
+        let status = up.transport.fixed(&request, body, &up.scope).await?;
+        if status != 200 {
+            return Err(io::Error::other(format!(
+                "xhttp packet-up bad status: {status}"
+            )));
         }
-        drop(state);
+        seq += 1;
+        lock(shared).posting = false;
         shared.space.wake();
     }
 }
@@ -188,14 +175,8 @@ impl AsyncWrite for PacketUp {
         state.buf.extend_from_slice(chunk);
         drop(state);
         if let Some(launcher) = this.launcher.take() {
-            launcher.tasks.spawn(upload_loop(
-                shared.clone(),
-                launcher.factory,
-                launcher.transport,
-                launcher.scope,
-                launcher.session,
-                launcher.interval,
-            ));
+            let tasks = launcher.tasks.clone();
+            tasks.spawn(run_upload(shared.clone(), launcher));
         } else {
             shared.data.notify_one();
         }
@@ -241,12 +222,16 @@ impl Drop for PacketUp {
 
 #[cfg(test)]
 mod tests {
-    use tokio::io::AsyncWriteExt;
+    use bytes::Bytes;
+    use concord_common::{BoxStream, Tasks};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt, DuplexStream, duplex};
+    use tokio::time::Instant;
+    use tokio_util::task::TaskTracker;
 
     use super::*;
     use crate::DialFn;
     use crate::xhttp::browser::Browser;
-    use crate::xhttp::config::{Settings, XhttpOptions, XhttpSide};
+    use crate::xhttp::config::{Settings, XhttpClientOptions, XhttpOptions, XhttpSide};
     use crate::xhttp::transport::Transport;
 
     fn test_packet_up(interval_ms: usize) -> PacketUp {
@@ -257,28 +242,43 @@ mod tests {
     }
 
     fn dialing(interval_ms: usize, dial: DialFn) -> PacketUp {
+        let tasks = Tasks::current(Default::default(), Default::default());
+        uploading(interval_ms, dial, false, Arc::default(), tasks)
+    }
+
+    fn uploading(
+        interval_ms: usize,
+        dial: DialFn,
+        http1: bool,
+        resets: Arc<Resets>,
+        tasks: Tasks,
+    ) -> PacketUp {
         let opts = XhttpOptions {
             side: XhttpSide {
                 host: "cdn.example.com".into(),
                 path: "/xh".into(),
                 ..XhttpSide::default()
             },
-            mode: "packet-up".into(),
+            request: XhttpClientOptions {
+                mode: "packet-up".into(),
+                ..XhttpClientOptions::default()
+            },
             ..XhttpOptions::default()
         };
         let settings = Settings::resolve(&opts).unwrap();
         let factory = Arc::new(RequestFactory::new(opts, settings, Browser::new()));
-        let tasks = concord_common::Tasks::current(Default::default(), Default::default());
-        let transport = Lease::owned(Transport::within(false, dial, 0, tasks.clone(), None, 0));
-        PacketUp::start(
+        let transport =
+            Transport::within(http1, dial, None, tasks.clone(), None, 0, resets.clone());
+        let launcher = Launcher {
             factory,
-            transport,
-            crate::DialScope::default(),
-            "session-1".into(),
-            1024,
-            Range::new(interval_ms, interval_ms),
-            &tasks,
-        )
+            transport: Lease::owned(transport),
+            scope: crate::DialScope::default(),
+            session: "session-1".into(),
+            interval: Range::new(interval_ms, interval_ms),
+            resets,
+            tasks,
+        };
+        PacketUp::start(launcher, 1024)
     }
 
     #[tokio::test]
@@ -318,6 +318,143 @@ mod tests {
                 assert_eq!(err.kind(), io::ErrorKind::ConnectionRefused, "{err}");
                 assert!(!concord_common::is_refused(&err), "{err}");
             }
+        }
+    }
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum Server {
+        /// Never answers a POST.
+        Silent,
+        /// Answers each at once and never ends the answer.
+        Endless,
+        /// Answers the first in full after 20 s and no other.
+        Slow,
+    }
+
+    const SLOW: Duration = Duration::from_secs(20);
+
+    async fn serve_h1(mut conn: DuplexStream, server: Server) {
+        let mut buf = [0u8; 4096];
+        let mut answered = false;
+        while matches!(conn.read(&mut buf).await, Ok(n) if n > 0) {
+            let answer: &[u8] = match server {
+                Server::Endless => b"HTTP/1.1 200 OK\r\nContent-Length: 9\r\n\r\n",
+                Server::Slow if !answered => {
+                    tokio::time::sleep(SLOW).await;
+                    b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n"
+                }
+                _ => continue,
+            };
+            answered = true;
+            let _ = conn.write_all(answer).await;
+        }
+    }
+
+    async fn serve_h2(conn: DuplexStream, server: Server) {
+        let mut conn = h2::server::handshake(conn).await.unwrap();
+        let mut held = Vec::new();
+        while let Some(Ok((_, mut respond))) = conn.accept().await {
+            let first = held.is_empty();
+            let ok = http::Response::new(());
+            held.push(match server {
+                Server::Endless => {
+                    let body: h2::SendStream<Bytes> = respond.send_response(ok, false).unwrap();
+                    Box::new((respond, body)) as Box<dyn Send>
+                }
+                Server::Slow if first => {
+                    tokio::spawn(async move {
+                        tokio::time::sleep(SLOW).await;
+                        respond.send_response(ok, true).unwrap();
+                    });
+                    Box::new(())
+                }
+                _ => Box::new(respond),
+            });
+        }
+    }
+
+    /// A stream with two POSTs' worth written, and what ends once its upload has let go.
+    async fn stuck(http1: bool, server: Server, resets: Arc<Resets>) -> (PacketUp, TaskTracker) {
+        let dial: DialFn = Arc::new(move || {
+            Box::pin(async move {
+                let (near, far) = duplex(1 << 16);
+                if http1 {
+                    tokio::spawn(serve_h1(far, server));
+                } else {
+                    tokio::spawn(serve_h2(far, server));
+                }
+                Ok(Box::new(near) as BoxStream)
+            })
+        });
+        let tracker = TaskTracker::new();
+        let tasks = Tasks::current(tracker.clone(), Default::default());
+        let mut up = uploading(1, dial, http1, resets, tasks);
+        up.write_all(&[1; 1024]).await.unwrap();
+        up.write_all(&[2; 1024]).await.unwrap();
+        tracker.close();
+        (up, tracker)
+    }
+
+    const CASES: [(bool, Server); 6] = [
+        (true, Server::Silent),
+        (true, Server::Endless),
+        (true, Server::Slow),
+        (false, Server::Silent),
+        (false, Server::Endless),
+        (false, Server::Slow),
+    ];
+
+    fn about(waited: Duration, expected: Duration) -> bool {
+        waited >= expected && waited < expected + Duration::from_secs(1)
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_closed_upload_lets_go_of_a_post_that_never_ends() {
+        for (http1, server) in CASES {
+            let (up, uploading) = stuck(http1, server, Arc::default()).await;
+            let closed = Instant::now();
+            drop(up);
+            tokio::time::timeout(DRAIN_TIMEOUT * 4, uploading.wait())
+                .await
+                .unwrap_or_else(|_| panic!("{server:?}, http1 {http1}: never let go"));
+            let waited = closed.elapsed();
+            assert!(
+                about(waited, DRAIN_TIMEOUT),
+                "{server:?}, http1 {http1}: {waited:?}"
+            );
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_shutdown_ends_when_the_upload_gives_up() {
+        for (http1, server) in CASES {
+            let (mut up, _uploading) = stuck(http1, server, Arc::default()).await;
+            let closed = Instant::now();
+            let ended = tokio::time::timeout(DRAIN_TIMEOUT * 4, up.shutdown()).await;
+            let err = ended.expect("the shutdown never ended").unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::TimedOut);
+            assert!(about(closed.elapsed(), DRAIN_TIMEOUT));
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_reset_ends_only_the_upload_of_a_closed_stream() {
+        for (http1, server) in CASES {
+            let resets = Arc::<Resets>::default();
+            let (up, uploading) = stuck(http1, server, resets.clone()).await;
+            resets.bump();
+            let open = tokio::time::timeout(DRAIN_TIMEOUT * 4, uploading.wait()).await;
+            assert!(
+                open.is_err(),
+                "{server:?}, http1 {http1}: an open stream was cut"
+            );
+
+            let closed = Instant::now();
+            drop(up);
+            tokio::time::sleep(Duration::from_secs(5)).await;
+            assert!(!uploading.is_empty(), "{server:?}, http1 {http1}");
+            resets.bump();
+            uploading.wait().await;
+            assert!(about(closed.elapsed(), Duration::from_secs(5)));
         }
     }
 }

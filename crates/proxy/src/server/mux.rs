@@ -7,7 +7,9 @@ use std::sync::{Arc, Weak};
 use concord_common::serve::{InboundCx, Peer};
 use concord_common::{Address, BoxStream, InboundInfo};
 use concord_config::listener::MuxServer;
-use concord_transport::{BRUTAL_EXCHANGE_DOMAIN, MuxStreamKind, MuxStreamRequest, OnMuxStream};
+use concord_transport::{
+    BRUTAL_EXCHANGE_DOMAIN, MuxStreamKind, MuxStreamRequest, OnMuxStream, brutal_response,
+};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 use super::flows;
@@ -164,13 +166,13 @@ impl Served {
         }
     }
 
-    /// The client's receive rate in, `WriteBrutalResponse` out (`server.go:100-134`,
+    /// The client's receive rate in, [`brutal_response`] out (`server.go:100-134`,
     /// `brutal.go:22-41`): the server sends at the lower of its `up` and that rate.
     async fn brutal_exchange(self, mut stream: BoxStream) {
         let _ = super::bounded(async {
             let client_receive = stream.read_u64().await.ok()?;
             let response = match &self.serve.brutal {
-                None => refused("brutal is not enabled by the server"),
+                None => brutal_response(Err("brutal is not enabled by the server")),
                 Some(brutal) => {
                     let socket = self.socket.as_ref().and_then(Weak::upgrade);
                     let set = match socket {
@@ -182,8 +184,8 @@ impl Served {
                         }
                     };
                     match set {
-                        Ok(()) => [&[1][..], &brutal.receive_bps.to_be_bytes()].concat(),
-                        Err(err) => refused(&format!("enable TCP Brutal: {err}")),
+                        Ok(()) => brutal_response(Ok(brutal.receive_bps)),
+                        Err(err) => brutal_response(Err(&format!("enable TCP Brutal: {err}"))),
                     }
                 }
             };
@@ -193,22 +195,6 @@ impl Served {
         })
         .await;
     }
-}
-
-fn refused(message: &str) -> Vec<u8> {
-    let mut out = vec![0];
-    let mut len = message.len();
-    loop {
-        let [low, ..] = len.to_le_bytes();
-        len >>= 7;
-        if len == 0 {
-            out.push(low & 0x7f);
-            break;
-        }
-        out.push(low | 0x80);
-    }
-    out.extend_from_slice(message.as_bytes());
-    out
 }
 
 #[cfg(test)]
@@ -223,7 +209,14 @@ mod tests {
     const PROTOCOLS: [MuxProtocol; 3] = [MuxProtocol::Smux, MuxProtocol::Yamux, MuxProtocol::H2Mux];
 
     fn client(flows: &Arc<Flows>, mux: MuxServer, options: SingMuxOptions) -> Arc<SingMuxClient> {
-        let cx = inbound_cx(flows.clone());
+        client_of(inbound_cx(flows.clone()), mux, options)
+    }
+
+    fn client_of(
+        cx: Arc<InboundCx>,
+        mux: MuxServer,
+        options: SingMuxOptions,
+    ) -> Arc<SingMuxClient> {
         let mux = MuxServe::new(&mux);
         let dial: MuxDialFn = Arc::new(move |_| {
             let (near, far) = tokio::io::duplex(1 << 16);
@@ -283,6 +276,33 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn udp_streams_end_with_their_session() {
+        for protocol in PROTOCOLS {
+            let flows = Arc::new(Flows::default());
+            let tracked = crate::testing::Tracked::new();
+            let cx = inbound_cx_on(flows.clone(), tracked.tasks.clone());
+            let client = client_of(cx, MuxServer::default(), options(protocol, false));
+            let to = Address::new("8.8.8.8", 53);
+            let mut udp = client.connect_udp(&to, &Default::default()).await.unwrap();
+            udp.write_all(&[0, 1, b'q']).await.unwrap();
+            let mut packets = client
+                .listen_packet(None, &Default::default())
+                .await
+                .unwrap();
+            let mut packet = vec![0u8; SOCKS.len(&to)];
+            SOCKS.write_into(&to, &mut packet).unwrap();
+            packet.extend_from_slice(&[0, 1, b'p']);
+            packets.write_all(&packet).await.unwrap();
+            assert_eq!(flows.datagrams(2).await.len(), 2, "{protocol:?}");
+            assert!(tracked.running() > 0, "{protocol:?}");
+
+            client.reset();
+            let ended = concord_test_support::eventually(|| tracked.running() == 0).await;
+            assert!(ended, "{protocol:?}: {} left", tracked.running());
+        }
+    }
+
+    #[tokio::test]
     async fn a_listener_that_pads_takes_only_padded_sessions() {
         let padded = MuxServer {
             padding: true,
@@ -324,10 +344,7 @@ mod tests {
     async fn exchange_refusal(mux: MuxServer) -> String {
         let flows = Arc::new(Flows::default());
         let mut options = options(MuxProtocol::Smux, false);
-        options.brutal = Some(concord_transport::Brutal {
-            send_bps: 1,
-            receive_bps: 1,
-        });
+        options.brutal = Some(1);
         let client = client(&flows, mux, options);
         match client
             .connect_tcp(&Address::new("example.com", 80), &Default::default())

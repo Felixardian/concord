@@ -6,7 +6,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use concord_common::sync::lock;
-use concord_common::{BoxStream, FlowKey, UdpReply};
+use concord_common::{BoxStream, FlowKey, UdpPayload, UdpReply, UdpRound};
 use concord_tun::testing::{fake_device, run_stack};
 use concord_tun::{FlowSink, StackOptions};
 use support::udp_packet;
@@ -31,13 +31,13 @@ impl Recording {
 impl FlowSink for Recording {
     fn tcp(&self, _flow: FlowKey, _stream: BoxStream) {}
 
-    fn udp(&self, _flow: FlowKey, payload: &[u8], _reply: &Arc<dyn UdpReply>) {
-        self.push(Event::Udp(payload[0]));
+    fn udp(&self, _flow: FlowKey, payload: UdpPayload<'_>, _reply: &Arc<dyn UdpReply>) {
+        self.push(Event::Udp(payload.as_slice()[0]));
     }
 
-    fn udp_round(&self, round: &mut dyn FnMut()) {
+    fn udp_round(&self, round: &mut dyn UdpRound) {
         self.push(Event::Begin);
-        round();
+        while round.read() {}
         self.push(Event::End);
     }
 }

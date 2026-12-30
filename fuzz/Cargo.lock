@@ -305,9 +305,9 @@ checksum = "f2032f911046de80f0a198e0901378627c33f59ea0ac00e363d481118bd70a53"
 
 [[package]]
 name = "aws-lc-rs"
-version = "1.19.0"
+version = "1.20.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "048006790404103c488e6c5616b3e7e702a71292aadda08e8f7698a9e0d2eb53"
+checksum = "2dbbdc8722ddc7f6da71858a981715a41419aec33c97fee383567cece1b67ba8"
 dependencies = [
  "aws-lc-sys",
  "untrusted 0.7.1",
@@ -316,14 +316,13 @@ dependencies = [
 
 [[package]]
 name = "aws-lc-sys"
-version = "0.47.0"
+version = "0.48.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8bfbe32ac36b3c428696ce315464181bc4029d689fd58e3f2a4e58c252242f52"
+checksum = "82ec955e13eec806cd038e664fd67b891ed5df90d973b525ce6b61464f0e2563"
 dependencies = [
  "cc",
  "cmake",
  "dunce",
- "fs_extra",
  "pkg-config",
 ]
 
@@ -898,6 +897,7 @@ dependencies = [
  "http",
  "indexmap",
  "md-5",
+ "rand 0.10.4",
  "serde_json",
  "sha2 0.11.1",
  "smallvec",
@@ -911,13 +911,13 @@ dependencies = [
 name = "concord-inbound"
 version = "0.1.1"
 dependencies = [
- "base64 0.23.1",
  "bytes",
  "concord-common",
  "concord-platform",
  "futures-util",
  "httparse",
  "libc",
+ "percent-encoding",
  "socket2",
  "thiserror 2.0.21",
  "tokio",
@@ -3959,6 +3959,7 @@ dependencies = [
  "bytes",
  "cfg_aliases",
  "futures-io",
+ "libc",
  "pin-project-lite",
  "quinn-proto",
  "quinn-udp",
@@ -3995,8 +3996,6 @@ dependencies = [
 [[package]]
 name = "quinn-udp"
 version = "0.5.16"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "af66907df18639dcf4db56ca65490cabc4b27a97dbadd96f2926cca73298f016"
 dependencies = [
  "cfg_aliases",
  "libc",
@@ -4779,6 +4778,7 @@ version = "1.25.0"
 dependencies = [
  "aes",
  "arc-swap",
+ "aws-lc-rs",
  "base64 0.23.1",
  "blake3",
  "byte_string",

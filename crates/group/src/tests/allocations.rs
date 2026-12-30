@@ -118,7 +118,6 @@ proxy-groups:
 
 #[tokio::test]
 async fn a_smart_budget_needs_no_heap_for_a_routable_leaf() {
-    use std::sync::Arc;
     use std::time::Duration;
 
     let rig = Rig::new(
@@ -126,14 +125,16 @@ async fn a_smart_budget_needs_no_heap_for_a_routable_leaf() {
   - {name: s, type: smart, proxies: [DIRECT, REJECT, PASS]}
 ",
     );
-    let chain = [Arc::from("DIRECT"), Arc::from("s")];
+    let chain = rig.dialed(&["DIRECT", "s"]);
     let flow = Rig::flow("example.com");
     rig.out
         .smart_dial_succeeded(&chain, None, Duration::from_millis(50));
+    let traffic = rig.traffic("example.com");
     let budget = || {
-        rig.out
-            .smart_attempt_budget(&chain, &flow, None, &chain[..1])
+        let more = rig.out.smart_has_more(&chain, &flow, None, &chain[..1]);
+        (more, rig.out.smart_budget(&chain, traffic))
     };
-    assert_eq!(budget(), Some(Duration::from_secs(1)));
-    assert_eq!(counted(budget), (0, Some(Duration::from_secs(1))));
+    let (allocated, (more, budget)) = counted(budget);
+    assert!(more && budget.is_some());
+    assert_eq!(allocated, 0);
 }

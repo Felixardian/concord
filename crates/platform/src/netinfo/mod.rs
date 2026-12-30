@@ -7,9 +7,11 @@ mod select;
 mod tables;
 mod watch;
 
+#[cfg(windows)]
+mod changes;
 #[cfg(unix)]
 mod ifaces;
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "ios"))]
 mod route_macos;
 #[cfg(any(linux_host, target_os = "android", test))]
 mod route_proc;
@@ -22,11 +24,16 @@ mod sockaddr;
 #[cfg(windows)]
 mod win;
 
-use std::net::{IpAddr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::sync::RwLock;
+
+use concord_common::sync;
 
 use crate::InterfaceInfo;
 
 pub use identity::classify;
+#[cfg(windows)]
+pub use changes::NetworkChanges;
 #[cfg(unix)]
 pub(crate) use resolv::parse_resolv_conf;
 pub use tables::{Cache, Tables};
@@ -80,8 +87,8 @@ pub(super) fn without_tun(mut servers: Vec<SocketAddr>, tun: &[IpAddr]) -> Optio
 pub use resolved::system_upstreams;
 
 #[cfg(windows)]
-pub fn system_dns() -> Vec<SocketAddr> {
-    win::system_dns()
+pub fn system_dns(excluded: &[String]) -> Option<Vec<SocketAddr>> {
+    win::system_dns(excluded)
 }
 
 #[cfg(any(linux_host, target_os = "android"))]
@@ -103,4 +110,58 @@ pub fn default_interface(excluded: &[String]) -> Option<InterfaceInfo> {
 #[cfg(not(any(linux_host, target_os = "android", target_os = "macos", windows)))]
 pub fn default_interface(_excluded: &[String]) -> Option<InterfaceInfo> {
     None
+}
+
+/// The home router's address and this device's own beside it, both private.
+#[cfg(any(
+    target_os = "macos",
+    target_os = "ios",
+    linux_host,
+    target_os = "android",
+    windows
+))]
+pub fn gateway(excluded: &[String]) -> Option<(Ipv4Addr, Ipv4Addr)> {
+    #[cfg(any(target_os = "macos", target_os = "ios"))]
+    let (name, router) = select::pick_gateway(route_macos::candidates(), excluded)?;
+    #[cfg(any(linux_host, target_os = "android"))]
+    let (name, router) = select::pick_gateway(route_proc::candidates_v4(), excluded)?;
+    #[cfg(windows)]
+    let (name, router) =
+        select::pick_gateway_windows(win::candidates(&win::adapters()).0, excluded)?;
+    beside(router, Some(&name))
+}
+
+#[cfg(not(any(
+    target_os = "macos",
+    target_os = "ios",
+    linux_host,
+    target_os = "android",
+    windows
+)))]
+pub fn gateway(_excluded: &[String]) -> Option<(Ipv4Addr, Ipv4Addr)> {
+    None
+}
+
+fn beside(gateway: Ipv4Addr, interface: Option<&str>) -> Option<(Ipv4Addr, Ipv4Addr)> {
+    #[cfg(unix)]
+    let subnets = ifaces::subnets();
+    #[cfg(windows)]
+    let subnets = win::subnets(&win::adapters());
+    let own = select::own_beside(&subnets, gateway, interface)?;
+    Some((gateway, own))
+}
+
+/// The router a phone's host names, as its system keeps the routes from apps.
+#[derive(Default)]
+pub struct HostGateway(RwLock<Option<Ipv4Addr>>);
+
+impl HostGateway {
+    pub fn set(&self, gateway: Option<Ipv4Addr>) {
+        *sync::write(&self.0) = gateway;
+    }
+
+    pub fn get(&self) -> Option<(Ipv4Addr, Ipv4Addr)> {
+        let gateway = *sync::read(&self.0);
+        beside(gateway.filter(Ipv4Addr::is_private)?, None)
+    }
 }

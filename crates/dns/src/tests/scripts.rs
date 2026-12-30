@@ -1,10 +1,12 @@
+use std::collections::BTreeSet;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use async_trait::async_trait;
 use concord_common::scripts::{DnsScriptAnswer, RuleScriptRequest, ScriptHooks};
+use concord_common::sync::lock;
 use concord_common::{HostResolver, Initiator, IpVersion};
 use concord_config::hosts::{HostEntry, HostValue, HostsConfig};
 use hickory_proto::rr::RecordType;
@@ -229,6 +231,52 @@ async fn addresses_kept_from_a_script_go_when_the_scripts_change() {
 }
 
 #[tokio::test]
+async fn what_a_script_gave_goes_with_the_dns_cache() {
+    let upstream = serve_udp(answer_with(Ipv4Addr::new(10, 0, 0, 1)), Duration::ZERO).await;
+    let named = serve_udp(answer_with(Ipv4Addr::new(10, 0, 0, 2)), Duration::ZERO).await;
+    let addresses = DnsScriptAnswer::Addresses {
+        ips: vec![ip("192.0.2.9")],
+        ttl: Some(Duration::from_secs(60)),
+    };
+    for answer in [addresses, DnsScriptAnswer::Servers(vec![named.addr])] {
+        let (resolver, hooks) = scripted(&upstream.udp_url(), answer);
+        ask_a(&resolver, "picked.test").await;
+        ask_a(&resolver, "picked.test").await;
+        assert_eq!(hooks.runs.load(Ordering::SeqCst), 1);
+        resolver.clear_cache();
+        ask_a(&resolver, "picked.test").await;
+        assert_eq!(hooks.runs.load(Ordering::SeqCst), 2);
+        resolver.reset_connections_and_clear_cache();
+        ask_a(&resolver, "picked.test").await;
+        assert_eq!(hooks.runs.load(Ordering::SeqCst), 3);
+    }
+    assert_eq!(named.hits(), 3);
+}
+
+#[tokio::test]
+async fn a_reply_a_script_s_servers_gave_across_a_reset_is_not_kept() {
+    let upstream = serve_udp(answer_with(Ipv4Addr::new(10, 0, 0, 1)), Duration::ZERO).await;
+    let named = serve_udp(
+        answer_with(Ipv4Addr::new(10, 0, 0, 2)),
+        Duration::from_millis(300),
+    )
+    .await;
+    let (resolver, hooks) = scripted(
+        &upstream.udp_url(),
+        DnsScriptAnswer::Servers(vec![named.addr]),
+    );
+    let before = async {
+        while named.hits() == 0 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        resolver.reset_connections();
+    };
+    tokio::join!(ask_a(&resolver, "picked.test"), before);
+    ask_a(&resolver, "picked.test").await;
+    assert_eq!(hooks.runs.load(Ordering::SeqCst), 2);
+}
+
+#[tokio::test]
 async fn a_kept_answer_past_its_ttl_is_asked_again() {
     let upstream = serve_udp(answer_with(Ipv4Addr::new(10, 0, 0, 1)), Duration::ZERO).await;
     let answer = DnsScriptAnswer::Addresses {
@@ -307,9 +355,7 @@ impl ScriptHooks for GatedScript {
     }
 }
 
-#[tokio::test]
-async fn cancelling_a_running_script_releases_its_slot_and_allows_retry() {
-    let upstream = serve_udp(answer_with(Ipv4Addr::new(10, 0, 0, 1)), Duration::ZERO).await;
+fn gated(upstream: &str) -> (Arc<Resolver>, Arc<GatedScript>) {
     let hooks = Arc::new(GatedScript {
         entered: tokio::sync::Notify::new(),
         release: tokio::sync::Notify::new(),
@@ -328,9 +374,32 @@ async fn cancelling_a_running_script_releases_its_slot_and_allows_retry() {
     };
     let mut deps = deps(&Arc::new(Sink::default()));
     deps.scripts = hooks.clone();
-    let mut config = config(&[upstream.udp_url()]);
+    let mut config = config(&[upstream.to_owned()]);
     config.use_hosts = true;
-    let resolver = Resolver::new(&config, &hosts, deps).unwrap();
+    (Resolver::new(&config, &hosts, deps).unwrap(), hooks)
+}
+
+#[tokio::test]
+async fn a_lookup_after_a_reset_does_not_wait_on_a_run_from_before() {
+    let upstream = serve_udp(answer_with(Ipv4Addr::new(10, 0, 0, 1)), Duration::ZERO).await;
+    let (resolver, hooks) = gated(&upstream.udp_url());
+    let entered = hooks.entered.notified();
+    let stalled = tokio::spawn({
+        let resolver = resolver.clone();
+        async move { v4(&resolver, "run.picked.test").await }
+    });
+    entered.await;
+    resolver.reset_connections();
+    let after = tokio::time::timeout(Duration::from_secs(5), v4(&resolver, "run.picked.test"));
+    let after = after.await.expect("joined the run from before the reset");
+    assert_eq!(after, [ip("192.0.2.42")]);
+    stalled.abort();
+}
+
+#[tokio::test]
+async fn cancelling_a_running_script_releases_its_slot_and_allows_retry() {
+    let upstream = serve_udp(answer_with(Ipv4Addr::new(10, 0, 0, 1)), Duration::ZERO).await;
+    let (resolver, hooks) = gated(&upstream.udp_url());
 
     let entered = hooks.entered.notified();
     let cancelled = tokio::spawn({
@@ -392,7 +461,9 @@ async fn scripted_answers_and_replies_are_bounded_at_4096_distinct_domains() {
         let _ = resolver.scripts.answer(&script, &host).await;
         let query = crate::msg::build_query(&host, RecordType::A).unwrap();
         let reply = answer_with(Ipv4Addr::new(10, 0, 0, 2))(&query).unwrap();
-        resolver.scripts.keep_reply(&script, &host, 0, &reply);
+        resolver
+            .scripts
+            .keep_reply(&script, &host, resolver.scripts.era(), &reply);
     }
     let (running, answers, replies) = resolver.scripts.counts();
     assert_eq!(running, 0);
@@ -435,4 +506,56 @@ async fn ordinary_script_selected_listener_still_receives_the_query() {
     assert_eq!(hooks.runs.load(Ordering::SeqCst), 1);
     assert_eq!(listener.hits(), 1);
     assert_eq!(main.hits(), 0);
+}
+
+/// A server that answers A with `ip`, or neither family when `ip` is `None`, and the types asked.
+async fn noting(ip: Option<Ipv4Addr>) -> (Server, Arc<Mutex<BTreeSet<String>>>) {
+    let asked = Arc::new(Mutex::new(BTreeSet::new()));
+    let note = asked.clone();
+    let handler: Handler = Arc::new(move |req| {
+        let kind = req.queries.first()?.query_type.to_string();
+        lock(&note).insert(kind);
+        answer_with(ip?)(req)
+    });
+    (serve_udp(handler, Duration::ZERO).await, asked)
+}
+
+#[tokio::test]
+async fn a_script_s_servers_are_asked_only_for_the_wanted_families() {
+    let upstream = serve_udp(silent(), Duration::ZERO).await;
+    for (version, ipv6, want) in [
+        (IpVersion::Ipv4, true, &["A"][..]),
+        (IpVersion::Ipv6, true, &["AAAA"][..]),
+        (IpVersion::Dual, true, &["A", "AAAA"][..]),
+        (IpVersion::Dual, false, &["A"][..]),
+    ] {
+        let (named, asked) = noting(Some(Ipv4Addr::new(10, 0, 0, 2))).await;
+        let answer = DnsScriptAnswer::Servers(vec![named.addr]);
+        let (resolver, _) = scripted(&upstream.udp_url(), answer);
+        resolver.set_ipv6(ipv6);
+        let _ = resolver
+            .lookup("picked.test", version, Initiator::App)
+            .await;
+        let asked: Vec<String> = lock(&asked).iter().cloned().collect();
+        assert_eq!(asked, want, "{version:?} with ipv6 {ipv6}");
+    }
+}
+
+#[tokio::test]
+async fn a_script_s_servers_are_asked_for_both_families_at_once() {
+    let upstream = serve_udp(silent(), Duration::ZERO).await;
+    let (named, asked) = noting(None).await;
+    let answer = DnsScriptAnswer::Servers(vec![named.addr]);
+    let (resolver, _) = scripted(&upstream.udp_url(), answer);
+    let lookup = resolver.lookup("picked.test", IpVersion::Dual, Initiator::App);
+    // Short of the deadline of the first question, which nothing answers.
+    let both = tokio::time::timeout(Duration::from_secs(2), async {
+        while lock(&asked).len() < 2 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    });
+    tokio::select! {
+        _ = lookup => panic!("nothing answers the lookup"),
+        both = both => both.expect("the second family waited for the first"),
+    }
 }

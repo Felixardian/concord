@@ -411,6 +411,13 @@ where
         }
     }
 
+    /// Whether the peer's SETTINGS allow extended CONNECT; `None` until they arrive.
+    // Concord: a client sends no extended CONNECT to a server that does not allow one (RFC 9220 section 3).
+    pub fn peer_extended_connect(&self) -> Option<bool> {
+        let settings = self.inner.shared.received_settings()?;
+        Some(settings.enable_extended_connect())
+    }
+
     /// Initiate a graceful shutdown, accepting `max_push` potentially in-flight server pushes
     #[cfg_attr(feature = "tracing", instrument(skip_all, level = "trace"))]
     pub async fn shutdown(&mut self, _max_push: usize) -> Result<(), ConnectionError> {

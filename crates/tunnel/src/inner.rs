@@ -140,7 +140,7 @@ pub(crate) async fn associate_inner(
     {
         Ok(associated) => associated,
         Err(err) => {
-            attempt.failed(inner, &runtime.outbounds, &decision, &err);
+            attempt.failed(inner, &runtime.outbounds, &flow, &decision, &err);
             return Err(FailedDial::logged(&flow, decision, err).error);
         }
     };
@@ -153,9 +153,6 @@ pub(crate) async fn associate_inner(
         .table
         .register_under(record, own.closing)
         .ok_or_else(closed_while_dialing)?;
-    Ok(Arc::new(MeteredSession {
-        inner: session,
-        registration,
-        aimed: (own.target.clone(), sent),
-    }))
+    let aimed = (own.target.clone(), sent);
+    Ok(Arc::new(MeteredSession::new(session, registration, aimed)))
 }

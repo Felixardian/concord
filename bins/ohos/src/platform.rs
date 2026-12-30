@@ -1,10 +1,14 @@
 use std::ffi::c_void;
+use std::net::Ipv4Addr;
 use std::sync::Arc;
 
 use arc_swap::ArcSwapOption;
 use async_trait::async_trait;
 use concord_common::{FlowKey, ProcessInfo, RawSocket};
-use concord_platform::{FdPressure, Platform, Protection};
+use concord_ffi::{HostContext, Release};
+use concord_platform::{FdPressure, HostGateway, Platform, Protection};
+
+pub type Protect = unsafe extern "C" fn(context: *mut c_void, fd: i32) -> bool;
 
 /// The VPN extension's side as C callbacks, called with `context` from any core thread.
 #[repr(C)]
@@ -14,42 +18,32 @@ pub struct ConcordOhosHost {
     /// socket. The calling thread waits for the answer and the core cannot interrupt
     /// it, so a host that answers from another thread bounds that wait and returns `false` past it.
     /// Null when the VPN already excludes the app's sockets: each one then counts as protected.
-    pub protect: Option<unsafe extern "C" fn(context: *mut c_void, fd: i32) -> bool>,
+    pub protect: Option<Protect>,
     /// Runs with `context` once the core no longer holds this host.
-    pub release: Option<unsafe extern "C" fn(context: *mut c_void)>,
+    pub release: Option<Release>,
 }
 
-pub struct CHost(pub ConcordOhosHost);
-
-// SAFETY: `concord_set_platform_host` requires callbacks that may run on any thread.
-unsafe impl Send for CHost {}
-// SAFETY: as above; the struct is only read.
-unsafe impl Sync for CHost {}
-
-impl Drop for CHost {
-    fn drop(&mut self) {
-        if let Some(release) = self.0.release {
-            // SAFETY: the host handed `context` over with the callbacks; this is its last use.
-            unsafe { release(self.0.context) }
-        }
-    }
+pub struct CHost {
+    pub context: HostContext,
+    pub protect: Option<Protect>,
 }
 
 impl CHost {
     fn protect(&self, fd: i32) -> bool {
-        let Some(protect) = self.0.protect else {
+        let Some(protect) = self.protect else {
             return true;
         };
         // The host answers from its JS thread. On a runtime worker, the worker's other tasks move
         // to another thread for the wait.
         // SAFETY: a callback of the registered host, called with its own context.
-        tokio::task::block_in_place(|| unsafe { protect(self.0.context, fd) })
+        tokio::task::block_in_place(|| unsafe { protect(self.context.get(), fd) })
     }
 }
 
 pub struct OhosPlatform {
     host: ArcSwapOption<CHost>,
     pressure: FdPressure,
+    gateway: HostGateway,
 }
 
 impl OhosPlatform {
@@ -57,6 +51,7 @@ impl OhosPlatform {
         OhosPlatform {
             host: ArcSwapOption::empty(),
             pressure: FdPressure::new(),
+            gateway: HostGateway::default(),
         }
     }
 
@@ -83,6 +78,14 @@ impl Platform for OhosPlatform {
         None
     }
 
+    fn gateway(&self) -> Option<(Ipv4Addr, Ipv4Addr)> {
+        self.gateway.get()
+    }
+
+    fn set_gateway(&self, gateway: Option<Ipv4Addr>) {
+        self.gateway.set(gateway);
+    }
+
     fn fd_pressure(&self) -> bool {
         self.pressure.should_block()
     }
@@ -103,12 +106,10 @@ mod tests {
         fd != 9
     }
 
-    fn host(protect: Option<unsafe extern "C" fn(*mut c_void, i32) -> bool>) -> Arc<CHost> {
-        Arc::new(CHost(ConcordOhosHost {
-            context: std::ptr::null_mut(),
-            protect,
-            release: None,
-        }))
+    fn host(protect: Option<Protect>) -> Arc<CHost> {
+        // SAFETY: the callbacks of these tests do not read it.
+        let context = unsafe { HostContext::new(std::ptr::null_mut(), None) };
+        Arc::new(CHost { context, protect })
     }
 
     #[test]
@@ -157,11 +158,12 @@ mod tests {
             .unwrap();
         let held = gate.clone();
         let asked = runtime.spawn(async move {
-            CHost(ConcordOhosHost {
-                context: Arc::as_ptr(&held).cast_mut().cast(),
+            let context = Arc::as_ptr(&held).cast_mut().cast();
+            CHost {
+                // SAFETY: `held` outlives the host, and its fields are locked.
+                context: unsafe { HostContext::new(context, None) },
                 protect: Some(wait_for_the_gate),
-                release: None,
-            })
+            }
             .protect(7)
         });
         inside.recv_timeout(Duration::from_secs(10)).unwrap();

@@ -15,7 +15,7 @@ use std::time::Duration;
 
 use concord_common::{
     Address, BoxStream, FlowHandler, FlowKey, FlowMeta, IcmpAnswer, InboundInfo, InboundKind,
-    Network, Tasks, UdpFlow, UdpPayload, UdpReply,
+    Network, Tasks, UdpFlow, UdpPayload, UdpReply, UdpRound,
 };
 use tokio_util::sync::CancellationToken;
 
@@ -25,18 +25,7 @@ use crate::dns::{DnsHijack, DnsMatcher};
 pub use concord_netstack::Congestion;
 pub use stats::{StackStats, StatsSnapshot};
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Verdict {
-    Accept,
-    Reject,
-    Drop,
-}
-
 pub trait FlowSink: Send + Sync + 'static {
-    fn judge(&self, _flow: &FlowKey, _first: &[u8]) -> Verdict {
-        Verdict::Accept
-    }
-
     fn tcp(&self, flow: FlowKey, stream: BoxStream);
 
     fn redirected(&self, flow: FlowKey, stream: BoxStream) {
@@ -44,7 +33,7 @@ pub trait FlowSink: Send + Sync + 'static {
     }
 
     /// Called only inside [`udp_round`](Self::udp_round).
-    fn udp(&self, flow: FlowKey, payload: &[u8], reply: &Arc<dyn UdpReply>);
+    fn udp(&self, flow: FlowKey, payload: UdpPayload<'_>, reply: &Arc<dyn UdpReply>);
 
     /// An echo request, not called when ICMP forwarding is disabled. `true` means the sink
     /// calls `answer` once the destination has replied; otherwise the stack replies as if
@@ -55,8 +44,8 @@ pub trait FlowSink: Send + Sync + 'static {
 
     /// One receive round, so the sink can send that round's datagrams together; see
     /// [`FlowHandler::udp_round`].
-    fn udp_round(&self, round: &mut dyn FnMut()) {
-        round();
+    fn udp_round(&self, round: &mut dyn UdpRound) {
+        while round.read() {}
     }
 }
 
@@ -106,7 +95,7 @@ impl FlowSink for HandlerSink {
         self.handler.handle_tcp(meta, stream);
     }
 
-    fn udp(&self, flow: FlowKey, payload: &[u8], reply: &Arc<dyn UdpReply>) {
+    fn udp(&self, flow: FlowKey, payload: UdpPayload<'_>, reply: &Arc<dyn UdpReply>) {
         let flow = UdpFlow {
             inbound: &self.inbound,
             src: flow.src,
@@ -114,8 +103,7 @@ impl FlowSink for HandlerSink {
             dst: Address::Socket(flow.dst),
             dscp: 0,
         };
-        self.handler
-            .handle_udp(flow, UdpPayload::Borrowed(payload), reply);
+        self.handler.handle_udp(flow, payload, reply);
     }
 
     fn icmp(&self, dst: IpAddr, message: &[u8], answer: IcmpAnswer) -> bool {
@@ -123,7 +111,7 @@ impl FlowSink for HandlerSink {
         self.handler.handle_icmp(dst, message, answer)
     }
 
-    fn udp_round(&self, round: &mut dyn FnMut()) {
+    fn udp_round(&self, round: &mut dyn UdpRound) {
         let _owner = self.tasks.enter();
         self.handler.udp_round(round);
     }
@@ -181,6 +169,16 @@ pub(crate) fn prepare<D: Device>(
         }
         Ok(())
     }))
+}
+
+/// Runs a stack over a device that is no interface of the system, until `stop` or its end.
+pub fn serve_device<D: Device>(
+    options: StackOptions,
+    dev: D,
+    sink: Arc<dyn FlowSink>,
+    stop: CancellationToken,
+) -> io::Result<impl Future<Output = io::Result<()>> + Send> {
+    prepare(options, dev, sink, stop).map(|(run, _ready)| run)
 }
 
 pub(crate) fn flow_key(

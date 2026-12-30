@@ -32,8 +32,6 @@ rules:
   - MATCH,DIRECT
 ";
 
-const TEMPLATES: [&str; 3] = ["rule-anchor", "proxy-provider-anchor", "cn-dns"];
-
 struct NoEvents;
 
 impl EventSink for NoEvents {
@@ -42,10 +40,6 @@ impl EventSink for NoEvents {
     }
 
     fn publish(&self, _event: CoreEvent) {}
-}
-
-fn names_a_template(text: &str) -> bool {
-    TEMPLATES.iter().any(|template| text.contains(template))
 }
 
 async fn applied(engine: &Arc<Engine>, source: ProfileSource) -> Vec<String> {
@@ -75,10 +69,6 @@ async fn template_keys_warn_of_nothing_on_any_way_in() {
         .await
         .unwrap();
     assert!(checked.is_empty(), "-t warns: {checked:?}");
-
-    let base = concord_config::profile_base(PROFILE.as_bytes(), None).unwrap();
-    let inspected = base.config.to_string();
-    assert!(!names_a_template(&inspected), "{inspected}");
 
     let engine = Engine::new(EngineConfig {
         sink: Arc::new(NoEvents),

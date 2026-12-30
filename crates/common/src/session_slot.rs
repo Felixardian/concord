@@ -1,3 +1,4 @@
+use std::any::Any;
 use std::future::Future;
 use std::io;
 use std::sync::{Arc, Mutex};
@@ -7,13 +8,15 @@ use futures_util::future::BoxFuture;
 use tokio::sync::watch;
 
 use crate::dial::{bounded, inherit};
+use crate::idle::{IdlePool, IdleSet};
 use crate::resets::{Resets, Ticket, overtaken};
 use crate::sync::lock;
-use crate::{DialCx, Initiator, Tasks, shared};
+use crate::{DialCx, IdleConnections, Initiator, Tasks, shared};
 
 type Outcome<T> = Option<Result<Arc<T>, Arc<io::Error>>>;
 
 /// A node's one shared connection. A barred dial never reads or fills it.
+/// Its users hold the `Arc`, and dropping the last one has to close it.
 pub struct SessionSlot<T> {
     held: Arc<Mutex<Held<T>>>,
     dialing: tokio::sync::Mutex<()>,
@@ -21,7 +24,8 @@ pub struct SessionSlot<T> {
 
 struct Held<T> {
     resets: Resets,
-    conn: Option<Arc<T>>,
+    /// One at most.
+    conn: IdleSet<T>,
     detached: Option<watch::Receiver<Outcome<T>>>,
 }
 
@@ -30,7 +34,7 @@ impl<T> Default for SessionSlot<T> {
         SessionSlot {
             held: Arc::new(Mutex::new(Held {
                 resets: Resets::default(),
-                conn: None,
+                conn: IdleSet::default(),
                 detached: None,
             })),
             dialing: tokio::sync::Mutex::default(),
@@ -40,7 +44,17 @@ impl<T> Default for SessionSlot<T> {
 
 impl<T> Held<T> {
     fn usable(&self, usable: impl Fn(&T) -> bool) -> Option<Arc<T>> {
-        self.conn.as_ref().filter(|conn| usable(conn)).cloned()
+        self.conn.iter().find(|conn| usable(conn))
+    }
+
+    fn hold(&mut self, conn: &Arc<T>) -> Option<Arc<T>> {
+        let replaced = self.take();
+        self.conn.push(conn);
+        replaced
+    }
+
+    fn take(&mut self) -> Option<Arc<T>> {
+        self.conn.take().pop()
     }
 }
 
@@ -53,7 +67,7 @@ fn adopt<T>(
 ) -> io::Result<Arc<T>> {
     let replaced = {
         let mut held = lock(held);
-        ticket.current().then(|| held.conn.replace(conn.clone()))
+        ticket.current().then(|| held.hold(&conn))
     };
     if replaced.is_none() {
         discard(conn);
@@ -65,6 +79,10 @@ fn adopt<T>(
 impl<T> SessionSlot<T> {
     pub fn get(&self, usable: impl Fn(&T) -> bool) -> Option<Arc<T>> {
         lock(&self.held).usable(usable)
+    }
+
+    pub fn ticket(&self) -> Ticket {
+        lock(&self.held).resets.ticket()
     }
 
     /// The held connection if `usable` says it still is, or the one `establish` makes. One dial
@@ -104,7 +122,7 @@ impl<T> SessionSlot<T> {
             }
             // Emptied before the dial: a pool resets a slot that holds a dead connection, which
             // would end the dial.
-            (held.resets.ticket(), held.conn.take())
+            (held.resets.ticket(), held.take())
         };
         drop(unusable);
         let conn = ticket.dial(establish).await?;
@@ -173,14 +191,32 @@ impl<T> SessionSlot<T> {
         let mut held = lock(&self.held);
         held.resets.bump();
         held.detached = None;
-        held.conn.take()
+        held.take()
     }
 
     pub fn forget(&self, conn: &Arc<T>) {
-        let mut held = lock(&self.held);
-        let forgotten = held.conn.take_if(|kept| Arc::ptr_eq(kept, conn));
-        drop(held);
+        let forgotten = lock(&self.held)
+            .conn
+            .retain(|held| !Arc::ptr_eq(held, conn));
         drop(forgotten);
+    }
+}
+
+impl<T: Send + Sync + 'static> IdleConnections for SessionSlot<T> {
+    fn keep(&self, keep: bool) {
+        self.held.keep(keep);
+    }
+
+    fn hold(&self) -> Option<Arc<dyn Any + Send + Sync>> {
+        self.held.hold()
+    }
+}
+
+impl<T: Send + Sync + 'static> IdlePool for Held<T> {
+    type Conn = T;
+
+    fn idle(&mut self) -> &mut IdleSet<T> {
+        &mut self.conn
     }
 }
 

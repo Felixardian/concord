@@ -350,7 +350,7 @@ fn route(text: &str) -> Option<String> {
         return value.parse::<IpNetwork>().ok().map(|_| value.to_string());
     }
     let address: IpAddr = value.parse().ok()?;
-    let bits = if address.is_ipv4() { 32 } else { 128 };
+    let bits = concord_common::cidr::width(address);
     Some(format!("{value}/{bits}"))
 }
 

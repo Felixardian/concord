@@ -4,7 +4,7 @@ use std::os::windows::io::BorrowedHandle;
 use std::os::windows::io::{AsRawHandle, OwnedHandle};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, RwLock};
-use std::{io, ptr};
+use std::{io::{self, IoSlice}, ptr};
 use windows_sys::core::GUID;
 use windows_sys::Win32::Foundation::{
     GetLastError, ERROR_BUFFER_OVERFLOW, ERROR_HANDLE_EOF, ERROR_INVALID_DATA, ERROR_NO_MORE_ITEMS,
@@ -185,10 +185,11 @@ impl WinTunAdapter {
         }
         Err(io::Error::other("The interface has been disabled"))
     }
-    fn try_send(&self, buf: &[u8]) -> io::Result<usize> {
+    // Concord: one packet in parts, gathered in the ring.
+    fn try_send_vectored(&self, bufs: &[IoSlice<'_>]) -> io::Result<usize> {
         let guard = self.session.read().unwrap();
         if let Some(session) = guard.as_ref() {
-            return session.try_send(buf);
+            return session.try_send_vectored(bufs);
         }
         Err(io::Error::other("The interface has been disabled"))
     }
@@ -285,19 +286,25 @@ impl WinTunSession {
         }
     }
     fn try_send(&self, buf: &[u8]) -> io::Result<usize> {
-        if buf.len() > u32::MAX as usize {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                format!(
-                    "Buffer too large: {} bytes exceeds maximum size of {} bytes",
-                    buf.len(),
-                    u32::MAX
-                ),
-            ));
-        }
+        self.try_send_vectored(&[IoSlice::new(buf)])
+    }
+    // Concord: `try_send` for a packet in parts.
+    fn try_send_vectored(&self, bufs: &[IoSlice<'_>]) -> io::Result<usize> {
+        // WINTUN_MAX_IP_PACKET_SIZE
+        const MAX_PACKET: usize = 0xFFFF;
+        let len = bufs
+            .iter()
+            .try_fold(0usize, |len, buf| len.checked_add(buf.len()))
+            .filter(|len| *len <= MAX_PACKET)
+            .ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("Packet larger than {MAX_PACKET} bytes"),
+                )
+            })?;
         let win_tun = &self.win_tun;
         let handle = self.handle;
-        let bytes_ptr = unsafe { win_tun.WintunAllocateSendPacket(handle, buf.len() as u32) };
+        let bytes_ptr = unsafe { win_tun.WintunAllocateSendPacket(handle, len as u32) };
         if bytes_ptr.is_null() {
             match unsafe { GetLastError() } {
                 ERROR_HANDLE_EOF => Err(std::io::Error::from(io::ErrorKind::WriteZero)),
@@ -306,9 +313,13 @@ impl WinTunSession {
                 e => Err(io::Error::from_raw_os_error(e as i32)),
             }
         } else {
-            unsafe { ptr::copy_nonoverlapping(buf.as_ptr(), bytes_ptr, buf.len()) };
+            let mut at = 0;
+            for buf in bufs {
+                unsafe { ptr::copy_nonoverlapping(buf.as_ptr(), bytes_ptr.add(at), buf.len()) };
+                at += buf.len();
+            }
             unsafe { win_tun.WintunSendPacket(handle, bytes_ptr) };
-            Ok(buf.len())
+            Ok(len)
         }
     }
     fn try_recv(&self, buf: &mut [u8]) -> io::Result<usize> {
@@ -596,7 +607,11 @@ impl TunDevice {
     }
     #[inline]
     pub fn try_send(&self, buf: &[u8]) -> io::Result<usize> {
-        self.win_tun_adapter.try_send(buf)
+        self.try_send_vectored(&[IoSlice::new(buf)])
+    }
+    // Concord: `try_send` for a packet in parts.
+    pub(crate) fn try_send_vectored(&self, bufs: &[IoSlice<'_>]) -> io::Result<usize> {
+        self.win_tun_adapter.try_send_vectored(bufs)
     }
     #[inline]
     pub fn try_recv(&self, buf: &mut [u8]) -> io::Result<usize> {

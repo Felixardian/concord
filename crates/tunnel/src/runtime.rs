@@ -1,5 +1,5 @@
-use std::collections::HashMap;
 use std::io;
+use std::net::{IpAddr, SocketAddr};
 use std::num::NonZeroUsize;
 use std::pin::pin;
 use std::sync::atomic::{AtomicU8, Ordering};
@@ -8,28 +8,27 @@ use std::time::{Duration, Instant};
 
 use arc_swap::{ArcSwap, ArcSwapOption};
 use concord_common::dns_relay::DnsHijack;
-use concord_common::mesh::MeshClaims;
-use concord_common::packet::PacketSession;
+use concord_common::mesh::{MeshClaims, TAILSCALE};
 use concord_common::scripts::ScriptHooks;
 use concord_common::{
     Address, Answer, BoxStream, DialEnv, FindProcessMode, FlowHandler, FlowKey, FlowMeta,
-    HostResolver, InboundKind, Initiator, IpVersion, LookupIps, NetworkIdentity, ProcessInfo,
-    Tasks, TunnelMode, UdpFlow, UdpPayload, UdpReply,
+    HostResolver, InboundInfo, InboundKind, Initiator, IpVersion, LookupIps, Network,
+    NetworkIdentity, ProcessInfo, Tasks, TunnelMode, UdpFlow, UdpPayload, UdpReply, UdpRound,
 };
-use concord_dns::Resolver;
+use concord_dns::{LruCache, Resolver};
 use concord_group::{Outbounds, Touch};
 use concord_net::LoopbackGuard;
 use concord_platform::Platform;
-use concord_rules::RouteProgram;
 use concord_rules::geo::GeoStore;
+use concord_rules::{Need, RouteProgram};
 use tokio::sync::Notify;
 use tokio_util::sync::CancellationToken;
 
 use crate::dns_upstream::DnsUpstreams;
-use crate::flow::{FlowState, MeshUse};
+use crate::flow::{FlowState, MeshUse, pre_handle};
 use crate::inner;
 use crate::intercept::{ConnInterceptor, UpstreamDialer};
-use crate::route::route;
+use crate::route::{MatchedRule, matched_rule, route};
 use crate::sniff::Dispatcher;
 use crate::table::ConnTable;
 use crate::tcp;
@@ -64,6 +63,7 @@ pub struct Runtime {
     live: ArcSwap<LiveOptions>,
     pub(crate) owner_cache: OwnerCache,
     refuse_all: bool,
+    pinned: Box<[Box<str>]>,
 }
 
 pub struct Parts {
@@ -81,6 +81,8 @@ pub struct Parts {
     pub live: LiveOptions,
     /// Whether every flow but the core's own is refused.
     pub refuse_all: bool,
+    /// The policies the config sends something through whatever the mode.
+    pub pinned: Box<[Box<str>]>,
 }
 
 impl Runtime {
@@ -107,6 +109,7 @@ impl Runtime {
             live: ArcSwap::from_pointee(parts.live),
             owner_cache: OwnerCache::default(),
             refuse_all: parts.refuse_all,
+            pinned: parts.pinned,
         }
     }
 
@@ -116,6 +119,19 @@ impl Runtime {
         self.network
             .load_full()
             .or_else(|| self.platform.network_identity().map(Arc::new))
+    }
+
+    /// Has the nodes traffic can take now keep their idle connections, and no other node.
+    pub fn keep_referenced(&self) {
+        let (ruled, fixed) = match self.live().mode {
+            TunnelMode::Rule => (Some(self.program.targets()), None),
+            TunnelMode::Global => (None, Some("GLOBAL")),
+            TunnelMode::Direct => (None, Some("DIRECT")),
+        };
+        let pinned = self.pinned.iter().map(|name| &**name);
+        let mesh = self.mesh.as_ref().map(|_| TAILSCALE);
+        let names = pinned.chain(ruled.into_iter().flatten());
+        self.outbounds.refer_to(names.chain(fixed).chain(mesh));
     }
 
     /// The core's own flows stay open: what the next config downloads goes through this one.
@@ -195,65 +211,31 @@ impl Runtime {
 const OWNER_CACHE_CAPACITY: usize = 256;
 const OWNER_LIFETIME: Duration = Duration::from_millis(200);
 
-struct Owned {
-    owner: Option<Arc<ProcessInfo>>,
-    added: Instant,
-    used: u64,
-}
+type Owned = (Option<Arc<ProcessInfo>>, Instant);
 
 /// sing-box's process cache: answers, misses included, keyed by the flow and kept briefly, so
 /// a burst of flows from one socket costs one platform lookup.
-#[derive(Default)]
-pub(crate) struct OwnerCache {
-    entries: Mutex<OwnerEntries>,
-}
+pub(crate) struct OwnerCache(Mutex<LruCache<FlowKey, Owned>>);
 
-#[derive(Default)]
-struct OwnerEntries {
-    map: HashMap<FlowKey, Owned>,
-    clock: u64,
+impl Default for OwnerCache {
+    fn default() -> Self {
+        OwnerCache(Mutex::new(LruCache::new(OWNER_CACHE_CAPACITY)))
+    }
 }
 
 impl OwnerCache {
     pub fn get(&self, key: &FlowKey, now: Instant) -> Option<Option<Arc<ProcessInfo>>> {
-        let mut entries = concord_common::sync::lock(&self.entries);
-        entries.clock += 1;
-        let clock = entries.clock;
-        let entry = entries.map.get_mut(key)?;
-        if now.duration_since(entry.added) >= OWNER_LIFETIME {
-            entries.map.remove(key);
+        let mut entries = concord_common::sync::lock(&self.0);
+        let (owner, added) = entries.get(key)?.clone();
+        if now.duration_since(added) >= OWNER_LIFETIME {
+            entries.remove(key);
             return None;
         }
-        entry.used = clock;
-        Some(entry.owner.clone())
+        Some(owner)
     }
 
     pub fn put(&self, key: FlowKey, owner: Option<Arc<ProcessInfo>>, now: Instant) {
-        let mut entries = concord_common::sync::lock(&self.entries);
-        if entries.map.len() >= OWNER_CACHE_CAPACITY && !entries.map.contains_key(&key) {
-            entries
-                .map
-                .retain(|_, entry| now.duration_since(entry.added) < OWNER_LIFETIME);
-            if entries.map.len() >= OWNER_CACHE_CAPACITY
-                && let Some(oldest) = entries
-                    .map
-                    .iter()
-                    .min_by_key(|(_, entry)| entry.used)
-                    .map(|(key, _)| *key)
-            {
-                entries.map.remove(&oldest);
-            }
-        }
-        entries.clock += 1;
-        let used = entries.clock;
-        entries.map.insert(
-            key,
-            Owned {
-                owner,
-                added: now,
-                used,
-            },
-        );
+        concord_common::sync::lock(&self.0).insert(key, (owner, now));
     }
 }
 
@@ -280,6 +262,15 @@ pub enum TunnelStatus {
     Suspended = 0,
     Inner = 1,
     Running = 2,
+}
+
+#[derive(Debug)]
+pub struct RouteMatch {
+    pub mode: TunnelMode,
+    pub rule: Option<MatchedRule>,
+    pub chains: Box<[Arc<str>]>,
+    pub ip: Option<IpAddr>,
+    pub undecided: Vec<(MatchedRule, Vec<Need>)>,
 }
 
 /// `ArcSwap` holds thin pointers only.
@@ -482,14 +473,32 @@ impl Tunnel {
         decision.reuse_key(&runtime, &flow)
     }
 
-    pub async fn associate_inner(
-        &self,
-        target: &Address,
-        proxy: Option<&str>,
-    ) -> io::Result<Arc<dyn PacketSession>> {
-        let (runtime, closing) = self.inner.enter_own()?;
-        let own = Self::own(&runtime, &closing, target, proxy);
-        inner::associate_inner(&self.inner, &runtime, own).await
+    /// The route a client's connection to `target` would take now, which is neither dialled nor
+    /// counted. The rules' lookup is a connection's own and may dial a DNS upstream.
+    pub async fn match_route(&self, target: Address, network: Network) -> io::Result<RouteMatch> {
+        let (runtime, _) = self.inner.enter_own()?;
+        let live = runtime.live();
+        let mut flow = FlowState::new(FlowMeta {
+            dscp: 0,
+            network,
+            inbound: InboundInfo::new(InboundKind::Socks5),
+            src: SocketAddr::from(([0, 0, 0, 0], 0)),
+            dst: target,
+        });
+        flow.trial = Some(Box::default());
+        pre_handle(&mut flow, &runtime.dns).map_err(concord_common::io_error)?;
+        let decision = route(&mut flow, &runtime, &live, Touch::Peek).await?;
+        let undecided = flow.trial.take().unwrap_or_default();
+        Ok(RouteMatch {
+            mode: live.mode,
+            ip: decision.claimed_ip().or(flow.dst_ip),
+            rule: decision.rule,
+            chains: decision.chain,
+            undecided: undecided
+                .into_iter()
+                .map(|left| (matched_rule(&runtime.program, left.rule), left.needs))
+                .collect(),
+        })
     }
 
     fn own<'a>(
@@ -521,8 +530,14 @@ impl FlowHandler for Tunnel {
         self.inner.tasks.spawn_to_end(task);
     }
 
-    fn handle_tcp_answering(&self, meta: FlowMeta, stream: BoxStream, answer: Box<dyn Answer>) {
-        let task = tcp::handle(self.inner.clone(), meta, stream, None, Some(answer));
+    fn handle_tcp_answering(
+        &self,
+        meta: FlowMeta,
+        stream: BoxStream,
+        answer: Box<dyn Answer>,
+        scope: CancellationToken,
+    ) {
+        let task = tcp::handle(self.inner.clone(), meta, stream, Some(scope), Some(answer));
         self.inner.tasks.spawn_to_end(task);
     }
 
@@ -530,9 +545,12 @@ impl FlowHandler for Tunnel {
         crate::udp::handle(&self.inner, flow, payload, reply);
     }
 
-    fn udp_round(&self, round: &mut dyn FnMut()) {
-        let _round = crate::udp::BatchRound::begin(&self.inner);
-        round();
+    fn udp_round(&self, round: &mut dyn UdpRound) {
+        let batch = crate::udp::BatchRound::begin(&self.inner);
+        while round.read() {
+            batch.flush(round.buffer());
+        }
+        batch.finish(round.buffer());
     }
 
     fn open_udp_assoc(&self) -> Option<Arc<dyn concord_common::UdpAssoc>> {

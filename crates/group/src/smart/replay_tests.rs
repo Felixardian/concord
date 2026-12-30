@@ -10,7 +10,7 @@ use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use super::flow::FlowRef;
-use super::tests::{base, names, settings};
+use super::tests::{SALT, base, names, settings};
 use super::*;
 use crate::TestUrl;
 use crate::group::Members;
@@ -22,7 +22,7 @@ const CLIENT_PATIENCE: u64 = 10_000;
 const ATTEMPTS: usize = 5;
 const PROBE_EVERY: u64 = 300_000;
 const HOUR: u64 = 3_600_000;
-/// Off the hour, when a site's latency history starts over.
+/// Off the hour, when a site unused for that long only knows where to start.
 const DEGRADED: u64 = HOUR + HOUR / 2;
 
 fn mix(mut x: u64) -> u64 {
@@ -53,6 +53,7 @@ enum Dial {
 enum Reply {
     After(u64),
     Reset(u64),
+    Silent,
 }
 
 /// What one attempt through `node` to `site` at `t` would meet. `u` and `v` are the attempt's own draws.
@@ -61,6 +62,8 @@ struct At {
     node: usize,
     site: u64,
     t: u64,
+    /// Which of two networks the device is on.
+    net: u64,
     u: f64,
     v: f64,
 }
@@ -72,12 +75,19 @@ struct Scenario {
     /// The site of a connection, from its uniform draws.
     site: fn(f64, f64, u64) -> u64,
     udp_share: f64,
-    probe: fn(node: usize, t: u64, u: f64) -> Option<u16>,
+    probe: fn(node: usize, t: u64, u: f64, net: u64) -> Option<u16>,
     dial: fn(At) -> Dial,
     reply: fn(At) -> Reply,
     udp: fn(At) -> Dial,
+    udp_reply: fn(At) -> Reply,
     /// The local network is down: nothing corroborates a failure.
     outage: fn(t: u64) -> bool,
+    /// How often the device moves to the other of its two networks.
+    moves: Option<u64>,
+    /// How often the core starts anew, with what it filed.
+    restarts: Option<u64>,
+    /// Eight connections at once this often.
+    bursts: Option<u64>,
 }
 
 /// Mostly revisits of 200 sites, skewed to the first of them, with one connection in five to a site never
@@ -125,11 +135,15 @@ fn scenario(name: &'static str) -> Scenario {
         hours: 6,
         site: browsing,
         udp_share: 0.0,
-        probe: |node, _, _| Some(two(node, 40, 75) as u16),
+        probe: |node, _, _, _| Some(two(node, 40, 75) as u16),
         dial: |at| steady(at, 45, 75),
         reply: plain_reply,
         udp: udp_ok,
+        udp_reply: plain_reply,
         outage: up,
+        moves: None,
+        restarts: None,
+        bursts: None,
     }
 }
 
@@ -147,7 +161,7 @@ fn scenarios() -> Vec<Scenario> {
                 steady(at, 50, 75)
             }
         },
-        ..scenario("S1 间歇尾延 20%")
+        ..scenario("S1 slow tail on 20%")
     });
     all.push(Scenario {
         dial: |at| {
@@ -157,15 +171,15 @@ fn scenarios() -> Vec<Scenario> {
                 steady(at, 50, 75)
             }
         },
-        ..scenario("S1c 间歇尾延 20%，低于重拨预算")
+        ..scenario("S1c slow tail on 20%, under the redial budget")
     });
     all.push(Scenario {
-        probe: |node, _, _| Some(two(node, 40, 55) as u16),
+        probe: |node, _, _, _| Some(two(node, 40, 55) as u16),
         dial: |at| steady(at, 110, 60),
-        ..scenario("S2 温和虚快 2.75R")
+        ..scenario("S2 tests 2.75 times too fast")
     });
     all.push(Scenario {
-        probe: |node, _, _| Some(two(node, 30, 80) as u16),
+        probe: |node, _, _, _| Some(two(node, 30, 80) as u16),
         dial: |at| {
             if far_site(at.site) {
                 steady(at, 450, 120)
@@ -173,11 +187,11 @@ fn scenarios() -> Vec<Scenario> {
                 steady(at, 50, 80)
             }
         },
-        ..scenario("S3 初始站点错配")
+        ..scenario("S3 first site misleads")
     });
     all.push(Scenario {
         nodes: 20,
-        probe: |node, _, _| {
+        probe: |node, _, _, _| {
             Some(if node < 2 {
                 40 + node as u16 * 5
             } else {
@@ -193,10 +207,10 @@ fn scenarios() -> Vec<Scenario> {
             };
             Dial::After(jitter(ms, at.u))
         },
-        ..scenario("S4 前二同劣化")
+        ..scenario("S4 the first two degrade together")
     });
     all.push(Scenario {
-        probe: |node, t, u| {
+        probe: |node, t, u, _| {
             if node == 0 && (2 * HOUR..5 * HOUR).contains(&t) {
                 (u >= 0.12).then_some(260)
             } else {
@@ -215,17 +229,17 @@ fn scenarios() -> Vec<Scenario> {
             }
         },
         hours: 8,
-        ..scenario("S5 晚高峰")
+        ..scenario("S5 evening peak")
     });
     all.push(Scenario {
         nodes: 3,
         site: long_tail,
-        probe: |node, _, _| Some(50 + node as u16 * 10),
+        probe: |node, _, _, _| Some(50 + node as u16 * 10),
         dial: |at| Dial::After(jitter(55 + at.node as u64 * 10, at.u)),
-        ..scenario("S6 长尾 8000 站")
+        ..scenario("S6 long tail of 8000 sites")
     });
     all.push(Scenario {
-        probe: |node, _, _| Some(two(node, 60, 110) as u16),
+        probe: |node, _, _, _| Some(two(node, 60, 110) as u16),
         dial: |at| steady(at, 5, 10),
         reply: |at| {
             let ms = match at.node {
@@ -235,13 +249,13 @@ fn scenarios() -> Vec<Scenario> {
             };
             Reply::After(jitter(ms, at.v))
         },
-        ..scenario("S7 懒握手出口劣化")
+        ..scenario("S7 lazy handshake, exit degrades")
     });
     all.push(Scenario {
-        probe: |node, _, _| Some(two(node, 60, 110) as u16),
+        probe: |node, _, _, _| Some(two(node, 60, 110) as u16),
         dial: |at| steady(at, 5, 10),
         reply: |at| Reply::After(jitter(two(at.node, 700, 110), at.v)),
-        ..scenario("S7b 懒握手出口自始慢")
+        ..scenario("S7b lazy handshake, exit slow from the start")
     });
     all.push(Scenario {
         reply: |at| {
@@ -251,7 +265,7 @@ fn scenarios() -> Vec<Scenario> {
                 plain_reply(at)
             }
         },
-        ..scenario("S8 首响前断连 30%")
+        ..scenario("S8 30% cut before the first reply")
     });
     all.push(Scenario {
         udp_share: 0.4,
@@ -262,7 +276,7 @@ fn scenarios() -> Vec<Scenario> {
                 udp_ok(at)
             }
         },
-        ..scenario("S9 UDP 关联失败")
+        ..scenario("S9 UDP association fails")
     });
     all.push(Scenario {
         dial: |at| {
@@ -272,24 +286,24 @@ fn scenarios() -> Vec<Scenario> {
                 steady(at, 45, 75)
             }
         },
-        ..scenario("S10a 每小时单次尖峰")
+        ..scenario("S10a one spike an hour")
     });
     all.push(Scenario {
         dial: |at| {
             let drift = if at.t >= HOUR { 2 } else { 1 };
             steady(at, 45 * drift, 75 * drift)
         },
-        ..scenario("S10b 全网 2 倍漂移")
+        ..scenario("S10b everything drifts to twice as slow")
     });
     all.push(Scenario {
         dial: |at| {
             let base = if far_site(at.site) { 300 } else { 0 };
             steady(at, base + 45, base + 75)
         },
-        ..scenario("S10c 30% 远站，各节点同远")
+        ..scenario("S10c 30% far sites, as far from every node")
     });
     all.push(Scenario {
-        probe: |node, t, _| {
+        probe: |node, t, _, _| {
             (!(2 * HOUR..2 * HOUR + 120_000).contains(&t)).then_some(two(node, 40, 75) as u16)
         },
         dial: |at| {
@@ -300,20 +314,20 @@ fn scenarios() -> Vec<Scenario> {
             }
         },
         outage: |t| (2 * HOUR..2 * HOUR + 120_000).contains(&t),
-        ..scenario("S10d 本地断网 2 分钟")
+        ..scenario("S10d local network down for 2 minutes")
     });
     all.push(Scenario {
-        probe: |node, _, u| {
+        probe: |node, _, u, _| {
             if node == 0 && u < 0.1 {
                 Some(900)
             } else {
                 Some(two(node, 40, 75) as u16)
             }
         },
-        ..scenario("S10e 探测 10% 尖峰、实拨稳")
+        ..scenario("S10e 10% of tests spike, dials are steady")
     });
     all.push(Scenario {
-        probe: |node, _, u| {
+        probe: |node, _, u, _| {
             if node == 0 && u < 0.3 {
                 Some(800)
             } else {
@@ -327,22 +341,22 @@ fn scenarios() -> Vec<Scenario> {
                 steady(at, 45, 75)
             }
         },
-        ..scenario("S1b 探测与实拨同有 30% 尾")
+        ..scenario("S1b tests and dials share a 30% tail")
     });
     all.push(Scenario {
         reply: |at| {
             let far = if far_site(at.site) { 400 } else { 0 };
             Reply::After(jitter(60 + far + if at.v > 0.93 { 500 } else { 0 }, at.u))
         },
-        ..scenario("S10f 远站首响、偶发源站慢")
+        ..scenario("S10f far first replies, origin slow at times")
     });
     all.push(Scenario {
-        probe: |node, _, _| Some(two(node, 20, 60) as u16),
+        probe: |node, _, _, _| Some(two(node, 20, 60) as u16),
         dial: |at| steady(at, 600, 60),
-        ..scenario("T1 探测虚快")
+        ..scenario("T1 tests too fast")
     });
     all.push(Scenario {
-        probe: |node, _, _| Some(two(node, 20, 60) as u16),
+        probe: |node, _, _, _| Some(two(node, 20, 60) as u16),
         dial: |at| steady(at, 25, 60),
         reply: |at| {
             let ms = match (at.node, at.site < 10 && at.t >= DEGRADED) {
@@ -352,7 +366,7 @@ fn scenarios() -> Vec<Scenario> {
             };
             Reply::After(jitter(ms, at.v))
         },
-        ..scenario("T2 部分站点持续慢")
+        ..scenario("T2 some sites stay slow")
     });
     all.push(Scenario {
         dial: |at| {
@@ -362,10 +376,10 @@ fn scenarios() -> Vec<Scenario> {
                 steady(at, 45, 75)
             }
         },
-        ..scenario("T4 剔除与恢复")
+        ..scenario("T4 removed and back")
     });
     all.push(Scenario {
-        probe: |node, t, _| {
+        probe: |node, t, _, _| {
             (!(2 * HOUR..2 * HOUR + 600_000).contains(&t)).then_some(two(node, 40, 75) as u16)
         },
         dial: |at| {
@@ -376,20 +390,233 @@ fn scenarios() -> Vec<Scenario> {
             }
         },
         outage: |t| (2 * HOUR..2 * HOUR + 600_000).contains(&t),
-        ..scenario("T6 全部差 10 分钟")
+        ..scenario("T6 all bad for 10 minutes")
     });
+    all.extend(learned_worlds());
+    all.extend(slow_links());
+    all.extend(silent_members());
     all
+}
+
+fn learned_worlds() -> Vec<Scenario> {
+    vec![
+        Scenario {
+            probe: |node, _, _, _| Some(two(node, 40, 55) as u16),
+            dial: |at| steady(at, 120, 60),
+            reply: |at| Reply::After(jitter(two(at.node, 120, 60), at.v)),
+            ..scenario("N1 always twice as slow")
+        },
+        Scenario {
+            probe: |node, _, _, _| Some(two(node, 40, 60) as u16),
+            dial: |at| steady(at, if far_site(at.site) { 130 } else { 50 }, 65),
+            reply: |at| {
+                let slow = at.node == 0 && far_site(at.site);
+                Reply::After(jitter(if slow { 130 } else { 65 }, at.v))
+            },
+            ..scenario("N2 30% of sites always twice as slow")
+        },
+        Scenario {
+            moves: Some(HOUR / 2),
+            probe: |node, _, _, net| {
+                Some(if net == 0 {
+                    two(node, 30, 80)
+                } else {
+                    two(node, 80, 30)
+                } as u16)
+            },
+            dial: |at| {
+                let near = at.node as u64 == at.net;
+                let ms = match (near, far_site(at.site + at.net * 7919)) {
+                    (true, true) => 450,
+                    (true, false) => 50,
+                    (false, true) => 120,
+                    (false, false) => 80,
+                };
+                Dial::After(jitter(ms, at.u))
+            },
+            ..scenario("N3 two networks, switched every half hour")
+        },
+        Scenario {
+            restarts: Some(HOUR),
+            probe: |node, _, _, _| Some(two(node, 30, 80) as u16),
+            dial: |at| {
+                if far_site(at.site) {
+                    steady(at, 450, 120)
+                } else {
+                    steady(at, 50, 80)
+                }
+            },
+            ..scenario("N4 restarted every hour")
+        },
+        Scenario {
+            udp_share: 0.4,
+            udp_reply: |at| {
+                if at.node == 0 {
+                    Reply::Silent
+                } else {
+                    plain_reply(at)
+                }
+            },
+            ..scenario("N5 HTTP/3 dropped")
+        },
+        Scenario {
+            udp_share: 0.4,
+            udp_reply: |at| Reply::After(jitter(two(at.node, 600, 80), at.v)),
+            ..scenario("N5b HTTP/3 slow")
+        },
+        Scenario {
+            nodes: 8,
+            probe: |node, _, _, _| Some(40 + node as u16 * 8),
+            dial: |at| Dial::After(jitter((40 + at.node as u64 * 8) * 3, at.u)),
+            reply: |at| Reply::After(jitter((40 + at.node as u64 * 8) * 2, at.v)),
+            ..scenario("N8 unified delay, dials take 5 times the test")
+        },
+    ]
+}
+
+fn slow_links() -> Vec<Scenario> {
+    fn near(at: At) -> u64 {
+        jitter(45 + at.node as u64 * 12, at.u)
+    }
+    fn probe(node: usize, _: u64, _: f64, _: u64) -> Option<u16> {
+        Some(40 + node as u16 * 12)
+    }
+    fn waking(at: At, slower: u64, lasts: u64) -> Dial {
+        let asleep = at.t % 600_000 < lasts;
+        Dial::After(near(at) + if asleep { slower } else { 0 })
+    }
+    /// Until `lasts` a member either refuses at once or answers only then.
+    fn mixed(at: At, lasts: u64, refuses: bool) -> Dial {
+        match lasts.checked_sub(at.t % 600_000) {
+            Some(0) | None => Dial::After(near(at)),
+            Some(_) if refuses => Dial::Refused(5),
+            Some(left) => Dial::After(left + near(at)),
+        }
+    }
+    let waking_radio = |name, nodes, dial| Scenario {
+        nodes,
+        hours: 12,
+        probe,
+        dial,
+        bursts: Some(600_000),
+        ..scenario(name)
+    };
+    vec![
+        waking_radio("L1 radio wakes: 1.5 s slow for 2 s", 6, |at| {
+            waking(at, 1500, 2000)
+        }),
+        Scenario {
+            nodes: 6,
+            probe,
+            dial: |at| {
+                let lost = if at.v < 0.0025 {
+                    3000
+                } else if at.v < 0.05 {
+                    1000
+                } else {
+                    0
+                };
+                Dial::After(near(at) + lost)
+            },
+            ..scenario("L2 every node loses 5% of first packets")
+        },
+        Scenario {
+            nodes: 6,
+            probe: |node, t, _, _| (node > 1 || t < HOUR).then_some(40 + node as u16 * 12),
+            dial: |at| {
+                if at.node < 2 && at.t >= HOUR {
+                    Dial::Hang
+                } else {
+                    Dial::After(near(at))
+                }
+            },
+            ..scenario("L3 two nodes dead")
+        },
+        waking_radio("W2 two nodes, radio wakes: 3 s slow for 4 s", 2, |at| {
+            waking(at, 3000, 4000)
+        }),
+        waking_radio(
+            "W3 three nodes, radio wakes: 2.5 s slow for 10 s",
+            3,
+            |at| waking(at, 2500, 10_000),
+        ),
+        waking_radio("W5 five nodes, radio wakes: 3 s slow for 4 s", 5, |at| {
+            waking(at, 3000, 4000)
+        }),
+        waking_radio(
+            "M1 five nodes: the third refuses, the rest hang, back after 2.5 s",
+            5,
+            |at| mixed(at, 2500, at.node == 2),
+        ),
+        waking_radio(
+            "M2 five nodes: the first two hang, the rest refuse, back after 1.5 s",
+            5,
+            |at| mixed(at, 1500, at.node > 1),
+        ),
+    ]
+}
+
+/// Members that pass their tests while connections through them do not open, or take longer than they used to.
+fn silent_members() -> Vec<Scenario> {
+    fn near(at: At) -> u64 {
+        45 + at.node as u64 * 12 + (at.u * 10.0) as u64
+    }
+    fn changed(at: At, first: u64) -> Dial {
+        match (at.node, at.t < HOUR) {
+            (0, false) => Dial::After(first + (at.u * 10.0) as u64),
+            (0, true) => Dial::After(near(at)),
+            _ => Dial::Hang,
+        }
+    }
+    let quiet = |name, nodes, dial| Scenario {
+        nodes,
+        hours: 6,
+        probe: |node, _, _, _| Some(40 + node as u16 * 12),
+        dial,
+        ..scenario(name)
+    };
+    vec![
+        quiet(
+            "K1 two nodes: the first choice takes 400 ms, the other hangs",
+            2,
+            |at| changed(at, 400),
+        ),
+        quiet(
+            "K2 two nodes: the first choice takes 800 ms, the other hangs",
+            2,
+            |at| changed(at, 800),
+        ),
+        quiet("K3 three nodes: the first two hang", 3, |at| {
+            if at.node < 2 && at.t >= HOUR {
+                Dial::Hang
+            } else {
+                Dial::After(near(at))
+            }
+        }),
+        quiet(
+            "K4 three nodes: all 2.5 s slow for 10 minutes each hour",
+            3,
+            |at| {
+                let slow = at.t >= HOUR && at.t % HOUR < 600_000;
+                Dial::After(near(at) + if slow { 2_500 } else { 0 })
+            },
+        ),
+    ]
 }
 
 struct Conn {
     started: u64,
     site: u64,
-    site_key: Arc<str>,
-    udp: bool,
+    to: Traffic,
     tried: Vec<Arc<str>>,
+    attempts: u64,
+    redial: Redial<()>,
+    /// The local network was slow, so nothing the connection waited counts.
+    local: bool,
     node: usize,
     flow: u64,
     attempt_started: u64,
+    dial: Duration,
     uploaded: u64,
 }
 
@@ -402,6 +629,8 @@ enum Event {
     Failed(u64, FailKind),
     Answered(u64),
     Reset(u64, bool),
+    Moved,
+    Restarted,
 }
 
 #[derive(Default)]
@@ -410,6 +639,8 @@ struct Totals {
     failed: u64,
     revisits: u64,
     switches: u64,
+    /// Those that left a member as fast for the site as the one it went to.
+    needless: u64,
     bindings: u64,
 }
 
@@ -426,8 +657,9 @@ struct Sim<'a> {
     queue: BinaryHeap<Reverse<(u64, u64, usize)>>,
     events: Vec<Event>,
     conns: HashMap<u64, Conn>,
-    last: HashMap<u64, usize>,
-    probes: u64,
+    last: HashMap<SiteKey, usize>,
+    net: u64,
+    filed: Stored<'static>,
     totals: &'a mut Totals,
 }
 
@@ -455,18 +687,14 @@ impl<'a> Sim<'a> {
         if !probe.is_empty() {
             self.schedule(t + 300, Event::Probe(Some(probe)));
         }
-        if actions.probe_all {
-            self.schedule(t + 300, Event::Probe(Some((0..self.names.len()).collect())));
-        }
         if let Some((token, suspect, witness)) = arbitrate {
             self.schedule(t + 300, Event::Arbitrated(token, suspect, witness));
         }
     }
 
     fn test(&mut self, node: usize, t: u64) -> bool {
-        self.probes += 1;
         let u = draw(self.seed, 7_000 + node as u64, t / 1000, 1);
-        let result = (self.scenario.probe)(node, t, u);
+        let result = (self.scenario.probe)(node, t, u, self.net);
         if let Some(health) = self.health.get(node) {
             health.record(
                 History::Configured,
@@ -487,42 +715,86 @@ impl<'a> Sim<'a> {
         self.view = CandidateView::from_health_within(self.members, &self.health, &self.url, 0);
     }
 
+    fn meets(&self, conn: u64, node: usize, site: u64, t: u64, draws: [u64; 2]) -> At {
+        let [u, v] = draws.map(|key| draw(self.seed, conn, node as u64, key));
+        At {
+            node,
+            site,
+            t,
+            net: self.net,
+            u,
+            v,
+        }
+    }
+
+    /// The tunnel's dial loop.
     fn attempt(&mut self, id: u64, node: usize, t: u64) {
         let Some(conn) = self.conns.get_mut(&id) else {
+            return;
+        };
+        let Some(name) = self.names.get(node).cloned() else {
             return;
         };
         conn.node = node;
         conn.attempt_started = t;
         conn.flow = self.state.flows.fetch_add(1, Ordering::Relaxed);
-        let Some(name) = self.names.get(node).cloned() else {
-            return;
+        conn.attempts += 1;
+        if !conn.tried.contains(&name) {
+            conn.tried.push(name.clone());
+        }
+        let udp = conn.to.network == Network::Udp;
+        let tests = self.health.get(node).and_then(|h| h.delays_for(&self.url));
+        let tests = tests.map(|delays| delays.median);
+        let budget = if udp {
+            Budget::default()
+        } else {
+            self.state.connect_budget(&name, conn.to.site, tests)
         };
-        conn.tried.push(name.clone());
-        let n = conn.tried.len() as u64;
-        let at = At {
-            node,
-            site: conn.site,
-            t,
-            u: draw(self.seed, id, node as u64, 10 + n),
-            v: draw(self.seed, id, node as u64, 20 + n),
-        };
-        let overall = conn.started + DIAL_BUDGET;
-        let last = conn.tried.len() >= ATTEMPTS.min(self.names.len());
-        let budget = (!last && !conn.udp)
-            .then(|| self.state.connect_budget(&name))
-            .flatten()
-            .map_or(overall, |b| overall.min(t + b.as_millis() as u64));
-        let dial = if conn.udp {
+        let now = self.t0.after(Duration::from_millis(t));
+        let more = !udp
+            && conn.tried.len() < ATTEMPTS
+            && !self
+                .state
+                .live_untried(now, self.names.iter(), &conn.tried, |_| true)
+                .is_empty();
+        let room = Duration::from_millis((conn.started + DIAL_BUDGET).saturating_sub(t));
+        let limit = conn.redial.begin(budget, more, room).unwrap_or(room);
+        let deadline = t + limit.as_micros().div_ceil(1000) as u64;
+        let (site, n) = (conn.site, conn.attempts);
+        let at = self.meets(id, node, site, t, [10 + n, 20 + n]);
+        let dial = if udp {
             (self.scenario.udp)(at)
         } else {
             (self.scenario.dial)(at)
         };
         let (when, event) = match dial {
-            Dial::After(ms) if t + ms <= budget => (t + ms, Event::Connected(id)),
+            Dial::After(ms) if t + ms <= deadline => (t + ms, Event::Connected(id)),
             Dial::Refused(ms) => (t + ms, Event::Failed(id, FailKind::Refused)),
-            Dial::After(_) | Dial::Hang => (budget, Event::Failed(id, FailKind::Timeout)),
+            Dial::After(_) | Dial::Hang => (deadline, Event::Failed(id, FailKind::Timeout)),
         };
         self.schedule(when, event);
+    }
+
+    /// `Attempt::settle`.
+    fn settle(&mut self, verdict: Verdict<()>, to: Traffic, t: u64, connected: bool) {
+        for held in verdict.slow {
+            if verdict.local {
+                if held.shortened {
+                    self.state.dial_cut(&held.member);
+                }
+                continue;
+            }
+            let failed = Failed {
+                kind: FailKind::Timeout,
+                elapsed: held.elapsed,
+                cut: held.cut,
+            };
+            let sure = connected || !(self.scenario.outage)(t);
+            let actions = self
+                .state
+                .dial_failed(self.at(t), &held.member, to, failed, sure);
+            self.act(t, actions);
+        }
     }
 
     fn done(&mut self, id: u64, t: u64, failed: bool) {
@@ -533,34 +805,70 @@ impl<'a> Sim<'a> {
         }
     }
 
+    /// What `site` waits through `node` on average, by the scenario.
+    fn truth(&self, node: usize, site: u64, t: u64, udp: bool) -> f64 {
+        const HANG: u64 = 5_000;
+        let waits = (0..32).map(|k| {
+            let at = At {
+                node,
+                site,
+                t,
+                net: self.net,
+                u: (f64::from(k * 7 % 32) + 0.5) / 32.0,
+                v: (f64::from(k) + 0.5) / 32.0,
+            };
+            let (dial, reply) = if udp {
+                ((self.scenario.udp)(at), (self.scenario.udp_reply)(at))
+            } else {
+                ((self.scenario.dial)(at), (self.scenario.reply)(at))
+            };
+            match (dial, reply) {
+                (Dial::After(ms), Reply::After(more)) => ms.min(HANG) + more,
+                (Dial::After(ms), _) => ms.min(HANG) + HANG,
+                _ => HANG,
+            }
+        });
+        waits.sum::<u64>() as f64 / 32.0
+    }
+
     fn arrive(&mut self, id: u64, t: u64) {
         let udp = draw(self.seed, id, 0, 3) < self.scenario.udp_share;
         let site = (self.scenario.site)(draw(self.seed, id, 0, 1), draw(self.seed, id, 0, 2), id);
-        let site_key: Arc<str> = Arc::from(format!("s{site}.test"));
-        let key = (!udp).then_some(&*site_key);
-        let (node, actions) = self.state.pick(self.at(t), key, &self.view, None, true);
+        let name = format!("s{site}.test");
+        let to = if udp {
+            tests::udp(Some(&name))
+        } else {
+            tests::tcp(Some(&name))
+        };
+        let (node, actions) = self.state.pick(self.at(t), to, &self.view, None, true);
         self.act(t, actions);
-        if !udp {
-            match self.last.insert(site, node) {
-                Some(previous) => {
-                    self.totals.revisits += 1;
-                    self.totals.switches += u64::from(previous != node);
-                    self.totals.bindings += u64::from(previous != node);
+        let seen = tests::key(&format!("{name} {udp} {}", self.net));
+        match self.last.insert(seen, node) {
+            Some(previous) => {
+                self.totals.revisits += 1;
+                if previous != node {
+                    self.totals.switches += 1;
+                    self.totals.bindings += 1;
+                    let [from, to] = [previous, node].map(|node| self.truth(node, site, t, udp));
+                    self.totals.needless += u64::from(from <= to * 1.1);
                 }
-                None => self.totals.bindings += 1,
             }
+            None => self.totals.bindings += 1,
         }
         self.conns.insert(
             id,
             Conn {
                 started: t,
                 site,
-                site_key,
-                udp,
+                to,
                 tried: Vec::new(),
+                attempts: 0,
+                redial: Redial::default(),
+                local: false,
                 node,
                 flow: 0,
                 attempt_started: t,
+                dial: Duration::ZERO,
                 uploaded: 0,
             },
         );
@@ -572,62 +880,102 @@ impl<'a> Sim<'a> {
         let Some(conn) = self.conns.get_mut(&id) else {
             return;
         };
-        if conn.udp {
-            self.done(id, t, false);
-            return;
-        }
         let Some(name) = self.names.get(conn.node).cloned() else {
             return;
         };
         conn.uploaded = t;
-        let elapsed = Duration::from_millis(t - conn.attempt_started);
-        self.state
-            .dial_succeeded(now, &name, Some((&conn.site_key, conn.flow)), elapsed);
-        let flow = FlowRef {
-            id: conn.flow,
-            node: &name,
-            site: &conn.site_key,
-            tls: true,
-            upload_at: Some(now),
+        conn.dial = Duration::from_millis(t - conn.attempt_started);
+        let udp = conn.to.network == Network::Udp;
+        let verdict = std::mem::take(&mut conn.redial).connected(conn.dial);
+        conn.local = verdict.local;
+        let (to, node, site, flow) = (conn.to, conn.node, conn.site, conn.flow);
+        let (dial, local) = (conn.dial, conn.local);
+        self.settle(verdict, to, t, true);
+        if let Some(site) = to.site
+            && !udp
+            && !local
+        {
+            self.state
+                .dial_succeeded(now, &name, Some((site, flow)), dial);
+        }
+        self.with_flow(id, |state, flow| state.flow_uploaded(flow, now));
+        let at = self.meets(id, node, site, t, [30, 40]);
+        let reply = if udp {
+            (self.scenario.udp_reply)(at)
+        } else {
+            (self.scenario.reply)(at)
         };
-        self.state.flow_uploaded(&flow, now);
-        let at = At {
-            node: conn.node,
-            site: conn.site,
-            t,
-            u: draw(self.seed, id, conn.node as u64, 30),
-            v: draw(self.seed, id, conn.node as u64, 40),
-        };
-        match (self.scenario.reply)(at) {
+        match reply {
             Reply::After(ms) if ms < CLIENT_PATIENCE => self.schedule(t + ms, Event::Answered(id)),
-            Reply::After(_) => self.schedule(t + CLIENT_PATIENCE, Event::Reset(id, true)),
+            Reply::After(_) | Reply::Silent => {
+                self.schedule(t + CLIENT_PATIENCE, Event::Reset(id, true));
+            }
             Reply::Reset(ms) => self.schedule(t + ms, Event::Reset(id, false)),
         }
     }
 
+    fn with_flow<T>(&self, id: u64, run: impl FnOnce(&SmartState, &FlowRef<'_>) -> T) -> Option<T> {
+        let conn = self.conns.get(&id)?;
+        let flow = FlowRef {
+            id: conn.flow,
+            node: self.names.get(conn.node)?,
+            site: conn.to.site?,
+            network: conn.to.network,
+            handshake: true,
+            dial: (!conn.local).then_some(conn.dial),
+            upload_at: Some(self.at(conn.uploaded)),
+        };
+        Some(run(&self.state, &flow))
+    }
+
     fn failed(&mut self, id: u64, kind: FailKind, t: u64) {
         let now = self.at(t);
-        let Some(conn) = self.conns.get(&id) else {
+        let Some(conn) = self.conns.get_mut(&id) else {
             return;
         };
         let Some(name) = self.names.get(conn.node).cloned() else {
             return;
         };
-        let corroborated = !(self.scenario.outage)(t);
-        let site = (!conn.udp).then(|| conn.site_key.clone());
+        let to = conn.to;
         let elapsed = Duration::from_millis(t - conn.attempt_started);
-        let tried = conn.tried.clone();
-        let again = !conn.udp && tried.len() < ATTEMPTS && t < conn.started + DIAL_BUDGET;
-        let actions =
-            self.state
-                .dial_failed(now, &name, site.as_deref(), kind, elapsed, corroborated);
-        self.act(t, actions);
-        let next = again
-            .then(|| self.state.retry_order(now, &self.view, &tried))
-            .and_then(|order| order.first().copied());
+        let tcp = to.network == Network::Tcp;
+        if tcp && kind == FailKind::Timeout {
+            conn.redial.ran_out(name, elapsed, ());
+        } else {
+            conn.redial.failed();
+            let failed = Failed {
+                kind,
+                elapsed,
+                cut: Cut::No,
+            };
+            let corroborated = !(self.scenario.outage)(t);
+            let actions = self.state.dial_failed(now, &name, to, failed, corroborated);
+            self.act(t, actions);
+        }
+        let Some(conn) = self.conns.get_mut(&id) else {
+            return;
+        };
+        let mut next = None;
+        if tcp && t < conn.started + DIAL_BUDGET {
+            let room = Duration::from_millis(conn.started + DIAL_BUDGET - t);
+            if conn.tried.len() < ATTEMPTS && conn.redial.has_time(room) {
+                let order = self
+                    .state
+                    .retry_order(now, to.site, &self.view, &conn.tried);
+                next = order.first().copied();
+            }
+            next = next.or_else(|| {
+                let member = conn.redial.go_back()?;
+                self.names.iter().position(|name| *name == member)
+            });
+        }
         match next {
             Some(node) => self.attempt(id, node, t),
-            None => self.done(id, t, true),
+            None => {
+                let verdict = std::mem::take(&mut conn.redial).gave_up();
+                self.settle(verdict, to, t, false);
+                self.done(id, t, true);
+            }
         }
     }
 
@@ -636,25 +984,15 @@ impl<'a> Sim<'a> {
         let Some(conn) = self.conns.get(&id) else {
             return;
         };
-        let Some(name) = self.names.get(conn.node).cloned() else {
-            return;
-        };
         let open = Duration::from_millis(t - conn.uploaded);
-        let flow = FlowRef {
-            id: conn.flow,
-            node: &name,
-            site: &conn.site_key,
-            tls: true,
-            upload_at: Some(self.at(conn.uploaded)),
-        };
         let end = FlowEnd {
             download: 0,
             remote_first: None,
             cancelled: gave_up,
             remote_failed: (!gave_up).then_some(open),
         };
-        let actions = self.state.flow_ended(&flow, now, false, &end);
-        self.act(t, actions);
+        let actions = self.with_flow(id, |state, flow| state.flow_ended(flow, now, false, &end));
+        self.act(t, actions.unwrap_or_default());
         self.done(id, t, true);
     }
 
@@ -662,20 +1000,41 @@ impl<'a> Sim<'a> {
         let Some(conn) = self.conns.get(&id) else {
             return;
         };
-        let Some(name) = self.names.get(conn.node).cloned() else {
-            return;
-        };
-        let flow = FlowRef {
-            id: conn.flow,
-            node: &name,
-            site: &conn.site_key,
-            tls: true,
-            upload_at: Some(self.at(conn.uploaded)),
-        };
         let elapsed = Duration::from_millis(t - conn.uploaded);
-        let actions = self.state.flow_answered(&flow, self.at(t), Some(elapsed));
-        self.act(t, actions);
+        let now = self.at(t);
+        let actions = self.with_flow(id, |state, flow| {
+            state.flow_answered(flow, now, Some(elapsed))
+        });
+        self.act(t, actions.unwrap_or_default());
         self.done(id, t, false);
+    }
+
+    fn file(&mut self) {
+        let learned = self.state.sync_memory(self.filed.get(self.net, 0));
+        self.filed.put(self.net, 0, learned);
+    }
+
+    fn moved(&mut self, t: u64) {
+        self.file();
+        self.net = 1 - self.net;
+        self.state.reset_network(false);
+        self.file();
+        for node in 0..self.names.len() {
+            self.test(node, t);
+        }
+        self.refresh();
+    }
+
+    fn restarted(&mut self, t: u64) {
+        self.file();
+        self.state = SmartState::new(settings(), SALT);
+        self.health = self.names.iter().map(|_| NodeHealth::default()).collect();
+        self.conns.clear();
+        self.file();
+        for node in 0..self.names.len() {
+            self.test(node, t);
+        }
+        self.refresh();
     }
 
     fn run(&mut self) {
@@ -715,6 +1074,8 @@ impl<'a> Sim<'a> {
                 Event::Failed(id, kind) => self.failed(id, kind, t),
                 Event::Answered(id) => self.answered(id, t),
                 Event::Reset(id, gave_up) => self.ended(id, t, gave_up),
+                Event::Moved => self.moved(t),
+                Event::Restarted => self.restarted(t),
             }
         }
     }
@@ -734,7 +1095,7 @@ fn replay(scenario: &Scenario, seeds: u64) -> Totals {
         let mut sim = Sim {
             scenario,
             seed,
-            state: SmartState::new(settings()),
+            state: SmartState::new(settings(), SALT),
             names: &names,
             members: &members,
             health,
@@ -745,16 +1106,36 @@ fn replay(scenario: &Scenario, seeds: u64) -> Totals {
             events: Vec::new(),
             conns: HashMap::new(),
             last: HashMap::new(),
-            probes: 0,
+            net: 0,
+            filed: Stored::default(),
             totals: &mut totals,
         };
+        sim.file();
         sim.schedule(0, Event::Probe(None));
+        let end = scenario.hours * HOUR;
+        for (every, event) in [
+            (scenario.moves, Event::Moved),
+            (scenario.restarts, Event::Restarted),
+        ] {
+            let every = every.unwrap_or(end);
+            for t in (every..end).step_by(every as usize) {
+                sim.schedule(t, event.clone());
+            }
+        }
         let mut t = 1_000;
         let mut id = 0;
-        while t < scenario.hours * HOUR {
+        while t < end {
             sim.schedule(t, Event::Arrive(id));
             id += 1;
             t += 1_000 + (draw(seed, id, 0, 4) * 6_000.0) as u64;
+        }
+        if let Some(every) = scenario.bursts {
+            for t in (every..end).step_by(every as usize) {
+                for nth in 0..8 {
+                    sim.schedule(t + nth * 150, Event::Arrive(id));
+                    id += 1;
+                }
+            }
         }
         sim.run();
     }
@@ -772,14 +1153,16 @@ fn row(out: &mut String, scenario: &Scenario, mut totals: Totals) {
     let mean = totals.waits.iter().sum::<u64>() as f64 / n as f64;
     let _ = writeln!(
         out,
-        "| {} | {} | {} | {} | {:.0} | {:.2}% | {:.2} | {:.1} |",
+        "| {} | {} | {} | {} | {} | {:.0} | {:.2}% | {:.2} | {:.2} | {:.1} |",
         scenario.name,
         n,
         percentile(&totals.waits, 50),
         percentile(&totals.waits, 90),
+        percentile(&totals.waits, 99),
         mean,
         100.0 * totals.failed as f64 / n as f64,
         1000.0 * totals.switches as f64 / totals.revisits.max(1) as f64,
+        1000.0 * totals.needless as f64 / totals.revisits.max(1) as f64,
         (totals.revisits + totals.bindings - totals.switches) as f64
             / totals.bindings.max(1) as f64,
     );
@@ -802,7 +1185,7 @@ fn a_replay_is_reproducible() {
 fn report() {
     let filter = std::env::var("SMART_REPLAY").unwrap_or_default();
     let mut out = String::from(
-        "| 场景 | 连接 | p50 ms | p90 ms | 均值 ms | 失败 | 同站切换/千次回访 | 平均停留（连接数） |\n|---|---:|---:|---:|---:|---:|---:|---:|\n",
+        "| Scenario | Connections | p50 ms | p90 ms | p99 ms | Mean ms | Failed | Site moves per 1000 returns | Of those, off a good node | Mean stay (connections) |\n|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|\n",
     );
     for scenario in scenarios()
         .iter()

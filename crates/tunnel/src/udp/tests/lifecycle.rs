@@ -167,7 +167,7 @@ async fn forwarded_udp_case(at: Withdrawal) {
         };
         let flow = pending_flow();
         deliver(&inner, &flow, UdpPayload::Borrowed(payload), &reply);
-        super::nat::connect_and_flush(&inner, &runtime, &flow, &id, &spec)
+        super::nat::connect_and_flush(&inner, &runtime, &flow, &id, None, &spec)
             .await
             .unwrap();
         flow
@@ -673,6 +673,46 @@ proxy-groups:
     assert!(crate::tcp::record_of(&state, &decision, &remote).direct);
 }
 
+#[tokio::test]
+async fn a_dial_the_network_takes_over_teaches_the_smart_group_nothing() {
+    let (tunnel, inner) = inner();
+    let yaml = "
+proxy-groups:
+  - {name: s, type: smart, proxies: [DIRECT], url: 'http://probe.test/'}
+rules: ['MATCH,s']
+";
+    let node = Arc::new(Carried {
+        info: GateOutbound::node(TAILSCALE, false).info.clone(),
+        dialer_proxy: None,
+    });
+    let runtime = test_runtime_built(
+        &tunnel,
+        &inner,
+        GateOutbound::direct(true),
+        Dispatcher::new(DispatcherConfig::default()),
+        profile_of(yaml),
+        None,
+        Some((Arc::new(Holding { subnet: false }), node)),
+    );
+    let mut state = udp_state(Address::new("sub.test", 443));
+    state.meta.network = Network::Tcp;
+    let routed = crate::tcp::route_traced(&runtime, &mut state, &LiveOptions::default())
+        .await
+        .unwrap();
+    assert!(routed.smart);
+    let chain = routed.chain.clone();
+    let held = Address::Socket(SocketAddr::new(held_ip(), 443));
+    let (_, decision, tap) = crate::tcp::dial_to(&inner, &runtime, &mut state, routed, held, None)
+        .await
+        .map_err(|failed| failed.error)
+        .unwrap();
+    assert_eq!(decision.target, TAILSCALE);
+    assert!(tap.is_none(), "the group would hear of the traffic");
+    let traffic = runtime.outbounds.smart_traffic(&state.meta, None);
+    let budget = runtime.outbounds.smart_budget(&chain, traffic).unwrap();
+    assert!(budget.short.is_none(), "the group learned a connect time");
+}
+
 /// The joined network's node with no dialer-proxy, whose stream waits to be let through.
 struct OnDevice {
     info: OutboundInfo,
@@ -733,7 +773,7 @@ async fn publish(runtime: &Runtime, name: &str) {
 }
 
 #[tokio::test]
-async fn tcp_counts_as_the_node_dialed_when_a_refresh_takes_its_name_meanwhile() {
+async fn tcp_counts_as_the_node_dialed_when_a_provider_publishes_its_name_meanwhile() {
     let file = format!("tsflow-refresh-tcp-{}.yaml", std::process::id());
     let (tunnel, inner) = inner();
     let (runtime, node) = refreshed_runtime(&tunnel, &inner, product_direct(), &file);
@@ -747,13 +787,13 @@ async fn tcp_counts_as_the_node_dialed_when_a_refresh_takes_its_name_meanwhile()
     });
     let _ = std::fs::remove_file(std::env::temp_dir().join(&file));
     let (remote, decision, _) = dialed.map_err(|failed| failed.error).unwrap();
-    let shadow = runtime.outbounds.node(TAILSCALE).unwrap();
-    assert!(matches!(&shadow, concord_group::Node::Leaf(leaf) if leaf.provider().is_some()));
+    let named = runtime.outbounds.node(TAILSCALE).unwrap();
+    assert!(matches!(&named, concord_group::Node::Leaf(leaf) if leaf.provider().is_none()));
     assert!(crate::tcp::record_of(&state, &decision, &remote).direct);
 }
 
 #[tokio::test]
-async fn udp_counts_as_the_node_dialed_when_a_refresh_frees_its_name_first() {
+async fn udp_counts_as_the_node_dialed_when_a_provider_drops_its_name_first() {
     let file = format!("tsflow-refresh-udp-{}.yaml", std::process::id());
     let (tunnel, inner) = inner();
     let (runtime, _node) = refreshed_runtime(&tunnel, &inner, GateOutbound::direct(true), &file);
@@ -1152,6 +1192,7 @@ fn test_runtime_built(
         &mut profile,
         GroupDeps {
             selections: Arc::new(SelectionStore::new()),
+            memory: Arc::default(),
             env: Arc::new(move |nodes| DialEnv {
                 sockets: env_sockets.clone(),
                 resolver: env_dns.clone(),
@@ -1198,6 +1239,7 @@ fn test_runtime_built(
             ..Default::default()
         },
         refuse_all: profile.refuse_all,
+        pinned: Box::default(),
     });
     tunnel.install(runtime.clone());
     tunnel.set_status(TunnelStatus::Running);
@@ -1478,6 +1520,18 @@ impl PacketSession for LastWaker {
         sent.map_ok(|()| 1)
     }
 
+    fn poll_send_in_place(
+        &self,
+        cx: &mut Context<'_>,
+        batch: &mut [HeldDatagram],
+    ) -> Poll<io::Result<usize>> {
+        let Some(first) = batch.first_mut() else {
+            return Poll::Ready(Ok(0));
+        };
+        let sent = self.poll_send_with(cx, None, &mut first.packet, &Address::Socket(first.dst));
+        sent.map_ok(|()| 1)
+    }
+
     fn poll_recv(&self, _cx: &mut Context<'_>, _buf: &mut PacketBuf) -> Poll<io::Result<Address>> {
         Poll::Pending
     }
@@ -1494,26 +1548,50 @@ async fn a_datagram_arriving_while_another_is_tried_waits_behind_it() {
     use crate::udp::batch::send_batch;
     use crate::udp::session::{dispatch, send};
 
-    for entry in ["single", "flush", "batch"] {
+    for entry in ["single", "flush", "batch", "held"] {
         let (_tunnel, inner) = inner();
         let wire = Arc::new(LastWaker::default());
         let session = session_with(&inner, wire.clone(), Arc::new(Client::default()));
         let to = socket_of(&target());
         let later = {
             let (inner, session) = (inner.clone(), session.clone());
-            move || send(&inner, &session, UdpPayload::Borrowed(b"later"), to.into())
+            move || {
+                send(
+                    &inner,
+                    &session,
+                    0,
+                    UdpPayload::Borrowed(b"later"),
+                    to.into(),
+                )
+            }
         };
         *lock(&wire.during) = Some(Box::new(later));
         let mut want = vec![b"first".to_vec()];
         match entry {
-            "single" => send(&inner, &session, UdpPayload::Borrowed(b"first"), to.into()),
+            "single" => send(
+                &inner,
+                &session,
+                0,
+                UdpPayload::Borrowed(b"first"),
+                to.into(),
+            ),
             "flush" => {
                 let first = Queued::unsent(b"first");
                 assert!(dispatch(&inner, &session, first, to.into()));
             }
+            "held" => {
+                let one = |payload: &[u8]| HeldDatagram {
+                    packet: PacketBuf::from_slice(payload),
+                    payload_len: payload.len(),
+                    dst: to,
+                    framed: false,
+                };
+                send_batch(&inner, &session, &mut [one(b"first"), one(b"second")]);
+                want.push(b"second".to_vec());
+            }
             _ => {
                 let one = |payload| Datagram { payload, dst: to };
-                send_batch(&inner, &session, &[one(b"first"), one(b"second")]);
+                send_batch(&inner, &session, &mut [one(b"first"), one(b"second")]);
                 want.push(b"second".to_vec());
             }
         }
@@ -2262,6 +2340,7 @@ async fn a_flow_routes_with_the_options_of_the_runtime_it_began_in() {
             scope: None,
             id,
             state: udp_state(dst),
+            quic: false,
             reply,
             closing,
         },
@@ -2307,6 +2386,7 @@ async fn close_all_after_admission_before_first_poll_blocks_establish() {
             scope: None,
             id: id.clone(),
             state: udp_state(dst.clone()),
+            quic: false,
             reply: reply.clone(),
             closing,
         },
@@ -2347,6 +2427,7 @@ async fn close_all_after_admission_before_first_poll_blocks_establish() {
             scope: None,
             id,
             state: udp_state(dst),
+            quic: false,
             reply,
             closing: live_closing,
         },
@@ -2700,7 +2781,7 @@ async fn each_flow_idles_by_its_port_and_their_session_by_the_longest() {
 }
 
 #[test]
-fn start_scanner_runs_on_bound_handle_outside_runtime() {
+fn the_scanner_runs_on_its_bound_handle_outside_a_runtime() {
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
@@ -2721,10 +2802,10 @@ fn start_scanner_runs_on_bound_handle_outside_runtime() {
         .flows
         .insert(id, Flow::new(0, SniffState::Idle, UDP_IDLE));
 
-    start_scanner(&inner);
+    sweep_by(&inner, 301);
     assert!(
         inner.nat.scanning.load(Ordering::Acquire),
-        "start_scanner must spawn onto its bound runtime handle even outside a runtime"
+        "the scanner must spawn onto its bound runtime handle even outside a runtime"
     );
 
     rt.block_on(async {
@@ -2735,7 +2816,7 @@ fn start_scanner_runs_on_bound_handle_outside_runtime() {
             "scanner must remain active while flows are present"
         );
         inner.nat.flows.clear();
-        tokio::time::advance(Duration::from_secs(2)).await;
+        tokio::time::advance(Duration::from_secs(301)).await;
         tokio::task::yield_now().await;
         assert!(
             !inner.nat.scanning.load(Ordering::Acquire),
@@ -3080,6 +3161,7 @@ async fn take_batch_close_mid_poll_stops_before_write_back() {
         fn poll_write_back(
             &self,
             _cx: &mut Context<'_>,
+            _ticket: Option<&mut concord_common::waiters::Ticket>,
             _payload: &[u8],
             _from: &Address,
         ) -> Poll<io::Result<()>> {
@@ -3162,6 +3244,7 @@ async fn open_session_isolates_overlapping_nat_sessions_for_same_pair() {
         fn poll_write_back(
             &self,
             _cx: &mut Context<'_>,
+            _ticket: Option<&mut concord_common::waiters::Ticket>,
             _payload: &[u8],
             _from: &Address,
         ) -> Poll<io::Result<()>> {
@@ -3825,6 +3908,7 @@ async fn a_lookup_and_the_session_after_it_share_one_deadline() {
         scope: None,
         id,
         state: udp_state(dst),
+        quic: false,
         reply: Arc::new(Client::default()),
         closing: inner.table.closing(),
     };
@@ -3861,6 +3945,7 @@ async fn a_writer_error_after_management_close_keeps_the_core_reason() {
         fn poll_write_back(
             &self,
             _: &mut Context<'_>,
+            _ticket: Option<&mut concord_common::waiters::Ticket>,
             _: &[u8],
             _: &Address,
         ) -> Poll<io::Result<()>> {
@@ -4071,6 +4156,7 @@ async fn a_wire_is_closed_when_opening_the_reply_unwinds() {
         fn poll_write_back(
             &self,
             _: &mut Context<'_>,
+            _ticket: Option<&mut concord_common::waiters::Ticket>,
             _: &[u8],
             _: &Address,
         ) -> Poll<io::Result<()>> {
@@ -4234,7 +4320,7 @@ rules: ['MATCH,{}']",
             async {
                 outbound.entered.notified().await;
                 if run.network_changes {
-                    runtime.outbounds.network_changed();
+                    runtime.outbounds.network_changed(None);
                 }
                 outbound.release.notify_one();
             }

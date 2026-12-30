@@ -309,6 +309,7 @@ fn make_realm_config(realm_addr: SocketAddr, stun_addr: SocketAddr) -> Arc<Realm
         carried: &mut carried,
         clock: &clock,
         trust: None,
+        tunnels: None,
         resolver: None,
     };
     let cfg = Hysteria2ServerRealm {

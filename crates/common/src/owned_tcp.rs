@@ -8,21 +8,27 @@ use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::TcpStream;
 use tokio::net::tcp::OwnedReadHalf;
 
-use crate::{BoxRead, BoxStream, BoxWrite, Stream};
+use crate::{BoxRead, BoxStream, BoxWrite, IoSide, Stream};
 
-/// Keeps a socket's lifetime ticket with every owner of the socket.
-pub struct OwnedTcp {
-    stream: TcpStream,
+/// A stream, or one half of a split one, holding something that goes when all of it has.
+pub struct Guarded<T> {
+    inner: T,
     guard: Option<Arc<dyn Send + Sync>>,
 }
 
-impl OwnedTcp {
-    pub fn new(stream: TcpStream, guard: Option<Arc<dyn Send + Sync>>) -> Self {
-        OwnedTcp { stream, guard }
-    }
+pub type OwnedTcp = Guarded<TcpStream>;
 
+pub type TcpRead = Guarded<OwnedReadHalf>;
+
+impl<T> Guarded<T> {
+    pub fn new(inner: T, guard: Option<Arc<dyn Send + Sync>>) -> Self {
+        Guarded { inner, guard }
+    }
+}
+
+impl OwnedTcp {
     pub fn stream(&self) -> &TcpStream {
-        &self.stream
+        &self.inner
     }
 
     /// A duplicate may close before the original during a concurrent reset.
@@ -31,21 +37,21 @@ impl OwnedTcp {
     }
 
     pub fn into_std(self) -> io::Result<(std::net::TcpStream, Option<Arc<dyn Send + Sync>>)> {
-        Ok((self.stream.into_std()?, self.guard))
+        Ok((self.inner.into_std()?, self.guard))
     }
 
     pub fn into_halves(self) -> (TcpRead, BoxWrite) {
-        let (read, write) = self.stream.into_split();
+        let (read, write) = self.inner.into_split();
         (
-            TcpRead(Guarded {
-                inner: read,
-                _guard: self.guard.clone(),
-            }),
-            Box::new(Guarded {
-                inner: write,
-                _guard: self.guard,
-            }),
+            Guarded::new(read, self.guard.clone()),
+            Box::new(Guarded::new(write, self.guard)),
         )
+    }
+}
+
+impl TcpRead {
+    pub fn tcp(&self) -> &TcpStream {
+        self.inner.as_ref()
     }
 }
 
@@ -59,102 +65,7 @@ impl Deref for OwnedTcp {
     type Target = TcpStream;
 
     fn deref(&self) -> &Self::Target {
-        &self.stream
-    }
-}
-
-impl AsyncRead for OwnedTcp {
-    fn poll_read(
-        self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-        buffer: &mut ReadBuf<'_>,
-    ) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.get_mut().stream).poll_read(cx, buffer)
-    }
-}
-
-impl AsyncWrite for OwnedTcp {
-    fn poll_write(
-        self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-        bytes: &[u8],
-    ) -> Poll<io::Result<usize>> {
-        Pin::new(&mut self.get_mut().stream).poll_write(cx, bytes)
-    }
-
-    fn poll_write_vectored(
-        self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-        buffers: &[IoSlice<'_>],
-    ) -> Poll<io::Result<usize>> {
-        Pin::new(&mut self.get_mut().stream).poll_write_vectored(cx, buffers)
-    }
-
-    fn is_write_vectored(&self) -> bool {
-        self.stream.is_write_vectored()
-    }
-
-    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.get_mut().stream).poll_flush(cx)
-    }
-
-    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.get_mut().stream).poll_shutdown(cx)
-    }
-}
-
-impl Stream for OwnedTcp {
-    crate::stream_policy!(stream;
-        forward: read_requirements, write_requirements, poll_read_buffer, poll_write_buffer, peer_addr;
-        own: tcp, into_tcp, into_split;
-        default: needs_handshake, direct);
-
-    fn tcp(&self) -> Option<&TcpStream> {
-        Some(&self.stream)
-    }
-
-    fn into_tcp(self: Box<Self>) -> Result<OwnedTcp, BoxStream> {
-        Ok(*self)
-    }
-
-    fn into_split(self: Box<Self>) -> (BoxRead, BoxWrite) {
-        let (read, write) = self.into_halves();
-        (Box::new(read), write)
-    }
-}
-
-/// The read half of a split `OwnedTcp`, which still exposes its socket so a reader can wait
-/// for readiness and read vectored itself.
-pub struct TcpRead(Guarded<OwnedReadHalf>);
-
-impl TcpRead {
-    pub fn tcp(&self) -> &TcpStream {
-        self.0.inner.as_ref()
-    }
-}
-
-impl AsyncRead for TcpRead {
-    fn poll_read(
-        self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-        buffer: &mut ReadBuf<'_>,
-    ) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.get_mut().0).poll_read(cx, buffer)
-    }
-}
-
-/// A stream, or one half of a split one, holding something that goes when all of it has.
-pub struct Guarded<T> {
-    inner: T,
-    _guard: Option<Arc<dyn Send + Sync>>,
-}
-
-impl<T> Guarded<T> {
-    pub fn new(inner: T, guard: Arc<dyn Send + Sync>) -> Self {
-        Self {
-            inner,
-            _guard: Some(guard),
-        }
+        &self.inner
     }
 }
 
@@ -195,6 +106,26 @@ impl<T: AsyncWrite + Unpin> AsyncWrite for Guarded<T> {
 
     fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         Pin::new(&mut self.get_mut().inner).poll_shutdown(cx)
+    }
+}
+
+impl Stream for OwnedTcp {
+    crate::stream_policy!(inner;
+        forward: read_requirements, write_requirements, poll_read_buffer, poll_write_buffer, peer_addr;
+        own: tcp, into_tcp, into_split;
+        default: needs_handshake, direct, write_closed);
+
+    fn tcp(&self, _: IoSide) -> Option<&TcpStream> {
+        Some(&self.inner)
+    }
+
+    fn into_tcp(self: Box<Self>) -> Result<OwnedTcp, BoxStream> {
+        Ok(*self)
+    }
+
+    fn into_split(self: Box<Self>) -> (BoxRead, BoxWrite) {
+        let (read, write) = self.into_halves();
+        (Box::new(read), write)
     }
 }
 

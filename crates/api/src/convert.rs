@@ -3,24 +3,30 @@ use std::sync::atomic::Ordering;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use concord_common::{
-    Change, ConnEnd, ConnFailure, ConnRecord, ConnStep, ConnTiming, DnsRecord, EndReason,
-    FailureKind, FindProcessMode as EngineLookup, LogLevel as EngineLevel, Origin, StateChange,
-    TunnelMode as EngineMode,
+    Change, ConnEnd, ConnFailure, ConnRecord, ConnStep, ConnTiming, DnsRecord, EndReason, Excerpt,
+    FailureKind, FindProcessMode as EngineLookup, LogLevel as EngineLevel,
+    Network as EngineNetwork, Origin, StateChange, TunnelMode as EngineMode,
 };
 use concord_engine::{
-    DelayRecord as EngineDelay, Failure, GeneralView, NodeStateView, ProviderHolds, ProviderView,
-    QueryError, QueryView, RecordView, Service,
+    DelayRecord as EngineDelay, Failure, GeneralView, MatchedRule, Need, NodeStateView,
+    ProviderHolds, ProviderKind as EngineProviderKind, ProviderView, QueryError, QueryView,
+    RecordView, RouteMatch, Service,
 };
 use concord_proto::ApiError;
 use concord_proto::types::{
     Capabilities, ChangeOrigin, ConnectionEnd, ConnectionEndReason, ConnectionFailure,
     ConnectionFailureKind, ConnectionInfo, ConnectionTiming, CoreEvent, DelayRecord, DnsEntry,
     DnsQueryResult, DnsQuestion, DnsRecord as WireRecord, FaultReason, FaultService, Features,
-    FindProcessMode, GeneralState, LogLevel, Network, ProviderInfo, ProviderKind, ProxyState,
-    ServiceFault, StateChangeKind, TunState, TunnelMode, UrlHealth, UsageBatch, UsageEntry,
-    Warning, WarningSubject,
+    FindProcessMode, GeneralState, ListParams, LogLevel, Network, ProviderInfo, ProviderKind,
+    ProxyState, RuleMatch, RuleNeed, ServiceFault, StateChangeKind, TunState, TunnelMode,
+    UnknownRule, UrlHealth, UsageBatch, UsageEntry, Warning, WarningSubject,
 };
 use serde_json::Value;
+
+pub fn excerpt(params: &ListParams) -> Excerpt {
+    let limit = params.limit.and_then(|limit| usize::try_from(limit).ok());
+    Excerpt::new(params.search.as_deref(), limit)
+}
 
 macro_rules! project_struct {
     ($vis:vis fn $name:ident($from:ident) -> $to:ident { $($field:ident $(: $value:expr)?),+ $(,)? }) => {
@@ -31,38 +37,21 @@ macro_rules! project_struct {
     };
 }
 
-macro_rules! project_enum {
-    ($vis:vis fn $name:ident($from:ident) -> $to:ident { $($variant:ident),+ $(,)? }) => {
-        $vis fn $name(input: $from) -> $to {
-            match input {
-                $($from::$variant => $to::$variant),+
-            }
-        }
-    };
-    (pub fn $name:ident($from:ident) -> $to:ident, fn $inverse:ident { $($variant:ident),+ $(,)? }) => {
-        project_enum!(pub fn $name($from) -> $to { $($variant),+ });
-        project_enum!(fn $inverse($to) -> $from { $($variant),+ });
-    };
-}
-
 mod capture;
 mod mesh;
 mod module;
 mod probe;
-mod profile;
 mod stats;
 
 pub use self::stats::core_stats;
 
 pub use self::capture::{
-    body, certificate as mitm_certificate, content_kind, exchange, exchange_list, query_answer,
-    status_class,
+    body, certificate as mitm_certificate, exchange, exchange_list, query_answer,
 };
 pub use self::mesh::{mesh_ping, mesh_status};
 
 pub use self::module::{module_status, module_view};
 pub use self::probe::{outbound_ip, service_item};
-pub use self::profile::profile_inspect;
 
 pub fn unix_millis(at: SystemTime) -> i64 {
     at.duration_since(UNIX_EPOCH).map_or(0, |elapsed| {
@@ -191,6 +180,56 @@ pub fn engine_mode(mode: TunnelMode) -> EngineMode {
     }
 }
 
+pub fn engine_network(network: Network) -> EngineNetwork {
+    match network {
+        Network::Tcp => EngineNetwork::Tcp,
+        Network::Udp => EngineNetwork::Udp,
+    }
+}
+
+pub fn engine_provider_kind(kind: ProviderKind) -> EngineProviderKind {
+    match kind {
+        ProviderKind::Proxy => EngineProviderKind::Proxy,
+        ProviderKind::Rule => EngineProviderKind::Rule,
+    }
+}
+
+fn rule_need(need: Need) -> RuleNeed {
+    match need {
+        Need::Process => RuleNeed::Process,
+        Need::Source => RuleNeed::Source,
+        Need::Inbound => RuleNeed::Inbound,
+        Need::Http => RuleNeed::Http,
+        Need::Script => RuleNeed::Script,
+    }
+}
+
+pub fn rule_match(found: RouteMatch) -> RuleMatch {
+    let named = |rule: &MatchedRule| (rule.type_name.to_string(), rule.payload.to_string());
+    let (rule, payload) = found.rule.as_ref().map(named).unwrap_or_default();
+    RuleMatch {
+        mode: tunnel_mode(found.mode),
+        rule,
+        payload,
+        index: found.rule.and_then(|rule| rule.index),
+        chains: found.chains.iter().map(ToString::to_string).collect(),
+        ip: found.ip.map(|ip| ip.to_string()),
+        unknown: found
+            .undecided
+            .into_iter()
+            .map(|(left, needs)| {
+                let (rule, payload) = named(&left);
+                UnknownRule {
+                    rule,
+                    payload,
+                    index: left.index,
+                    needs: needs.into_iter().map(rule_need).collect(),
+                }
+            })
+            .collect(),
+    }
+}
+
 fn tunnel_mode(mode: EngineMode) -> TunnelMode {
     match mode {
         EngineMode::Rule => TunnelMode::Rule,
@@ -247,8 +286,8 @@ pub fn connection_info(record: &ConnRecord) -> ConnectionInfo {
         id: record.seq,
         start: unix_millis(record.start),
         network: match meta.network {
-            concord_common::Network::Tcp => Network::Tcp,
-            concord_common::Network::Udp => Network::Udp,
+            EngineNetwork::Tcp => Network::Tcp,
+            EngineNetwork::Udp => Network::Udp,
         },
         source_ip: meta.src.ip().to_string(),
         source_port: meta.src.port(),
@@ -344,7 +383,12 @@ pub fn provider_info(view: ProviderView) -> ProviderInfo {
     let vehicle_type = view.vehicle.as_str().to_string();
     let updated_at = view.updated_at.map(unix_millis).filter(|at| *at > 0);
     match view.holds {
-        ProviderHolds::Rules { behavior, format } => ProviderInfo {
+        ProviderHolds::Rules {
+            behavior,
+            format,
+            load_error,
+            from_module,
+        } => ProviderInfo {
             name: view.name,
             kind: ProviderKind::Rule,
             vehicle_type,
@@ -356,6 +400,8 @@ pub fn provider_info(view: ProviderView) -> ProviderInfo {
             expected_status: None,
             behavior: behavior.map(|behavior| behavior.name().to_string()),
             format: format.map(|format| format.name().to_string()),
+            load_error,
+            from_module,
         },
         ProviderHolds::Proxies {
             subscription,
@@ -373,6 +419,8 @@ pub fn provider_info(view: ProviderView) -> ProviderInfo {
             expected_status: Some(expected_status),
             behavior: None,
             format: None,
+            load_error: None,
+            from_module: false,
         },
     }
 }
@@ -409,7 +457,15 @@ pub fn state_event(change: StateChange) -> CoreEvent {
             Origin::Core => ChangeOrigin::Core,
         },
         change: match change.change {
-            Change::Selected { group, proxy } => StateChangeKind::Selected { group, proxy },
+            Change::Selected {
+                group,
+                proxy,
+                picks: made,
+            } => StateChangeKind::Selected {
+                group,
+                proxy,
+                picks: made.map(|made| picks(*made)),
+            },
             Change::General(general) => StateChangeKind::General(Box::new(general_state(*general))),
             Change::Applied => StateChangeKind::Applied,
         },
@@ -460,6 +516,16 @@ pub fn general_state(view: GeneralView) -> GeneralState {
         },
         selections: view.selections.into_iter().collect(),
         fell_back: view.fell_back,
+        picks: view.picks.map(picks),
+    }
+}
+
+pub fn picks(picks: concord_common::Picks) -> concord_proto::types::Picks {
+    concord_proto::types::Picks {
+        label: picks.label,
+        seq: picks.seq,
+        selection: picks.selection,
+        changed: picks.changed,
     }
 }
 
@@ -560,7 +626,6 @@ pub fn features(source: concord_engine::Features) -> Features {
         mitm: source.mitm,
         ech: source.ech,
         system_stack: source.system_stack,
-        checks_profile_sha256: source.checks_profile_sha256,
     }
 }
 
@@ -653,6 +718,7 @@ mod tests {
             rematch_name: String::new(),
             special_rules: String::new(),
             special_proxy: String::new(),
+            dscp: 0,
         };
         ConnRecord::new(
             meta,
@@ -844,6 +910,8 @@ mod tests {
             let holds = ProviderHolds::Rules {
                 behavior: None,
                 format: None,
+                load_error: None,
+                from_module: false,
             };
             provider_info(ProviderView {
                 name: "p".into(),

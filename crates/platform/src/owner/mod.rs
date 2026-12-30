@@ -1,8 +1,5 @@
-#[cfg(any(windows, test))]
-#[cfg_attr(
-    not(windows),
-    allow(dead_code, reason = "only Windows shares its table reads")
-)]
+#[cfg(any(windows, target_os = "macos", linux_host, test))]
+#[allow(dead_code, reason = "not every system keeps what it read")]
 mod batch;
 #[cfg(target_os = "macos")]
 mod darwin;
@@ -20,9 +17,13 @@ pub mod procnet;
 #[cfg(windows)]
 mod windows;
 
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_os = "macos", linux_host)))]
 use concord_common::{FlowKey, ProcessInfo};
 
+#[cfg(target_os = "macos")]
+pub(crate) use darwin::{Owners, list_fds};
+#[cfg(linux_host)]
+pub(crate) use linux::Owners;
 #[cfg(windows)]
 pub(crate) use windows::Owners;
 
@@ -63,28 +64,15 @@ pub(crate) fn next_capacity(prev: usize, needed: usize, max: usize) -> Option<us
     (next > prev).then_some(next)
 }
 
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_os = "macos", linux_host)))]
 #[derive(Default)]
 pub(crate) struct Owners;
 
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_os = "macos", linux_host)))]
 impl Owners {
     /// `None` on Android, where only the embedding app can answer.
-    pub(crate) async fn find(&self, flow: &FlowKey) -> Option<ProcessInfo> {
-        #[cfg(target_os = "macos")]
-        use darwin::find;
-        #[cfg(linux_host)]
-        use linux::find;
-        #[cfg(any(target_os = "macos", linux_host))]
-        {
-            let (network, src) = (flow.network, flow.src);
-            blocking(move || find(network, src)).await.flatten()
-        }
-        #[cfg(not(any(target_os = "macos", linux_host)))]
-        {
-            let _ = flow;
-            None
-        }
+    pub(crate) async fn find(&self, _flow: &FlowKey) -> Option<ProcessInfo> {
+        None
     }
 }
 

@@ -3,7 +3,7 @@
 //! `CONCORD_SINGBOX=<path to the sing-box binary> cargo test -p concord-engine
 //! --test singbox_interop -- --ignored`. It is its own test binary so that the failures its
 //! negative cases provoke never reach the log `server_interop` reads for listeners that did not
-//! start.
+//! start. The MASQUE cases go both ways.
 
 #![allow(
     clippy::disallowed_methods,
@@ -12,7 +12,7 @@
 
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
-use std::net::{Ipv4Addr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
 use std::sync::Arc;
@@ -26,6 +26,9 @@ use serde_json::{Value, json};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpStream, UdpSocket};
 use tokio::time::timeout;
+
+#[path = "singbox_interop/masque.rs"]
+mod masque;
 
 const PATIENCE: Duration = Duration::from_secs(10);
 const UUID: &str = "b831381d-6324-4d53-ad4f-8cda48b30811";
@@ -203,7 +206,11 @@ fn write_certificates(home: &Path) {
 
 /// A TLS 1.3 server for `inner.test` that echoes: the site REALITY borrows its handshake from.
 async fn tls13_echo() -> SocketAddr {
-    let made = rcgen::generate_simple_self_signed(vec!["inner.test".to_owned()]).unwrap();
+    let made = rcgen::generate_simple_self_signed(vec![
+        "inner.test".to_owned(),
+        "keeps-the-flight-past-the-512-bytes-reality-merges.test".to_owned(),
+    ])
+    .unwrap();
     let key = rustls_pki_types::PrivateKeyDer::try_from(made.signing_key.serialize_der()).unwrap();
     let config = rustls::ServerConfig::builder_with_provider(Arc::new(
         rustls::crypto::aws_lc_rs::default_provider(),
@@ -247,6 +254,10 @@ async fn start_concord(
         );
     }
     config.push_str("rules:\n  - MATCH,DIRECT\n");
+    run_concord(home, &config).await
+}
+
+async fn run_concord(home: &Path, config: &str) -> Arc<Engine> {
     std::fs::write(home.join("config.yaml"), config).unwrap();
     let engine = Engine::new(EngineConfig {
         sink: Arc::new(Quiet),
@@ -317,8 +328,12 @@ fn start_singbox(
         "outbounds": outbounds,
         "route": {"rules": rules, "final": "direct"},
     });
+    run_singbox(binary, dir, &config)
+}
+
+fn run_singbox(binary: &str, dir: &Path, config: &Value) -> SingBox {
     let path = dir.join("sing-box.json");
-    std::fs::write(&path, serde_json::to_vec_pretty(&config).unwrap()).unwrap();
+    std::fs::write(&path, serde_json::to_vec_pretty(config).unwrap()).unwrap();
     let log = dir.join("sing-box.log");
     let out = std::fs::File::create(&log).unwrap();
     let child = Command::new(binary)
@@ -359,23 +374,35 @@ async fn wait_listening(singbox: &mut SingBox, ports: &[u16]) {
 }
 
 async fn socks_connect(port: u16, target: SocketAddr) -> std::io::Result<TcpStream> {
-    let SocketAddr::V4(target) = target else {
-        panic!("IPv4 expected")
-    };
     let mut stream = TcpStream::connect((Ipv4Addr::LOCALHOST, port)).await?;
     stream.write_all(&[5, 1, 0]).await?;
     let mut method = [0u8; 2];
     stream.read_exact(&mut method).await?;
-    let mut request = vec![5, 1, 0, 1];
-    request.extend_from_slice(&target.ip().octets());
-    request.extend_from_slice(&target.port().to_be_bytes());
+    let mut request = vec![5, 1, 0];
+    push_address(&mut request, target);
     stream.write_all(&request).await?;
-    let mut reply = [0u8; 10];
+    let mut reply = [0u8; 4];
     stream.read_exact(&mut reply).await?;
     if reply[1] != 0 {
         return Err(std::io::Error::other(format!("SOCKS reply {}", reply[1])));
     }
+    let mut bound = vec![0u8; if reply[3] == 4 { 18 } else { 6 }];
+    stream.read_exact(&mut bound).await?;
     Ok(stream)
+}
+
+fn push_address(out: &mut Vec<u8>, addr: SocketAddr) {
+    match addr.ip() {
+        IpAddr::V4(ip) => {
+            out.push(1);
+            out.extend_from_slice(&ip.octets());
+        }
+        IpAddr::V6(ip) => {
+            out.push(4);
+            out.extend_from_slice(&ip.octets());
+        }
+    }
+    out.extend_from_slice(&addr.port().to_be_bytes());
 }
 
 /// Keeps the connection open, so the engine still lists it when the caller looks.
@@ -397,9 +424,6 @@ async fn socks_tcp(port: u16, target: SocketAddr) -> std::io::Result<TcpStream> 
 }
 
 async fn socks_udp(port: u16, target: SocketAddr) -> std::io::Result<()> {
-    let SocketAddr::V4(target) = target else {
-        panic!("IPv4 expected")
-    };
     let mut control = TcpStream::connect((Ipv4Addr::LOCALHOST, port)).await?;
     control.write_all(&[5, 1, 0]).await?;
     let mut method = [0u8; 2];
@@ -412,9 +436,8 @@ async fn socks_udp(port: u16, target: SocketAddr) -> std::io::Result<()> {
         u16::from_be_bytes([reply[8], reply[9]]),
     ));
     let socket = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await?;
-    let mut packet = vec![0, 0, 0, 1];
-    packet.extend_from_slice(&target.ip().octets());
-    packet.extend_from_slice(&target.port().to_be_bytes());
+    let mut packet = vec![0, 0, 0];
+    push_address(&mut packet, target);
     packet.extend_from_slice(b"datagram");
     let mut buf = [0u8; 512];
     for _ in 0..5 {

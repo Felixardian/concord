@@ -4,11 +4,11 @@ use std::sync::Arc;
 use std::time::SystemTime;
 
 use aws_lc_rs::aead::AES_128_GCM;
-use bytes::BytesMut;
+use bytes::{Buf, BytesMut};
 use concord_common::stream_buffer::BufferRequirements;
 
 use super::codec::{Decode, Encode};
-use super::frame::{Aead, Chunk};
+use super::frame::Aead;
 use super::v6_profile::Profile;
 use crate::util::{invalid_data, unix_secs};
 
@@ -60,6 +60,8 @@ struct Encrypted {
     aead: Aead,
     salt: [u8; SALT],
     salt_sent: bool,
+    /// Holds a record's prefix and padding, which its two seals authenticate.
+    padding: Vec<u8>,
 }
 
 struct Shape {
@@ -88,6 +90,7 @@ impl Sealer {
             aead: Aead::new(&AES_128_GCM, psk, &salt)?,
             salt,
             salt_sent: false,
+            padding: Vec::new(),
         })))
     }
 
@@ -165,37 +168,35 @@ impl Encrypted {
                 .padding_len(shape.seq, payload.len(), prefix_len, salt_len)
         });
         let body_len = payload.len() + if payload.is_empty() { 0 } else { TAG };
-        let start = out.len();
-        out.resize(
-            start + salt_len + prefix_len + HEADER + TAG + pad_len + body_len,
-            0,
-        );
-        let record = out.get_mut(start..).unwrap_or_default();
-        let (salt, rest) = record.split_at_mut(salt_len);
-        let (prefix, rest) = rest.split_at_mut(prefix_len);
-        let (head, rest) = rest.split_at_mut(HEADER + TAG);
-        let (pad, body) = rest.split_at_mut(pad_len);
+        out.reserve(salt_len + prefix_len + HEADER + TAG + pad_len + body_len);
+        self.padding.clear();
+        self.padding.resize(prefix_len + pad_len, 0);
+        let (prefix, pad) = self.padding.split_at_mut(prefix_len);
         if let Some(Shape {
             profile: p, seq, ..
         }) = shape
         {
             if salt_len > 0 {
+                let start = out.len();
+                out.resize(start + salt_len, 0);
+                let salt = out.split_at_mut(start).1;
                 p.fill(u32::MAX, salt);
                 p.put_salt(&self.salt, salt);
             }
             p.fill(*seq, prefix);
             p.fill(*seq, pad);
         } else if salt_len > 0 {
-            salt.copy_from_slice(&self.salt);
+            out.extend_from_slice(&self.salt);
         }
-        head.split_at_mut(HEADER)
-            .0
-            .copy_from_slice(&record_header(pad_len, payload.len()));
-        self.aead.seal(head, prefix)?;
+        out.extend_from_slice(prefix);
+        self.aead
+            .append(out, &record_header(pad_len, payload.len()), prefix)?;
+        let pad_start = out.len();
+        out.extend_from_slice(pad);
         if !payload.is_empty() {
-            body.split_at_mut(payload.len()).0.copy_from_slice(payload);
-            self.aead.seal(body, pad)?;
+            self.aead.append(out, payload, pad)?;
             if let Some(Shape { profile, seq, .. }) = shape {
+                let (pad, body) = out.split_at_mut(pad_start).1.split_at_mut(pad_len);
                 profile.interleave(*seq, pad, body);
             }
         }
@@ -358,7 +359,7 @@ impl Decode for Opener {
         };
         need.saturating_sub(buffered).max(1)
     }
-    fn open(&mut self, input: &mut BytesMut, plain: &mut BytesMut) -> io::Result<Option<Chunk>> {
+    fn frame(&mut self, input: &mut BytesMut) -> io::Result<Option<usize>> {
         if !self.init(input)? {
             return Ok(None);
         }
@@ -372,24 +373,28 @@ impl Decode for Opener {
         if input.len() < len {
             return Ok(None);
         }
-        let mut body = input.split_to(len);
-        let (pad, sealed) = body.split_at_mut(head.padding);
-        let chunk = if head.payload == 0 {
-            Chunk::Zero
-        } else {
-            if let Some(p) = self.mode.profile() {
-                p.interleave(head.seq, pad, sealed);
-            }
-            let data = if let Some(aead) = &mut self.aead {
-                aead.open(sealed, pad)?
-            } else {
-                sealed
-            };
-            plain.extend_from_slice(data);
-            Chunk::Data
+        let payload = head.payload;
+        if payload == 0 {
+            input.advance(len);
+            self.pending = None;
+        }
+        Ok(Some(payload))
+    }
+    fn open_body(&mut self, input: &mut BytesMut, plain: &mut [u8]) -> io::Result<()> {
+        let Some(head) = self.pending.take() else {
+            return Err(invalid_data("snell v6 record body before its header"));
         };
-        self.pending = None;
-        Ok(Some(chunk))
+        let mut body = input.split_to(head.body_len(&self.mode));
+        let (pad, sealed) = body.split_at_mut(head.padding);
+        if let Some(p) = self.mode.profile() {
+            p.interleave(head.seq, pad, sealed);
+        }
+        if let Some(aead) = &mut self.aead {
+            aead.open_to(sealed, plain, pad)
+        } else {
+            plain.copy_from_slice(sealed);
+            Ok(())
+        }
     }
 }
 

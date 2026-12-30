@@ -1,8 +1,9 @@
 use std::io;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::{Arc, OnceLock};
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
+use concord_common::dns_relay::DNS_TIMEOUT;
 #[cfg(test)]
 use concord_common::mesh::NameClaim;
 use concord_common::mesh::{
@@ -21,8 +22,6 @@ use tokio::time::timeout;
 
 use crate::flow::FlowState;
 use crate::runtime::{LiveOptions, Runtime};
-
-const DNS_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// A script's own requests go out as the core's, which are not asked, so no rule script
 /// waits on a run of itself.
@@ -66,7 +65,8 @@ fn rule_request(flow: &FlowState, state: &RouteState) -> RuleScriptRequest {
     }
 }
 
-pub(crate) struct MatchedRule {
+#[derive(Clone, Debug)]
+pub struct MatchedRule {
     pub type_name: Arc<str>,
     pub payload: Arc<str>,
     pub index: Option<u32>,
@@ -185,7 +185,10 @@ impl Decision {
         let open = self.smart
             || self.rematched
             || self.exit_group.is_some()
-            || matches!(self.leaf.underlay(), Underlay::Policy(_) | Underlay::Dialer)
+            || matches!(
+                self.leaf.underlay(),
+                Underlay::Policy(_) | Underlay::Dialer(_)
+            )
             || runtime.usable_mesh(flow).is_some()
             || matches!(info.kind, OutboundKind::Tailscale | OutboundKind::EasyTier);
         (!open).then(|| {
@@ -251,7 +254,7 @@ impl Decision {
 }
 
 pub(crate) async fn lookup_process(flow: &mut FlowState, runtime: &Runtime) {
-    if flow.process_looked_up {
+    if flow.process_looked_up || flow.trial.is_some() {
         return;
     }
     flow.process_looked_up = true;
@@ -452,13 +455,18 @@ async fn match_rules(
     touch: Touch,
     host_key: Option<&str>,
 ) -> io::Result<Decision> {
-    let mut run = if touch == Touch::Yes {
+    let mut run = if flow.trial.is_some() {
+        runtime.program.start_trial()
+    } else if touch == Touch::Yes {
         runtime.program.start()
     } else {
         runtime.program.start_uncounted()
     };
     let mut rematch_chain = Vec::new();
     let decision = walk_rules(&mut run, flow, runtime, touch, host_key, &mut rematch_chain).await;
+    if let Some(undecided) = &mut flow.trial {
+        *undecided = run.undecided().into();
+    }
     let (observed, http_pending) = run.finish();
     flow.observed = observed;
     decision.map(|mut decision| {
@@ -482,8 +490,7 @@ async fn walk_rules<'a>(
         .reads_network()
         .then(|| runtime.network_identity())
         .flatten();
-    let mut ctx = MatchCtx::new(&runtime.geo).with_network(network.as_deref());
-    ctx.dscp = flow.dscp;
+    let ctx = MatchCtx::new(&runtime.geo).with_network(network.as_deref());
     let mut state = flow.route_state();
     if state.special_rules.is_some() {
         run.restart(state.special_rules.as_deref());
@@ -519,9 +526,9 @@ async fn walk_rules<'a>(
                 // chains of this one would be dropped.
                 let look = |name: &str| match touch {
                     Touch::Yes => runtime.outbounds.preview(name, &flow.meta, host_key),
-                    Touch::No => runtime
-                        .outbounds
-                        .resolve(name, &flow.meta, host_key, Touch::No),
+                    Touch::No | Touch::Peek => {
+                        runtime.outbounds.resolve(name, &flow.meta, host_key, touch)
+                    }
                 };
                 let (target, candidate) = match look(target) {
                     Resolved::Rematch(route) => {
@@ -569,7 +576,7 @@ async fn walk_rules<'a>(
     }
 }
 
-fn matched_rule(program: &RouteProgram, rule: RuleRef) -> MatchedRule {
+pub(crate) fn matched_rule(program: &RouteProgram, rule: RuleRef) -> MatchedRule {
     MatchedRule {
         type_name: program.shared_type_name(rule),
         payload: Arc::from(program.rule_at(rule).payload),

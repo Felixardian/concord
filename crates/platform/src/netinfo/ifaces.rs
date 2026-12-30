@@ -1,6 +1,7 @@
 use std::ffi::{CStr, CString};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
+use super::select::Subnet;
 use crate::InterfaceInfo;
 
 pub fn index_of(name: &str) -> Option<u32> {
@@ -10,7 +11,7 @@ pub fn index_of(name: &str) -> Option<u32> {
     (index != 0).then_some(index)
 }
 
-#[cfg(any(target_os = "macos", test))]
+#[cfg(any(target_os = "macos", target_os = "ios", test))]
 pub fn name_of(index: u32) -> Option<String> {
     let mut buf = [0 as libc::c_char; libc::IF_NAMESIZE];
     // SAFETY: `buf` holds IF_NAMESIZE bytes, the most written, and success NUL-terminates it.
@@ -83,6 +84,21 @@ pub(super) fn walk(mut each: impl FnMut(&CStr, u32, IpAddr, u8)) {
         }
         libc::freeifaddrs(head);
     }
+}
+
+/// Those of the interfaces that are up.
+pub fn subnets() -> Vec<Subnet> {
+    let mut subnets = Vec::new();
+    walk(|name, flags, addr, prefix| {
+        if flags & libc::IFF_UP as u32 != 0 {
+            subnets.push(Subnet {
+                name: name.to_string_lossy().into_owned(),
+                addr,
+                prefix,
+            });
+        }
+    });
+    subnets
 }
 
 pub fn by_name(name: &str) -> Option<InterfaceInfo> {

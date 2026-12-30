@@ -8,9 +8,9 @@ use concord_config::mitm::module::{Environment, ModuleInput};
 use concord_config::mitm::modules::AppliedModule;
 use concord_download::Fetcher;
 use concord_mitm::{
-    Body, CaError, CertificateInfo, EVENT_NETWORK_CHANGED, Exchange, ExchangeList, ExchangeQuery,
-    Limits, LocalClock, Mitm, MitmEnv, ModuleView, QueryAnswer, RawConfig as MitmConfig,
-    ScriptOutput, Validation,
+    Body, BodyPart, CaError, CertificateInfo, EVENT_NETWORK_CHANGED, Exchange, ExchangeList,
+    ExchangeQuery, Limits, LocalClock, MemoryLine, MemoryShort, Mitm, MitmEnv, ModuleView,
+    QueryAnswer, RawConfig as MitmConfig, ScriptOutput, Validation,
 };
 use concord_platform::HomeDir;
 use concord_tls::TrustStore;
@@ -26,6 +26,7 @@ pub(crate) use self::store::{ResourceStore as ModuleResources, StoreHandles};
 use super::NOT_INITIALIZED;
 use super::events::OrderedEvents;
 use crate::error::Failure;
+use crate::host::MemoryBudget;
 
 mod disk;
 mod index;
@@ -68,15 +69,14 @@ impl ActiveTerm {
     }
 }
 
-#[derive(Default)]
-struct HostSettings {
-    capture: bool,
-    trusted_ca: Option<String>,
+/// What the host has set, for an engine that starts.
+pub(crate) struct HostSettings {
+    pub running: bool,
+    pub capture: bool,
+    pub trusted_ca: Option<String>,
 }
 
-/// The MITM engine and the host settings that outlive it.
 pub struct MitmService {
-    settings: std::sync::Mutex<HostSettings>,
     active: ArcSwapOption<ActiveMitm>,
     table: Arc<ConnTable>,
     fetcher: Arc<dyn Fetcher>,
@@ -92,7 +92,6 @@ impl MitmService {
         events: OrderedEvents,
     ) -> Self {
         MitmService {
-            settings: std::sync::Mutex::new(HostSettings::default()),
             active: ArcSwapOption::empty(),
             table,
             fetcher,
@@ -114,15 +113,15 @@ impl MitmService {
     }
 
     /// Closes what is active, under `gate`, only once the engine and store of `home` are ready to
-    /// take its place.
+    /// take its place. The caller holds the config's turn, as whoever changes `settings` does.
     pub(crate) async fn start(
         &self,
         home: &Arc<HomeDir>,
         tunnel: &Tunnel,
         tasks: Tasks,
-        pressure: &crate::oom::PressureArbiter,
+        pressure: &Arc<crate::oom::PressureArbiter>,
         resources: &crate::ResourceProfile,
-        running: bool,
+        settings: HostSettings,
     ) {
         let handles = StoreHandles {
             home: home.clone(),
@@ -134,13 +133,24 @@ impl MitmService {
         };
         let new_store = ResourceStore::open(handles);
 
+        let arbiter = Arc::downgrade(pressure);
         let mitm = Arc::new(Mitm::new(MitmEnv {
             home: home.clone(),
-            trust: TrustStore::from_parts(Vec::new(), &[], Vec::new()),
             dialer: tunnel.upstream_dialer(),
             clock: Arc::new(DeviceClock),
             ceilings: resources.mitm,
-            memory: resources.mitm_memory(),
+            memory: resources
+                .memory
+                .map(MemoryBudget::thresholds)
+                .map(|lines| MemoryLine {
+                    below: lines.trigger,
+                    armed: lines.armed,
+                    reached: Box::new(move || {
+                        if let Some(pressure) = arbiter.upgrade() {
+                            pressure.line_reached();
+                        }
+                    }),
+                }),
             events: self.events.sink().clone(),
             tasks,
         }));
@@ -150,12 +160,9 @@ impl MitmService {
             prev.store.close_async(&prev.mitm).await;
         }
 
-        // Read capture/trusted_ca inside the same mutex boundary as publishing `active`,
-        // so concurrent host setting updates either precede this snapshot or observe the new `mitm`.
-        let settings = concord_common::sync::lock(&self.settings);
         mitm.set_capture(settings.capture);
-        mitm.set_trusted_ca(settings.trusted_ca.clone());
-        mitm.set_running(running);
+        mitm.set_trusted_ca(settings.trusted_ca);
+        mitm.set_running(settings.running);
         tunnel.set_interceptor(mitm.interceptor());
         pressure.install_mitm(|effective| {
             mitm.set_pressure(effective);
@@ -164,7 +171,6 @@ impl MitmService {
                 store: new_store,
             })));
         });
-        drop(settings);
         drop(prev);
     }
 
@@ -251,8 +257,9 @@ impl MitmService {
         Ok(self.started()?.exchange(id))
     }
 
-    pub fn body(&self, id: i64, response: bool) -> Result<Option<Body>, Failure> {
-        Ok(self.started()?.body(id, response))
+    pub fn body(&self, id: i64, response: bool, part: BodyPart) -> Result<Option<Body>, Failure> {
+        let body = self.started()?.body(id, response, part);
+        body.map_err(|MemoryShort| Failure::EngineBusy("memory_short"))
     }
 
     /// Waits for `gate` and compiles the section before any profile state is published.
@@ -270,6 +277,7 @@ impl MitmService {
         trust: Arc<TrustStore>,
         pins: Arc<concord_mitm::Pins>,
         tasks: Tasks,
+        etag_support: bool,
     ) -> Result<PreparedApply, Failure> {
         let active = term.0;
         let applied = Arc::new(Applied {
@@ -279,25 +287,12 @@ impl MitmService {
             trust,
             pins,
             tasks,
+            etag_support,
         });
         active
             .store
             .prepare_apply(active.mitm.clone(), applied)
             .await
-    }
-
-    /// Commits the candidate in memory alongside the main profile, still under its `gate`.
-    ///
-    /// `trusted_ca` is published in the same step as the section, and remembered.
-    pub(crate) fn commit_apply_locked(
-        &self,
-        prepared: PreparedApply,
-        trusted_ca: Option<String>,
-    ) -> PostCommitWork {
-        concord_common::sync::lock(&self.settings)
-            .trusted_ca
-            .clone_from(&trusted_ca);
-        prepared.commit(trusted_ca)
     }
 
     pub(crate) async fn finish_post_commit(&self, work: PostCommitWork) {
@@ -315,10 +310,19 @@ impl MitmService {
             .collect())
     }
 
-    /// Fetches again the remote files of the module `name`, or of every module.
-    pub fn fetch_module(&self, name: Option<String>) -> Result<(), Failure> {
+    /// Fetches again the remote files of the module `name`, or only the one at `url`, or those of
+    /// every module.
+    pub fn fetch_module(&self, name: Option<String>, url: Option<String>) -> Result<(), Failure> {
         let active = self.active()?;
-        let which = name.map_or(Refetch::All, Refetch::Module);
+        let which = match (name, url) {
+            (None, None) => Refetch::All,
+            (Some(name), None) => Refetch::Module(name),
+            (Some(name), Some(url)) => Refetch::File(name, url),
+            (None, Some(_)) => {
+                let detail = "a url needs the name of its module";
+                return Err(Failure::InvalidArguments(detail.to_string()));
+            }
+        };
         active.store.fill(active.mitm.clone(), which)
     }
 
@@ -335,16 +339,12 @@ impl MitmService {
     }
 
     pub(crate) fn set_capture(&self, on: bool) {
-        let mut settings = concord_common::sync::lock(&self.settings);
-        settings.capture = on;
         if let Some(active) = self.active.load_full() {
             active.mitm.set_capture(on);
         }
     }
 
     pub(crate) fn set_trusted_ca(&self, fingerprint: Option<String>) {
-        let mut settings = concord_common::sync::lock(&self.settings);
-        settings.trusted_ca.clone_from(&fingerprint);
         if let Some(active) = self.active.load_full() {
             active.mitm.set_trusted_ca(fingerprint);
         }

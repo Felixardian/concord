@@ -50,8 +50,7 @@ pub(crate) fn check(root: &Path) -> Result<(), String> {
                 .into_iter()
                 .map(|problem| format!("vendor/{name}: {problem}")),
         );
-        let go_module = root.join("vendor").join(name).join("go.mod").is_file();
-        problems.extend(checksum_problem(section, go_module));
+        problems.extend(checksum_problem(section));
     }
     problems.extend(need_problems(root, &blocks)?);
     if problems.is_empty() {
@@ -175,10 +174,8 @@ fn sections(blocks: &[Block<'_>]) -> Result<BTreeMap<String, Section>, String> {
     }
 }
 
-/// A crates.io package's section states the SHA-256 of the `.crate` it unpacks; a Go module is
-/// pinned by `go.sum` instead.
-fn checksum_problem(section: &Section, go_module: bool) -> Option<String> {
-    (!go_module && !section.checksum).then(|| {
+fn checksum_problem(section: &Section) -> Option<String> {
+    (!section.checksum).then(|| {
         format!(
             "{PATCHES}: `## {}` does not state its package archive checksum or git revision",
             section.heading
@@ -186,15 +183,9 @@ fn checksum_problem(section: &Section, go_module: bool) -> Option<String> {
     })
 }
 
-/// A listed name covers a path when it is the path, a trailing part of it after a `/`, a
-/// suffix starting with `*` (such as `*_test.go`), or a directory (ending in `/`) the path is
-/// under.
 fn covers(listed: &str, path: &str) -> bool {
     if let Some(dir) = listed.strip_suffix('/') {
         return path.starts_with(&format!("{dir}/"));
-    }
-    if let Some(suffix) = listed.strip_prefix('*') {
-        return path.ends_with(suffix);
     }
     path == listed || path.ends_with(&format!("/{listed}"))
 }
@@ -456,7 +447,7 @@ fn change_key(row: &[String]) -> String {
     format!("`{} | {}`", row[0], row[1])
 }
 
-/// A proof names tests as backticked `<file>::<function>`, declared in that Rust or Go file's code rather than in a
+/// A proof names tests as backticked `<file>::<function>`, declared in that Rust file's code rather than in a
 /// string or comment, and files as backticked paths to regular files, or says `none:` and why.
 fn proof_problems(root: &Path, proof: &str) -> Vec<String> {
     if let Some(reason) = proof.strip_prefix("none:") {
@@ -476,27 +467,22 @@ fn proof_problems(root: &Path, proof: &str) -> Vec<String> {
                 return (!root.join(name).is_file())
                     .then(|| format!("names `{name}`, which is not a file"));
             };
-            let extension = Path::new(file).extension().and_then(|ext| ext.to_str());
-            if !matches!(extension, Some("rs" | "go")) {
-                return Some(format!(
-                    "names `{name}`, but `{file}` is not a Rust or Go file"
-                ));
+            if Path::new(file)
+                .extension()
+                .is_none_or(|extension| extension != "rs")
+            {
+                return Some(format!("names `{name}`, but `{file}` is not a Rust file"));
             }
             let Ok(text) = std::fs::read_to_string(root.join(file)) else {
                 return Some(format!("names `{name}`, but `{file}` does not exist"));
             };
-            let declared = match extension {
-                Some("rs") => match syn::parse_file(&text) {
-                    Ok(parsed) => rust_declares(&parsed.items, function),
-                    Err(err) => {
-                        return Some(format!(
-                            "names `{name}`, but `{file}` does not parse: {err}"
-                        ));
-                    }
-                },
-                _ => go_declares(&text, function),
-            };
-            (!declared).then(|| format!("names `{name}`, but `{file}` declares no `{function}`"))
+            match syn::parse_file(&text) {
+                Ok(parsed) => (!rust_declares(&parsed.items, function))
+                    .then(|| format!("names `{name}`, but `{file}` declares no `{function}`")),
+                Err(err) => Some(format!(
+                    "names `{name}`, but `{file}` does not parse: {err}"
+                )),
+            }
         })
         .collect()
 }
@@ -515,60 +501,6 @@ fn rust_declares(items: &[syn::Item], function: &str) -> bool {
             .any(|item| matches!(item, syn::ImplItem::Fn(method) if method.sig.ident == function)),
         _ => false,
     })
-}
-
-/// Whether a line of Go code, not of a comment or raw string, opens with `func function` or with a method
-/// `func (receiver) function`.
-fn go_declares(text: &str, function: &str) -> bool {
-    go_code_lines(text).into_iter().any(|line| {
-        let Some(rest) = line.strip_prefix("func ") else {
-            return false;
-        };
-        let rest = match rest.strip_prefix('(') {
-            Some(receiver) => receiver.split_once(") ").map_or("", |(_, name)| name),
-            None => rest,
-        };
-        rest.strip_prefix(function)
-            .is_some_and(|after| after.starts_with(['(', '[']))
-    })
-}
-
-/// The lines of Go source that begin as code, outside a block comment or a raw string.
-fn go_code_lines(text: &str) -> Vec<&str> {
-    let (mut comment, mut raw) = (false, false);
-    let mut code = Vec::new();
-    for line in text.lines() {
-        if !comment && !raw {
-            code.push(line);
-        }
-        let mut chars = line.chars().peekable();
-        while let Some(c) = chars.next() {
-            if comment {
-                comment = !(c == '*' && chars.next_if_eq(&'/').is_some());
-                continue;
-            }
-            if raw {
-                raw = c != '`';
-                continue;
-            }
-            match c {
-                '/' if chars.next_if_eq(&'/').is_some() => break,
-                '/' if chars.next_if_eq(&'*').is_some() => comment = true,
-                '`' => raw = true,
-                '"' | '\'' => {
-                    while let Some(d) = chars.next() {
-                        if d == '\\' {
-                            chars.next();
-                        } else if d == c {
-                            break;
-                        }
-                    }
-                }
-                _ => {}
-            }
-        }
-    }
-    code
 }
 
 #[cfg(test)]
@@ -643,8 +575,6 @@ mod tests {
         assert!(!covers("io.rs", "src/relay/crypto_io.rs"));
         assert!(covers("benches/", "benches/send.rs"));
         assert!(!covers("benches/", "src/benches.rs"));
-        assert!(covers("*_test.go", "net/dns/manager_test.go"));
-        assert!(!covers("*_test.go", "net/dns/manager.go"));
     }
 
     const TABLES: &str = "### Upstream route\n\nProse.\n\n| Crate | Change | Upstream | Route |\n|---|---|---|---|\n\
@@ -815,21 +745,10 @@ mod tests {
         );
         write("other.rs", "fn elsewhere() {}\n");
         write("broken.rs", "fn real( {\n");
-        write(
-            "node_test.go",
-            "func TestReal(t *testing.T) {}\nfunc (s *Server) Logout() {}\nfunc Map[K comparable]() {}\n\
-             // func Commented() {}\n/*\nfunc Blocked() {}\n*/\nvar s = `\nfunc Raw() {}\n`\n\
-             var t = \"/*\"\nfunc AfterQuote() {}\n",
-        );
         write("notes.md", "");
         std::fs::create_dir(root.path().join("tests")).unwrap();
         let check = |proof: &str| proof_problems(root.path(), proof);
         assert!(check("`lib.rs::real`, `lib.rs::inner`, `lib.rs::method`, `notes.md`").is_empty());
-        assert!(
-            check("`node_test.go::TestReal`, `node_test.go::Logout`, `node_test.go::Map`")
-                .is_empty()
-        );
-        assert!(check("`node_test.go::AfterQuote`").is_empty());
         assert!(check("none: needs a Windows handle no test can forge").is_empty());
         for missing in ["quoted", "commented", "blocked", "rea"] {
             let found = check(&format!("`lib.rs::{missing}`"));
@@ -838,14 +757,10 @@ mod tests {
                 "{found:?}"
             );
         }
-        for missing in ["Commented", "Blocked", "Raw", "Test"] {
-            let found = check(&format!("`node_test.go::{missing}`"));
-            assert!(found[0].contains("declares no"), "{found:?}");
-        }
         assert!(check("`other.rs::real`")[0].contains("`other.rs` declares no `real`"));
         assert!(check("`broken.rs::real`")[0].contains("does not parse"));
         assert!(check("`gone.rs::real`")[0].contains("`gone.rs` does not exist"));
-        assert!(check("`notes.md::real`")[0].contains("is not a Rust or Go file"));
+        assert!(check("`notes.md::real`")[0].contains("is not a Rust file"));
         assert!(check("`missing.rs`")[0].contains("is not a file"));
         assert!(check("`tests`")[0].contains("`tests`, which is not a file"));
         assert!(check("none:")[0].contains("without a reason"));
@@ -917,7 +832,7 @@ mod tests {
         );
         let found = sections(&blocks(&mio.replace("\n\nThe", "\n# Archive notes\n\nThe"))).unwrap();
         assert!(!found["mio"].checksum && found["mio"].files.is_empty());
-        assert!(checksum_problem(&found["mio"], false).is_some());
+        assert!(checksum_problem(&found["mio"]).is_some());
         for (open, close) in [("```", "```"), ("~~~~ text", "~~~~"), ("  ```rust", "````")] {
             let fenced = mio
                 .replace("The package", &format!("{open}\nThe package"))
@@ -966,9 +881,9 @@ mod tests {
              ## swapped 1.0\n\nThe package archive checksum is `{revision}`.\n"
         );
         let found = sections(&blocks(&patches)).unwrap();
-        assert_eq!(checksum_problem(&found["whole"], false), None);
-        assert!(checksum_problem(&found["short"], false).is_some());
-        assert!(checksum_problem(&found["swapped"], false).is_some());
+        assert_eq!(checksum_problem(&found["whole"]), None);
+        assert!(checksum_problem(&found["short"]).is_some());
+        assert!(checksum_problem(&found["swapped"]).is_some());
     }
 
     #[test]
@@ -976,26 +891,19 @@ mod tests {
         let hash = "a".repeat(64);
         let patches = format!(
             "## stated 1.0\n\nThe package archive checksum is `{hash}`.\n\n## missing 2.0\n\n- `x.rs`: y\n\n\
-             ## short 3.0\n\nThe package archive checksum is `abc`.\n\n\
-             ## mio 1.2.4\n\nGo module `m`, wired into `go.mod`.\n\n## tailscale v0\n\nGo module `m`.\n"
+             ## short 3.0\n\nThe package archive checksum is `abc`.\n"
         );
         let found = sections(&blocks(&patches)).unwrap();
-        assert_eq!(checksum_problem(&found["stated"], false), None);
+        assert_eq!(checksum_problem(&found["stated"]), None);
         assert!(
-            checksum_problem(&found["missing"], false)
+            checksum_problem(&found["missing"])
                 .unwrap()
                 .contains("## missing 2.0")
         );
         assert!(
-            checksum_problem(&found["short"], false)
+            checksum_problem(&found["short"])
                 .unwrap()
                 .contains("## short 3.0")
         );
-        assert!(
-            checksum_problem(&found["mio"], false)
-                .unwrap()
-                .contains("## mio 1.2.4")
-        );
-        assert_eq!(checksum_problem(&found["tailscale"], true), None);
     }
 }

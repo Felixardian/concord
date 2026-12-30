@@ -2,8 +2,9 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
 
 use arc_swap::ArcSwap;
-use concord_common::backoff::{GEO_RETRY_CAP, provider_backoff};
+use concord_common::backoff::{Attempt, GEO_RETRY_CAP, retry_until_loaded};
 use concord_common::budget::DEFAULT_GEO_LIMIT;
+use concord_common::resets::Resets;
 use concord_common::sync::lock;
 use concord_common::{
     CoreEvent, EventSink, Fetch, Refresh, ResourceKind, ResourcePhase, ResourceUpdate,
@@ -49,6 +50,7 @@ pub(crate) struct GeoUpdater {
     home: Mutex<Option<Arc<HomeDir>>>,
     events: Arc<dyn EventSink>,
     route: Arc<RouteCounters>,
+    network: Resets,
     auto: Mutex<Option<(CancellationToken, u32)>>,
     /// Ends the schedule and every update still downloading; shutdown cancels it and init
     /// renews it.
@@ -115,6 +117,7 @@ impl GeoUpdater {
             home: Mutex::new(None),
             events,
             route,
+            network: Resets::default(),
             auto: Mutex::new(None),
             stop: Mutex::new(CancellationToken::new()),
             tasks,
@@ -321,7 +324,7 @@ impl GeoUpdater {
             self.tasks.spawn(async move {
                 tokio::select! {
                     () = stop.cancelled() => {}
-                    () = updater.fetch_until_loaded(file, &*fetcher, &answered) => {}
+                    () = updater.fetch_until_loaded(file, &*fetcher, &stop, &answered) => {}
                 }
             });
         }
@@ -331,18 +334,31 @@ impl GeoUpdater {
         &self,
         file: GeoFile,
         fetcher: &dyn Fetcher,
+        stop: &CancellationToken,
         answered: &CancellationToken,
     ) {
         answered.cancelled().await;
-        let mut failures = 0;
-        while self.store.ensure(file).is_err() {
-            let urls = self.urls.load_full();
-            if let Err(err) = self.fetch_missing(file, &urls, fetcher).await {
-                tracing::warn!("[GEO] {err}");
-                sleep(provider_backoff(failures, GEO_RETRY_CAP)).await;
-                failures = failures.saturating_add(1);
+        let load = || async {
+            while self.store.ensure(file).is_err() {
+                let urls = self.urls.load_full();
+                if let Err(err) = self.fetch_missing(file, &urls, fetcher).await {
+                    tracing::warn!("[GEO] {err}");
+                    return Attempt::Retry;
+                }
             }
+            Attempt::Loaded
+        };
+        let moved = || {
+            let ticket = self.network.ticket();
+            async move { ticket.reset().await }
+        };
+        if matches!(load().await, Attempt::Retry) {
+            retry_until_loaded(GEO_RETRY_CAP, stop, moved, load).await;
         }
+    }
+
+    pub fn network_changed(&self) {
+        self.network.bump();
     }
 
     /// A file on disk that does not parse is replaced, as `geodata.InitGeoSite` does.
@@ -949,6 +965,62 @@ mod tests {
         assert_eq!(std::fs::read(store.path(GeoFile::GeoSite)).unwrap(), good);
     }
 
+    /// Fails its first two downloads, then answers with the body, and keeps when each was asked.
+    struct Offline {
+        start: tokio::time::Instant,
+        asked: Mutex<Vec<u64>>,
+        body: Body,
+    }
+
+    #[async_trait::async_trait]
+    impl Fetcher for Offline {
+        async fn get_into(
+            &self,
+            request: FetchRequest,
+            sink: &mut (dyn tokio::io::AsyncWrite + Send + Unpin),
+        ) -> Result<FetchHead, FetchError> {
+            let asked = {
+                let mut asked = lock(&self.asked);
+                asked.push(self.start.elapsed().as_secs());
+                asked.len()
+            };
+            if asked < 3 {
+                let offline = std::io::ErrorKind::NetworkUnreachable;
+                return Err(FetchError::from_io(offline.into()));
+            }
+            self.body.get_into(request, sink).await
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_file_the_rules_wait_for_is_fetched_again_when_the_network_changes() {
+        let dir = tempfile::tempdir().unwrap();
+        let sink: Arc<dyn EventSink> = Arc::new(NullSink);
+        let store = Arc::new(GeoStore::new(dir.path()));
+        let geo = GeoUpdater::new(
+            store.clone(),
+            sink.clone(),
+            Arc::new(RouteCounters::new(sink, Default::default())),
+            TaskTracker::new(),
+        );
+        geo.set_home(Arc::new(HomeDir::new(dir.path())));
+        let fetcher = Offline {
+            start: tokio::time::Instant::now(),
+            asked: Mutex::default(),
+            body: Body(site("CN", "a.cn")),
+        };
+        let (stop, answered) = (CancellationToken::new(), CancellationToken::new());
+        answered.cancel();
+        let change = async {
+            sleep(Duration::from_secs(13)).await;
+            geo.network_changed();
+        };
+        let fetching = geo.fetch_until_loaded(GeoFile::GeoSite, &fetcher, &stop, &answered);
+        tokio::join!(fetching, change);
+        assert_eq!(*lock(&fetcher.asked), [0, 10, 13]);
+        assert!(store.ensure(GeoFile::GeoSite).is_ok());
+    }
+
     #[tokio::test]
     async fn the_install_of_a_dropped_caller_is_waited_for_and_reports_what_it_did() {
         let dir = tempfile::tempdir().unwrap();
@@ -1144,7 +1216,7 @@ mod tests {
         let grown = dir.path().join("grown.dat");
         std::fs::write(&grown, vec![b'g'; 4096]).unwrap();
         let fd_err =
-            crate::resources::fetch::digest_open_stream(std::fs::File::open(&grown).unwrap(), 1024)
+            concord_download::digest_open_stream(std::fs::File::open(&grown).unwrap(), 1024)
                 .unwrap_err();
         assert_eq!(BudgetExceeded::from_io(&fd_err).unwrap().limit, 1024);
 

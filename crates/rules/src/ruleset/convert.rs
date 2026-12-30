@@ -1,10 +1,9 @@
-//! `rule_set.compile` and `rule_set.dump`: text or YAML to `.mrs`, and `.mrs` back to text.
+//! What a rule set holds, for `ruleSet.inspect`, and `ruleSet.dump`: `.mrs` back to text.
 
-use std::borrow::Cow;
 use std::net::IpAddr;
 
 use concord_common::budget::{BudgetExceeded, ByteBudget, DEFAULT_MRS_INFLATE_LIMIT};
-use concord_common::cidr::{IpCidrSet, parse_prefix};
+use concord_common::cidr::{parse_prefix, width};
 use serde_json::Value;
 
 use super::{Behavior, Format, insert_domain, lines};
@@ -23,19 +22,10 @@ pub struct SetInfo {
     pub format: Format,
 }
 
-#[derive(Debug)]
-pub struct CompiledRuleSet {
-    pub info: SetInfo,
-    /// The `.mrs` bytes to write beside the source; `None` when the set stays as it is.
-    pub mrs: Option<Vec<u8>>,
-}
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum CompileSetError {
     #[error("rule set has no usable entries")]
     Empty,
-    #[error("rule set mixes domains and IP ranges")]
-    Mixed,
     #[error("rule set is not a readable mrs file")]
     Invalid,
     #[error("rule set exceeds size limit: {0}")]
@@ -50,7 +40,6 @@ impl CompileSetError {
     pub fn code(self) -> &'static str {
         match self {
             CompileSetError::Empty => "rule_set_empty",
-            CompileSetError::Mixed => "rule_set_mixed",
             CompileSetError::Invalid => "rule_set_invalid",
             CompileSetError::Budget(_) => "rule_set_too_large",
         }
@@ -126,28 +115,15 @@ impl BareLine {
         } else if let Some((ip, bits)) = parse_prefix(entry) {
             BareLine::Range(ip, bits)
         } else if let Ok(ip) = entry.parse::<IpAddr>() {
-            BareLine::Range(ip, if ip.is_ipv4() { 32 } else { 128 })
+            BareLine::Range(ip, width(ip))
         } else {
             BareLine::Domain
         }
     }
 }
 
-/// A bare address as the prefix an IP set takes.
-pub(super) fn as_prefix(entry: &str) -> Cow<'_, str> {
-    if entry.contains('/') {
-        return entry.into();
-    }
-    match entry.parse::<IpAddr>() {
-        Ok(ip) => format!("{ip}/{}", if ip.is_ipv4() { 32 } else { 128 }).into(),
-        Err(_) => entry.into(),
-    }
-}
-
 /// Whether bare lines hold domains, IP ranges, or both; `None` when a line is a rule.
-pub(super) fn bare_kinds(
-    entries: impl IntoIterator<Item = impl AsRef<str>>,
-) -> Option<(bool, bool)> {
+fn bare_kinds(entries: impl IntoIterator<Item = impl AsRef<str>>) -> Option<(bool, bool)> {
     let (mut domains, mut cidrs) = (false, false);
     for entry in entries {
         match BareLine::of(entry.as_ref()) {
@@ -209,64 +185,11 @@ where
     (found.unwrap_or(Behavior::Domain), entries)
 }
 
-pub(super) fn classify(entries: &[String]) -> Result<(Behavior, Vec<String>), CompileSetError> {
-    if entries.is_empty() {
-        return Err(CompileSetError::Empty);
-    }
-    match bare_kinds(entries) {
-        None => Ok(classify_classical(|| entries.iter())),
-        Some((_, false)) => Ok((Behavior::Domain, entries.to_vec())),
-        Some((false, true)) => Ok((
-            Behavior::IpCidr,
-            entries
-                .iter()
-                .map(|entry| as_prefix(entry).into_owned())
-                .collect(),
-        )),
-        Some((true, true)) => Err(CompileSetError::Mixed),
-    }
-}
-
-fn encode_keys(behavior: Behavior, keys: &[String]) -> Result<Vec<u8>, CompileSetError> {
-    match behavior {
-        Behavior::Domain => {
-            let mut builder = DomainSetBuilder::new();
-            let mut count = 0u64;
-            for line in keys {
-                if insert_domain(&mut builder, line).is_none() {
-                    count += 1;
-                }
-            }
-            let set = builder.build().ok_or(CompileSetError::Empty)?;
-            Ok(mrs::encode(count, &MrsPayload::Domain(set)))
-        }
-        Behavior::IpCidr => {
-            let mut set = IpCidrSet::new();
-            let mut count = 0u64;
-            for line in keys {
-                if set.add_str(line) {
-                    count += 1;
-                }
-            }
-            if count == 0 {
-                return Err(CompileSetError::Empty);
-            }
-            set.merge();
-            Ok(mrs::encode(count, &MrsPayload::IpCidr(set)))
-        }
-        Behavior::Classical => Err(CompileSetError::Empty),
-    }
-}
-
-pub fn compile_rule_set(buf: &[u8], allow_empty: bool) -> Result<CompiledRuleSet, CompileSetError> {
-    let (format, entries) = super::detect::rule_set_entries(buf)?;
-    if format == Format::Mrs {
-        return Ok(CompiledRuleSet {
-            info: inspect_mrs(buf)?,
-            mrs: None,
-        });
-    }
-    compile_entries(format, &entries, allow_empty)
+fn holds_a_domain(entries: &[String]) -> bool {
+    let mut builder = DomainSetBuilder::new();
+    entries
+        .iter()
+        .any(|entry| insert_domain(&mut builder, entry).is_none())
 }
 
 pub(super) fn inspect_mrs(buf: &[u8]) -> Result<SetInfo, CompileSetError> {
@@ -285,29 +208,26 @@ pub(super) fn inspect_mrs(buf: &[u8]) -> Result<SetInfo, CompileSetError> {
     Err(CompileSetError::Invalid)
 }
 
-pub(super) fn compile_entries(
+pub(super) fn inspect_entries(
     format: Format,
     entries: &[String],
     allow_empty: bool,
-) -> Result<CompiledRuleSet, CompileSetError> {
-    if entries.is_empty() && allow_empty {
-        return Ok(CompiledRuleSet {
-            info: SetInfo {
-                behavior: Behavior::Classical,
-                format,
-            },
-            mrs: None,
-        });
+) -> Result<SetInfo, CompileSetError> {
+    let (behavior, usable) = match bare_kinds(entries) {
+        None => {
+            let (behavior, keys) = classify_classical(|| entries.iter());
+            let usable = behavior != Behavior::Domain || holds_a_domain(&keys);
+            (behavior, usable)
+        }
+        Some((true, false)) => (Behavior::Domain, holds_a_domain(entries)),
+        Some((false, true)) => (Behavior::IpCidr, true),
+        Some((true, true)) => (Behavior::Classical, true),
+        Some((false, false)) => (Behavior::Classical, allow_empty),
+    };
+    if !usable {
+        return Err(CompileSetError::Empty);
     }
-    let (behavior, keys) = classify(entries)?;
-    let info = SetInfo { behavior, format };
-    if behavior == Behavior::Classical {
-        return Ok(CompiledRuleSet { info, mrs: None });
-    }
-    Ok(CompiledRuleSet {
-        info,
-        mrs: Some(encode_keys(behavior, &keys)?),
-    })
+    Ok(SetInfo { behavior, format })
 }
 
 fn bare(key: &str) -> &str {
@@ -365,7 +285,8 @@ pub(super) fn mrs_text(buf: &[u8], kind: MrsBehavior, limit: u64) -> Result<Stri
             output.used()
         }
         MrsPayload::IpCidr(set) => {
-            set.try_prefixes(|(ip, bits)| append(&format!("{ip}/{bits}")))?;
+            set.prefixes()
+                .try_for_each(|net| append(&net.to_string()))?;
             budget.used()
         }
     };

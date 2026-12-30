@@ -1,3 +1,4 @@
+use std::any::Any;
 use std::io;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::{Arc, OnceLock};
@@ -13,7 +14,6 @@ use crate::event::{EventSink, Initiator};
 use crate::outbound_kind::OutboundKind;
 use crate::packet::{PacketSession, UdpIp, UdpTarget};
 use crate::stream::BoxStream;
-use crate::stream::RawSocket;
 use crate::timing::{ConnStep, ConnTiming};
 
 #[derive(Clone, Debug)]
@@ -43,7 +43,16 @@ pub enum Underlay<'a> {
     /// A policy by name.
     Policy(&'a str),
     /// A policy by name that carries the node to its server; what it sends counts as the node's.
-    Dialer,
+    Dialer(&'a str),
+}
+
+/// The connections a node keeps open between flows.
+pub trait IdleConnections: Send + Sync {
+    /// Under `false` a connection closes once nothing uses it, at once when nothing does.
+    fn keep(&self, keep: bool);
+
+    /// Keeps the connections open now from closing for as long as it is held, whatever `keep` says.
+    fn hold(&self) -> Option<Arc<dyn Any + Send + Sync>>;
 }
 
 #[async_trait]
@@ -87,6 +96,11 @@ pub trait Outbound: Send + Sync + 'static {
     }
 
     fn reset_sessions(&self) {}
+
+    /// `None` for a node that keeps no connection, or does not let go of one when asked.
+    fn idle(&self) -> Option<&dyn IdleConnections> {
+        None
+    }
 
     /// The device's network changed under the core, or the TUN came up and sockets opened before
     /// it would follow its routes. A node that keeps sockets of its own (Tailscale) opens its UDP
@@ -159,20 +173,6 @@ pub trait SocketFactory: Send + Sync {
         opts: &SockOpts,
     ) -> io::Result<TcpListener> {
         let _ = (local, shared, opts);
-        Err(io::Error::from(io::ErrorKind::Unsupported))
-    }
-
-    /// Routes a socket another library opened the way this factory routes its own: `protect`, the
-    /// interface binding and the routing mark. `dest` is where it connects; a socket bound for
-    /// many peers passes `None` and is routed as for a global address of its family.
-    fn prepare_foreign(
-        &self,
-        socket: RawSocket,
-        ipv6: bool,
-        dest: Option<IpAddr>,
-        opts: &SockOpts,
-    ) -> io::Result<()> {
-        let _ = (socket, ipv6, dest, opts);
         Err(io::Error::from(io::ErrorKind::Unsupported))
     }
 

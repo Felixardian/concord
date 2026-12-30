@@ -51,6 +51,7 @@ dto! {
         pub ignored: Vec<MitmModuleIgnored>,
     }
 
+    #[derive(Default)]
     pub struct MitmModuleMeta {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pub name: Option<String>,
@@ -173,9 +174,10 @@ dto! {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "kebab-case")]
 pub enum MitmModuleFormat {
+    #[default]
     Surge,
     Loon,
     QuantumultX,

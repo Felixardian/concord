@@ -10,7 +10,9 @@ use concord_config::{Capabilities, ProxyParse, parse_proxy};
 use concord_tls::TrustStore;
 use serde_json::{Value, json};
 
-use super::frame::{Chunk, Opener, Scheme, Sealer};
+use super::codec::Encode;
+use super::frame::{Opener, Scheme, Sealer};
+use super::testing::open_frame;
 use crate::ctx::BuildCtx;
 
 fn round_trip(scheme: Scheme) {
@@ -33,13 +35,12 @@ fn round_trip(scheme: Scheme) {
     let mut zero = false;
     for piece in wire.chunks(1301) {
         input.extend_from_slice(piece);
-        while let Some(chunk) = opener.open(&mut input, &mut plain).unwrap() {
-            match chunk {
-                Chunk::Data => {
-                    got.extend_from_slice(&plain);
-                    packets.push(plain.split().to_vec());
-                }
-                Chunk::Zero => zero = true,
+        while let Some(len) = open_frame(&mut opener, &mut input, &mut plain).unwrap() {
+            if len == 0 {
+                zero = true;
+            } else {
+                got.extend_from_slice(&plain);
+                packets.push(plain.split().to_vec());
             }
         }
     }
@@ -63,7 +64,7 @@ fn a_wrong_key_is_rejected() {
     sealer.seal_chunk(&mut wire, b"hello").unwrap();
     let mut opener = Opener::new(Scheme::Aes, b"two");
     let mut input = BytesMut::from(&wire[..]);
-    assert!(opener.open(&mut input, &mut BytesMut::new()).is_err());
+    assert!(open_frame(&mut opener, &mut input, &mut BytesMut::new()).is_err());
 }
 
 #[test]
@@ -143,7 +144,7 @@ fn shadow_tls_options_are_read_as_the_ss_plugin_reads_them() {
     let proxy = json!({"name": "s", "type": "snell", "server": "127.0.0.1", "port": 1,
         "psk": "p", "client-fingerprint": "chrome",
         "obfs-opts": {"mode": "shadow-tls", "host": "a.test", "password": "pw",
-            "skip-cert-verify": true}});
+            "skip-cert-verify": true, "alpn": ["h2"]}});
     let ProxyParse::Ok(def) =
         parse_proxy(proxy.as_object().unwrap(), &Capabilities::full()).unwrap()
     else {
@@ -158,7 +159,7 @@ fn shadow_tls_options_are_read_as_the_ss_plugin_reads_them() {
         ("a.test", "pw", 2)
     );
     assert!(tls.skip_cert_verify);
-    assert_eq!(tls.alpn, ["h2", "http/1.1"]);
+    assert_eq!(tls.alpn, ["h2"]);
 
     let wrong = json!({"name": "s", "type": "snell", "server": "h", "port": 1, "psk": "p",
         "obfs-opts": {"mode": "shadow-tls", "host": "a.test", "version": 4}});
@@ -247,8 +248,8 @@ async fn the_halves_move_data_both_ways_and_shutdown_keeps_reading() {
         let n = server.read(&mut buf).await.unwrap();
         assert!(n > 0);
         input.extend_from_slice(&buf[..n]);
-        while let Some(chunk) = opener.open(&mut input, &mut plain).unwrap() {
-            zero |= matches!(chunk, Chunk::Zero);
+        while let Some(len) = open_frame(&mut opener, &mut input, &mut plain).unwrap() {
+            zero |= len == 0;
         }
     }
     assert_eq!(&plain[..], b"up");

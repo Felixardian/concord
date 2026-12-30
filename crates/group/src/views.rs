@@ -1,32 +1,38 @@
+use std::collections::HashSet;
 use std::sync::Arc;
 
-use concord_common::{Address, Network};
+use concord_common::{Address, Excerpt, Network, Underlay};
 
 use crate::group::Group;
 use crate::health::HealthSnapshot;
 use crate::node::{Item, Leaf, Node};
-use crate::outbounds::{Entry, Outbounds, dummy_flow};
+use crate::outbounds::{Outbounds, dummy_flow};
 
-pub use concord_config::listing::{GroupView, NodeView, Provided, ProxyView, ProxyViews};
+pub use concord_config::listing::{GroupView, NodeView, ProxyView, ProxyViews};
 
 fn node_view(leaf: &Leaf) -> NodeView {
     NodeView {
         name: leaf.name().clone(),
         kind: leaf.info().kind.wire_name(),
         provider: leaf.provider().cloned(),
+        dialer_proxy: match leaf.outbound().underlay() {
+            Underlay::Dialer(via) => Some(via.into()),
+            Underlay::Own | Underlay::Device | Underlay::Policy(_) => None,
+        },
     }
 }
 
 impl Outbounds {
-    fn group_view(&self, group: &Arc<Group>) -> GroupView {
+    fn group_view(&self, group: &Arc<Group>, of: &Excerpt) -> GroupView {
         let flow = dummy_flow(Address::new("", 0), Network::Tcp);
         let members = group.members();
-        let listing = group.listing(&members);
+        let (listing, more) = group.listing(&members, of);
         let view = GroupView {
             name: group.name().clone(),
             kind: group.kind(),
             now: Some(group.now(&flow)),
             all: Some(listing),
+            more,
             test_url: group.url().to_string(),
             expected_status: Some(group.expected_text().to_string()),
             fixed: Some(group.fixed(&members)),
@@ -40,13 +46,12 @@ impl Outbounds {
     fn own_leaves(&self) -> impl Iterator<Item = &Arc<Leaf>> {
         let names = self.node_order().iter();
         names.filter_map(|name| match self.table().get(name) {
-            Some(Entry::Leaf(leaf)) => Some(leaf),
+            Some(Item::Live(Node::Leaf(leaf))) => Some(leaf),
             _ => None,
         })
     }
 
-    /// The profile's own nodes and groups, including those whose name a provider's node
-    /// takes in `views`.
+    /// The profile's own nodes and groups.
     pub fn profile_members(&self) -> Vec<(ProxyView, NodeStateView)> {
         let leaves = self.own_leaves().map(|leaf| {
             let state = self.state_of(&Node::Leaf(leaf.clone()));
@@ -54,7 +59,10 @@ impl Outbounds {
         });
         let groups = self.groups().iter().map(|group| {
             let state = self.state_of(&Node::Group(group.clone()));
-            (ProxyView::Group(self.group_view(group)), state)
+            (
+                ProxyView::Group(self.group_view(group, &Excerpt::default())),
+                state,
+            )
         });
         leaves.chain(groups).collect()
     }
@@ -71,55 +79,56 @@ impl Outbounds {
     }
 
     fn visit_routable(&self, mut visit: impl FnMut(Node)) {
-        let mut provided = Provided::default();
-        let mut from_providers = Vec::new();
+        self.own_leaves()
+            .for_each(|leaf| visit(Node::Leaf(leaf.clone())));
+        // One the core does not run is not listed, so it hides no provider's node either.
+        let own = self.table().iter();
+        let own = own.filter(|(_, item)| matches!(item, Item::Live(_)));
+        let mut taken: HashSet<_> = own.map(|(name, _)| name.clone()).collect();
         for provider in self.providers() {
             for item in provider.nodes().winners() {
-                let dropped = matches!(item, Item::Ghost(_));
-                if provided.takes(item.name(), dropped)
+                if taken.insert(item.name().clone())
                     && let Item::Live(node) = item
                 {
-                    from_providers.push(node.clone());
+                    visit(node.clone());
                 }
             }
         }
-        for name in self.node_order() {
-            if !provided.has(name)
-                && let Some(Entry::Leaf(leaf)) = self.table().get(name)
-            {
-                visit(Node::Leaf(leaf.clone()));
-            }
-        }
-        for node in from_providers {
-            visit(node);
-        }
         for group in self.groups() {
-            if !provided.has(group.name()) {
-                visit(Node::Group(group.clone()));
-            } else if provided.has_dropped(group.name()) {
-                // A quarantined name hides the row but still settles the group's stale pick.
-                group.now(&dummy_flow(Address::new("", 0), Network::Tcp));
-            }
+            visit(Node::Group(group.clone()));
         }
     }
 
     /// What `proxy.list` shows: group names in config order with the built-in
-    /// `GLOBAL` first, and every routable name, where a provider's node wins a
-    /// name it shares with a node of the profile.
-    pub fn views(&self) -> ProxyViews {
+    /// `GLOBAL` first, and every routable name, where a node or a group of
+    /// the profile wins a name it shares with a provider's node.
+    /// `of` picks from each group's members, `only` leaves out every other group, and a node
+    /// in none of what is left is left out.
+    pub fn views(&self, of: &Excerpt, only: Option<&str>) -> ProxyViews {
         let groups = self.groups().iter().map(|group| group.name());
         let all = ProxyViews::order(groups, self.builtin_global());
 
-        let mut proxies: Vec<(Arc<str>, ProxyView)> = Vec::new();
-        self.visit_routable(|item| match &item {
-            Node::Leaf(leaf) => {
-                proxies.push((leaf.name().clone(), ProxyView::Node(node_view(leaf))))
+        let (mut leaves, mut groups) = (Vec::new(), Vec::new());
+        self.visit_routable(|item| match item {
+            Node::Leaf(leaf) => leaves.push(leaf),
+            Node::Group(group) => {
+                if only.is_none_or(|only| only == group.name().as_ref()) {
+                    groups.push(self.group_view(&group, of));
+                }
             }
-            Node::Group(group) => proxies.push((
-                group.name().clone(),
-                ProxyView::Group(self.group_view(group)),
-            )),
         });
+        if !of.is_whole() || only.is_some() {
+            let members = groups.iter().flat_map(|group| group.all.iter().flatten());
+            let members: HashSet<_> = members.collect();
+            leaves.retain(|leaf| members.contains(leaf.name()));
+        }
+        let leaves = leaves
+            .iter()
+            .map(|leaf| (leaf.name().clone(), ProxyView::Node(node_view(leaf))));
+        let groups = groups
+            .into_iter()
+            .map(|group| (group.name.clone(), ProxyView::Group(group)));
+        let proxies = leaves.chain(groups).collect();
         ProxyViews { all, proxies }
     }
 }

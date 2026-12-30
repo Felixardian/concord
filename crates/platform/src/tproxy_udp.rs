@@ -8,7 +8,7 @@ use tokio::net::UdpSocket;
 mod linux {
     use std::io;
     use std::mem::{size_of, zeroed};
-    use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6};
+    use std::net::SocketAddr;
     use std::os::fd::AsRawFd;
 
     use socket2::{Domain, Socket, Type};
@@ -16,35 +16,19 @@ mod linux {
     use tokio::net::UdpSocket;
 
     use super::TproxyDatagram;
-
-    const IP_ORIGDSTADDR: libc::c_int = 20;
-    const IPV6_ORIGDSTADDR: libc::c_int = 74;
+    use crate::sockopt::setsockopt_int;
+    use crate::udp_batch::source;
 
     fn set_flag(socket: &Socket, level: libc::c_int, option: libc::c_int) -> io::Result<()> {
-        let value: libc::c_int = 1;
-        // SAFETY: pointer and length describe `value`; the descriptor belongs to `socket`.
-        let rc = unsafe {
-            libc::setsockopt(
-                socket.as_raw_fd(),
-                level,
-                option,
-                std::ptr::from_ref(&value).cast(),
-                size_of::<libc::c_int>() as libc::socklen_t,
-            )
-        };
-        if rc == 0 {
-            Ok(())
-        } else {
-            Err(io::Error::last_os_error())
-        }
+        setsockopt_int(socket.as_raw_fd(), level, option, 1)
     }
 
     pub fn prepare(socket: &Socket, is_v6: bool) -> io::Result<()> {
         socket.set_ip_transparent_v4(true)?;
-        set_flag(socket, libc::SOL_IP, IP_ORIGDSTADDR)?;
+        set_flag(socket, libc::SOL_IP, libc::IP_ORIGDSTADDR)?;
         if is_v6 {
             socket.set_ip_transparent_v6(true)?;
-            set_flag(socket, libc::SOL_IPV6, IPV6_ORIGDSTADDR)?;
+            set_flag(socket, libc::SOL_IPV6, libc::IPV6_ORIGDSTADDR)?;
         }
         // mihomo asks for the TOS byte too and carries on without it when refused.
         if set_flag(socket, libc::SOL_IP, libc::IP_RECVTOS).is_ok() && is_v6 {
@@ -71,30 +55,6 @@ mod linux {
         Ok(socket.into())
     }
 
-    fn socket_addr(storage: &libc::sockaddr_storage) -> Option<SocketAddr> {
-        match i32::from(storage.ss_family) {
-            libc::AF_INET => {
-                // SAFETY: the family says the storage holds a `sockaddr_in`.
-                let sin = unsafe { &*std::ptr::from_ref(storage).cast::<libc::sockaddr_in>() };
-                Some(SocketAddr::V4(SocketAddrV4::new(
-                    Ipv4Addr::from(u32::from_be(sin.sin_addr.s_addr)),
-                    u16::from_be(sin.sin_port),
-                )))
-            }
-            libc::AF_INET6 => {
-                // SAFETY: as above, for `sockaddr_in6`.
-                let sin6 = unsafe { &*std::ptr::from_ref(storage).cast::<libc::sockaddr_in6>() };
-                Some(SocketAddr::V6(SocketAddrV6::new(
-                    Ipv6Addr::from(sin6.sin6_addr.s6_addr),
-                    u16::from_be(sin6.sin6_port),
-                    0,
-                    0,
-                )))
-            }
-            _ => None,
-        }
-    }
-
     fn receive(socket: &UdpSocket, buf: &mut [u8]) -> io::Result<TproxyDatagram> {
         // SAFETY: both are plain data that `recvmsg` fills in.
         let (mut name, mut msg): (libc::sockaddr_storage, libc::msghdr) =
@@ -115,7 +75,7 @@ mod linux {
         if read < 0 {
             return Err(io::Error::last_os_error());
         }
-        let src = socket_addr(&name).ok_or_else(|| io::Error::from(io::ErrorKind::InvalidData))?;
+        let src = source(&name).ok_or_else(|| io::Error::from(io::ErrorKind::InvalidData))?;
         let (mut dst, mut tos) = (None, None);
         // SAFETY: the CMSG macros walk what the kernel wrote within `msg_controllen`.
         unsafe {
@@ -123,21 +83,15 @@ mod linux {
             while !header.is_null() {
                 let data = libc::CMSG_DATA(header);
                 match ((*header).cmsg_level, (*header).cmsg_type) {
-                    (libc::SOL_IP, IP_ORIGDSTADDR) => {
-                        let sin = std::ptr::read_unaligned(data.cast::<libc::sockaddr_in>());
-                        dst = Some(SocketAddr::V4(SocketAddrV4::new(
-                            Ipv4Addr::from(u32::from_be(sin.sin_addr.s_addr)),
-                            u16::from_be(sin.sin_port),
-                        )));
-                    }
-                    (libc::SOL_IPV6, IPV6_ORIGDSTADDR) => {
-                        let sin6 = std::ptr::read_unaligned(data.cast::<libc::sockaddr_in6>());
-                        dst = Some(SocketAddr::V6(SocketAddrV6::new(
-                            Ipv6Addr::from(sin6.sin6_addr.s6_addr),
-                            u16::from_be(sin6.sin6_port),
-                            0,
-                            0,
-                        )));
+                    (level @ libc::SOL_IP, libc::IP_ORIGDSTADDR)
+                    | (level @ libc::SOL_IPV6, libc::IPV6_ORIGDSTADDR) => {
+                        let len = match level {
+                            libc::SOL_IP => size_of::<libc::sockaddr_in>(),
+                            _ => size_of::<libc::sockaddr_in6>(),
+                        };
+                        let mut name: libc::sockaddr_storage = zeroed();
+                        std::ptr::copy_nonoverlapping(data, (&raw mut name).cast(), len);
+                        dst = source(&name);
                     }
                     (libc::SOL_IP, libc::IP_TOS) => {
                         tos = tos.or(Some(std::ptr::read_unaligned(data.cast::<u8>())));
@@ -175,7 +129,7 @@ mod linux {
         #[tokio::test]
         async fn a_listener_that_asks_for_it_reports_the_destination_of_each_datagram() {
             let socket = Socket::new(Domain::IPV4, Type::DGRAM, None).unwrap();
-            set_flag(&socket, libc::SOL_IP, IP_ORIGDSTADDR).unwrap();
+            set_flag(&socket, libc::SOL_IP, libc::IP_ORIGDSTADDR).unwrap();
             socket
                 .bind(&"127.0.0.1:0".parse::<SocketAddr>().unwrap().into())
                 .unwrap();

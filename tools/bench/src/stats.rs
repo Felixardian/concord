@@ -2,74 +2,46 @@
 
 use rand::rngs::StdRng;
 use rand::{RngExt, SeedableRng};
-use serde::Serialize;
 
 const RESAMPLES: usize = 4000;
 /// Below this relative difference two medians count as equal however tight the
 /// interval: a few percent is within what a machine drifts between runs.
 pub const NOISE_FLOOR: f64 = 0.02;
 
-#[derive(Clone, Debug, Serialize)]
 pub struct Summary {
-    pub n: usize,
     pub median: f64,
-    pub mean: f64,
-    pub stddev: f64,
-    /// Coefficient of variation, stddev over mean.
-    pub cv: f64,
-    pub min: f64,
-    pub max: f64,
     /// 95% bootstrap interval of the median.
     pub ci: [f64; 2],
 }
 
 pub fn summarize(samples: &[f64], seed: u64) -> Option<Summary> {
-    let mut sorted: Vec<f64> = samples.iter().copied().filter(|v| v.is_finite()).collect();
+    let sorted = finite_sorted(samples);
     if sorted.is_empty() {
         return None;
     }
-    sorted.sort_by(f64::total_cmp);
-    let n = sorted.len();
-    let mean = sorted.iter().sum::<f64>() / n as f64;
-    let variance = if n > 1 {
-        sorted.iter().map(|v| (v - mean).powi(2)).sum::<f64>() / (n - 1) as f64
-    } else {
-        0.0
-    };
-    let stddev = variance.sqrt();
     let mut rng = StdRng::seed_from_u64(seed);
     let mut medians: Vec<f64> = (0..RESAMPLES)
         .map(|_| median_of(&resample(&sorted, &mut rng)))
         .collect();
     medians.sort_by(f64::total_cmp);
     Some(Summary {
-        n,
         median: median_sorted(&sorted),
-        mean,
-        stddev,
-        cv: if mean != 0.0 {
-            stddev / mean.abs()
-        } else {
-            0.0
-        },
-        min: sorted[0],
-        max: sorted[n - 1],
         ci: [quantile(&medians, 0.025), quantile(&medians, 0.975)],
     })
 }
 
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug)]
 pub struct Comparison {
-    /// `subject / reference` of the medians.
-    pub ratio: f64,
+    /// A share of the reference's median, or the bare difference where that is not above 0.
+    pub change: f64,
     pub ci: [f64; 2],
+    pub by_difference: bool,
     /// Two-sided Mann-Whitney U.
     pub p: f64,
     pub verdict: Verdict,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "kebab-case")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Verdict {
     Better,
     Worse,
@@ -86,45 +58,37 @@ pub fn compare(
 ) -> Comparison {
     let a = finite_sorted(subject);
     let b = finite_sorted(reference);
-    if !a.is_empty() && !b.is_empty() && a.iter().chain(&b).all(|v| *v == 0.0) {
-        return Comparison {
-            ratio: 1.0,
-            ci: [1.0; 2],
-            p: 1.0,
-            verdict: Verdict::Same,
-        };
-    }
-    if a.is_empty() || b.is_empty() || median_sorted(&b) == 0.0 {
-        return Comparison {
-            ratio: f64::NAN,
-            ci: [f64::NAN; 2],
-            p: 1.0,
-            verdict: Verdict::Unknown,
-        };
-    }
-    let ratio = median_sorted(&a) / median_sorted(&b);
+    let by_difference = median_sorted(&b) <= 0.0;
+    let unit = if by_difference {
+        1.0
+    } else {
+        median_sorted(&b)
+    };
+    let change = (median_sorted(&a) - median_sorted(&b)) / unit;
     let mut rng = StdRng::seed_from_u64(seed);
-    let mut ratios: Vec<f64> = (0..RESAMPLES)
-        .filter_map(|_| {
+    let mut changes: Vec<f64> = (0..RESAMPLES)
+        .map(|_| {
             let base = median_of(&resample(&b, &mut rng));
-            (base != 0.0).then(|| median_of(&resample(&a, &mut rng)) / base)
+            (median_of(&resample(&a, &mut rng)) - base) / unit
         })
         .collect();
-    ratios.sort_by(f64::total_cmp);
-    let ci = [quantile(&ratios, 0.025), quantile(&ratios, 0.975)];
+    changes.sort_by(f64::total_cmp);
+    let ci = [quantile(&changes, 0.025), quantile(&changes, 0.975)];
     let p = mann_whitney(&a, &b);
+    let within_noise = !by_difference && change.abs() < NOISE_FLOOR;
     let verdict = if a.len() < 2 || b.len() < 2 {
         Verdict::Unknown
-    } else if (ratio - 1.0).abs() < NOISE_FLOOR || (ci[0] <= 1.0 && ci[1] >= 1.0) || p >= 0.05 {
+    } else if within_noise || (ci[0] <= 0.0 && ci[1] >= 0.0) || p >= 0.05 {
         Verdict::Same
-    } else if (ratio > 1.0) == higher_is_better {
+    } else if (change > 0.0) == higher_is_better {
         Verdict::Better
     } else {
         Verdict::Worse
     };
     Comparison {
-        ratio,
+        change,
         ci,
+        by_difference,
         p,
         verdict,
     }
@@ -225,7 +189,7 @@ fn resample(values: &[f64], rng: &mut StdRng) -> Vec<f64> {
         .collect()
 }
 
-fn median_of(values: &[f64]) -> f64 {
+pub fn median_of(values: &[f64]) -> f64 {
     let mut sorted = values.to_vec();
     sorted.sort_by(f64::total_cmp);
     median_sorted(&sorted)
@@ -294,7 +258,7 @@ mod tests {
         let c = compare(&fast, &slow, true, 1);
         assert_eq!(c.verdict, Verdict::Better);
         assert!(c.p < 0.05);
-        assert!(c.ci[0] > 1.0);
+        assert!(c.ci[0] > 0.0);
         let same = compare(&fast, &[10.1, 9.95, 10.0, 10.2, 9.9], true, 1);
         assert_eq!(same.verdict, Verdict::Same);
     }
@@ -308,7 +272,32 @@ mod tests {
     #[test]
     fn zero_on_both_sides_is_the_same() {
         let c = compare(&[0.0; 4], &[0.0; 4], false, 3);
-        assert_eq!((c.ratio, c.verdict), (1.0, Verdict::Same));
+        assert_eq!((c.change, c.verdict), (0.0, Verdict::Same));
+    }
+
+    #[test]
+    fn swapping_the_sides_mirrors_the_verdict() {
+        let mixed = [0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0];
+        let lossy = [1.0, 1.1, 0.9, 1.2, 1.05, 0.95, 1.15, 1.0, 0.9, 1.1];
+        for (loss, there, back) in [
+            (mixed, Verdict::Same, Verdict::Same),
+            (lossy, Verdict::Better, Verdict::Worse),
+        ] {
+            assert_eq!(compare(&[0.0; 10], &loss, false, 3).verdict, there);
+            assert_eq!(compare(&loss, &[0.0; 10], false, 3).verdict, back);
+        }
+    }
+
+    #[test]
+    fn a_reference_at_or_below_zero_is_compared_by_difference() {
+        let (low, high) = ([-4.0, -4.1, -3.9, -4.05], [-2.0, -2.1, -1.9, -2.05]);
+        let c = compare(&high, &low, false, 3);
+        assert_eq!((c.verdict, c.by_difference), (Verdict::Worse, true));
+        assert!((c.change - 2.0).abs() < 1e-9, "{}", c.change);
+        let c = compare(&low, &high, false, 3);
+        assert_eq!(c.verdict, Verdict::Better);
+        let c = compare(&[1.0, 1.1, 0.9, 1.05], &[0.0; 4], false, 3);
+        assert_eq!((c.verdict, c.by_difference), (Verdict::Worse, true));
     }
 
     #[test]

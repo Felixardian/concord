@@ -47,18 +47,24 @@ pub(crate) fn quote_char(c: char) -> String {
     }
 }
 
-pub fn canonical_header(name: &str) -> String {
-    let mut out = String::with_capacity(name.len());
-    let mut upper = true;
-    for c in name.chars() {
-        if upper {
-            out.push(c.to_ascii_uppercase());
-        } else {
-            out.push(c.to_ascii_lowercase());
+/// Without one pair of surrounding double or single quotes.
+pub(crate) fn unquote(text: &str) -> &str {
+    for mark in ['"', '\''] {
+        if text.len() >= 2
+            && let Some(inner) = text.strip_prefix(mark).and_then(|t| t.strip_suffix(mark))
+        {
+            return inner;
         }
-        upper = c == '-';
     }
-    out
+    text
+}
+
+/// A `key=value` parameter, its key in lower case.
+pub(crate) fn key_value(text: &str) -> Result<(String, &str), LineError> {
+    let (key, value) = text
+        .split_once('=')
+        .ok_or_else(|| LineError::syntax(format!("expected key=value, got {}", quote(text))))?;
+    Ok((key.to_ascii_lowercase(), value))
 }
 
 pub fn decode_base64(text: &str) -> Result<Vec<u8>, LineError> {
@@ -208,12 +214,6 @@ mod tests {
         assert_eq!(quote_char(' '), "U+0020");
         assert_eq!(quote_char('\u{a0}'), "U+00A0");
         assert_eq!(quote_char('\u{3000}'), "U+3000");
-    }
-
-    #[test]
-    fn canonical_header_names() {
-        assert_eq!(canonical_header("content-type"), "Content-Type");
-        assert_eq!(canonical_header("x-mitm"), "X-Mitm");
     }
 
     #[test]

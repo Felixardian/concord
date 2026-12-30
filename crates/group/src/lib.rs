@@ -27,27 +27,27 @@ mod tests;
 
 pub use bridge::ProxyFactory;
 pub use cache::{
-    CacheGate, CacheGuard, Payload, Response, Revalidation, commit_cache, confine_source, is_stale,
-    warn_unusable_cache, with_cache_gate,
+    CacheGate, CacheGuard, PROVIDER_TIMEOUT, Payload, Response, Revalidation, ask_unless,
+    commit_cache, confine_source, is_stale, read_response, warn_unusable_cache,
 };
 pub use check::Check;
 pub use concord_common::{DEFAULT_TEST_URL, TestUrl};
 pub use concord_config::builtin::Builtin;
 pub use deps::{
-    BuildFailure, Built, DEFAULT_TEST_TIMEOUT, EnvFactory, GroupDeps, NoDefaults, NodeFactory,
-    RouteMoved, TestDefaults,
+    BuildFailure, Built, EnvFactory, GroupDeps, NoDefaults, NodeFactory, RouteMoved, TestDefaults,
 };
 pub use error::{GroupError, ProviderError};
 pub use group::{Emptiness, Group, Members, Pick, Policy, Touch};
 pub use health::{DelayRecord, HealthSnapshot, NodeHealth, Outcome, StatusRanges, UrlHealth};
 pub use node::{Ghost, Item, Leaf, Node};
 pub use outbounds::{
-    Outbounds, Prepared, Resolved, Route, SelectError, Staged, load_balancer_exit, node_exit,
+    Before, DialFailure, Outbounds, Prepared, Resolved, Route, SelectError, SmartAttempt,
+    SmartDial, Staged, node_exit,
 };
 pub use provider::{Claim, ProviderNodes, ProxyProvider, SubscriptionInfo, VehicleType};
 pub use public_suffix::registrable_domain;
 pub use selection::SelectionStore;
-pub use smart::{FlowEnd, SmartFlow};
+pub use smart::{Budget, Cut, FlowEnd, SmartFlow, SmartMemory, Traffic};
 pub use strategy::Strategy;
 pub use urltest::{DelayTarget, DelayTest};
 pub use views::{GroupView, NodeStateView, NodeView, ProxyView, ProxyViews};

@@ -40,8 +40,7 @@ fn fail(rig: &Rig, node: &str, times: usize, elapsed: Duration) {
     let chain: Vec<Arc<str>> = vec![Arc::from(node), Arc::from("s")];
     let err = io::Error::new(io::ErrorKind::TimedOut, "i/o timeout");
     for _ in 0..times {
-        rig.out
-            .smart_dial_failed(rig.out.network_epoch(), &chain, None, &err, elapsed, true);
+        rig.smart_failed(&chain, None, &err, elapsed, true);
     }
 }
 
@@ -172,8 +171,9 @@ async fn a_first_byte_on_a_long_flow_brings_the_crossing_forward() {
     fail(&rig, "a", 3, Duration::from_secs(1));
     wait(0.001).await;
     assert_eq!(rig.moved.count(), before + 1);
-    let chain: Vec<Arc<str>> = vec![Arc::from("a"), Arc::from("s")];
-    let flow = rig.out.smart_flow(&chain, &Arc::from("x.org")).unwrap();
+    let member = rig.out.node("a").unwrap().name().clone();
+    let chain = [member, Arc::from("s")];
+    let flow = rig.out.smart_flow(&chain, rig.traffic("x.org")).unwrap();
     flow.on_download();
     // Two successes against three failures of 1 s: 300 s * log2(28), not log2(29) with one.
     wait(1438.0).await;
@@ -188,37 +188,34 @@ async fn a_first_byte_on_a_long_flow_brings_the_crossing_forward() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn a_confirmed_slow_dial_moves_the_default_once_in_each_direction_without_more_flows() {
-    let (rig, stop) = started(&smart(""), &[("a", 20), ("b", 60)]).await;
+async fn a_member_that_turned_slow_loses_the_pick_once_and_an_hour_later_its_tests_win_it_back() {
+    let (rig, stop) = started(&smart(", lazy: false"), &[("a", 20), ("b", 60)]).await;
     let before = rig.moved.count();
-    for host in ["x.org", "y.org"] {
+    for host in ["x.org", "y.org", "z.org"] {
         let Resolved::Route(Route { chain, .. }) =
             rig.out.resolve("s", &Rig::flow(host), None, Touch::Yes)
         else {
             panic!("no route");
         };
         assert_eq!(&*chain[0], "a");
-        let tap = rig.out.smart_flow(&chain, &Arc::from(host)).unwrap();
-        wait(0.6).await;
+        let tap = rig.out.smart_flow(&chain, rig.traffic(host)).unwrap();
+        let tap = tap.with_handshake(true);
         rig.out
-            .smart_dial_succeeded(&chain, Some(&tap), Duration::from_millis(600));
+            .smart_dial_succeeded(&chain, Some(&tap), Duration::from_millis(5));
+        tap.on_upload();
+        wait(0.6).await;
+        tap.on_download();
     }
     wait(0.01).await;
-    assert_eq!(
-        (now(&rig, "s"), rig.moved.count()),
-        ("b".into(), before + 1)
-    );
-    wait(299.0).await;
-    assert_eq!(
-        (now(&rig, "s"), rig.moved.count()),
-        ("b".into(), before + 1)
-    );
-    wait(2.0).await;
+    let moved = (now(&rig, "s"), rig.moved.count());
+    assert_eq!(moved, ("b".into(), before + 1));
+    assert_eq!(rig.out.smart_due(), None);
+    wait(3000.0).await;
+    assert_eq!((now(&rig, "s"), rig.moved.count()), moved);
+    wait(1200.0).await;
     assert_eq!(
         (now(&rig, "s"), rig.moved.count()),
         ("a".into(), before + 2)
     );
-    wait(600.0).await;
-    assert_eq!(rig.moved.count(), before + 2);
     stop.cancel();
 }

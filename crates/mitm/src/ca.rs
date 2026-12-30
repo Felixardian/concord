@@ -272,10 +272,7 @@ impl Ca {
     }
 
     fn cache_leaf(&self, host: String, leaf: Arc<Leaf>) {
-        let size = match self.cache_size.load(Ordering::Relaxed) {
-            0 => crate::limits::DEFAULT_CERTIFICATE_CACHE as usize,
-            size => size,
-        };
+        let size = self.cache_size.load(Ordering::Relaxed);
         lock(&self.leaves).insert(host, leaf, size);
     }
 

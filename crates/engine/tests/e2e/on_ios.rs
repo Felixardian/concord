@@ -26,12 +26,12 @@ fn rig_within(memory: Option<MemoryBudget>) -> Rig {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_body_is_rewritten_only_within_the_memory_the_host_gives() {
-    let nothing_left = MemoryBudget {
+async fn a_body_is_rewritten_past_where_the_watchdog_arms() {
+    let armed = MemoryBudget {
         limit: NonZeroU64::new(8 << 30).unwrap(),
         safety_margin: NonZeroU64::new(4 << 30).unwrap(),
     };
-    for (memory, answer) in [(None, "changed"), (Some(nothing_left), "original")] {
+    for memory in [None, Some(armed)] {
         let (server, _) = http_server(HashMap::from([("/", "original".to_string())])).await;
         let rig = rig_within(memory);
         let lines = "  body-rewrite:\n    - http-response ^http://mitm\\.test original changed\n";
@@ -42,7 +42,7 @@ async fn a_body_is_rewritten_only_within_the_memory_the_host_gives() {
         rig.apply(&config).await.unwrap();
         rig.engine.start_listeners().await;
         let response = mitm::http_through(rig.mixed, server, "mitm.test", "/").await;
-        assert!(response.ends_with(answer), "{response}");
+        assert!(response.ends_with("changed"), "{response}");
         rig.engine.shutdown().await;
     }
 }

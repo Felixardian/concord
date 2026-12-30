@@ -91,26 +91,22 @@ impl Config {
         let runtime = tunnel.runtime().ok_or(SelectError::NoGroup)?;
         let outbounds = runtime.outbounds.clone();
         let prepared = outbounds.prepare_selection(group, proxy)?;
+        let (mut is_numbered, mut picks) = (false, None);
         if let Some(target) = target.as_deref_mut().and_then(Option::as_mut) {
-            let mut header = target.header.clone();
-            if proxy.is_empty() {
-                header.selection.remove(group);
-            } else {
-                header.selection.insert(group.to_owned(), proxy.to_owned());
-            }
-            target.commit(header).await?;
+            is_numbered = target.pick(group, proxy).await?;
+            picks = Some(Box::new(target.picks()));
         }
         let mut changes = self.changes.lock().await;
         let before = outbounds.selection(group);
         let staged = outbounds.publish_selection(prepared);
         let after = outbounds.selection(group);
-        if after != before {
-            let group = group.to_string();
+        if after != before || is_numbered {
             changes.publish(
                 origin,
                 Change::Selected {
-                    group,
+                    group: group.to_owned(),
                     proxy: after,
+                    picks,
                 },
             );
         }

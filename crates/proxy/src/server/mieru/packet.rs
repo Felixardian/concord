@@ -6,7 +6,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Instant as StdInstant;
 
 use concord_common::Tasks;
-use concord_common::addr::unmap;
+use concord_common::addr::{destination_for, unmap};
 use concord_common::serve::{
     HeldUdp, InboundCx, Peer, ReloadOutcome, StartedUdp, UdpEndpoint, UdpReload, UdpServe,
 };
@@ -22,12 +22,10 @@ use super::udp_session::ServerUdpRole;
 use super::{Shared, serve_over_udp};
 use crate::mieru::MTU;
 use crate::mieru::meta::{self, Meta, NONCE_LEN};
-use crate::mieru::packet::{
-    Datagrams, EVENT_QUEUE, INBOUND_QUEUE, Inbound, NON_HEADER, OUT_QUEUE, TICK, parse_payload,
-};
+use crate::mieru::packet::{Datagrams, INBOUND_QUEUE, Inbound, NON_HEADER, parse_payload};
 use crate::mieru::session::Session;
 use crate::mieru::stream::MieruStream;
-use crate::mieru::underlay::{Link, Out};
+use crate::mieru::underlay::{EVENT_QUEUE, Link, OUT_QUEUE, Out, TICK};
 use crate::util::lock;
 
 pub(super) struct MieruUdp {
@@ -49,12 +47,13 @@ impl UdpEndpoint for MieruUdp {
     fn start(
         self: Arc<Self>,
         socket: std::net::UdpSocket,
+        port: Arc<InboundCx>,
         cx: Arc<InboundCx>,
     ) -> io::Result<StartedUdp<UdpReload<Self>>> {
         socket.set_nonblocking(true)?;
         let (udp, released) = HeldUdp::new(UdpSocket::from_std(socket)?);
         let bound = udp.socket().local_addr()?;
-        let stop = cx.tasks.child_token();
+        let stop = port.tasks.child_token();
         let stop_guard = stop.clone().drop_guard();
         let socket = Arc::new(PortSocket { udp, stop });
         let (tx, current) = watch::channel((self.shared.clone(), cx));
@@ -119,10 +118,7 @@ pub(super) async fn send_datagram(
     datagram: &[u8],
     peer: SocketAddr,
 ) -> io::Result<()> {
-    let target = match (bound_v6, peer) {
-        (true, SocketAddr::V4(v4)) => SocketAddr::new(v4.ip().to_ipv6_mapped().into(), v4.port()),
-        (_, peer) => peer,
-    };
+    let target = destination_for(bound_v6, peer);
     match until_cancelled(&socket.stop, socket.udp.socket().send_to(datagram, target)).await {
         Some(Ok(_)) => Ok(()),
         Some(Err(err)) if is_unconnected_icmp_report(&err) => Ok(()),
@@ -564,7 +560,6 @@ mod tests {
 
     impl SessionRole for Vanished {
         const KINDS: &'static meta::Kinds = &meta::SERVER;
-        const DEFER_DATA: bool = false;
         const REPLY_OPEN_ON_IN: bool = true;
 
         fn die(&self) -> &CancellationToken {

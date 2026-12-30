@@ -1298,6 +1298,13 @@ where
 // ===== impl StreamRef =====
 
 impl<B> StreamRef<B> {
+    // Concord: see `SendResponse::unanswerable`.
+    pub fn is_closed_in_full(&self) -> bool {
+        let me = self.opaque.inner.lock().unwrap();
+        let state = &me.store[self.opaque.key].state;
+        state.is_closed() && state.is_recv_end_stream()
+    }
+
     pub fn send_data(&mut self, data: B, end_stream: bool) -> Result<(), UserError>
     where
         B: Buf,
@@ -1559,20 +1566,6 @@ impl<B> StreamRef<B> {
         let mut stream = me.store.resolve(self.opaque.key);
 
         me.actions.send.poll_reset(cx, &mut stream, mode)
-    }
-
-    // Concord: `SendStream::poll_drained`; `Prioritize::pop_frame` wakes it.
-    pub fn poll_drained(&mut self, cx: &Context) -> Poll<()> {
-        let mut me = self.opaque.inner.lock().unwrap();
-        let me = &mut *me;
-
-        let mut stream = me.store.resolve(self.opaque.key);
-
-        if stream.buffered_send_data == 0 || stream.state.is_closed() {
-            return Poll::Ready(());
-        }
-        stream.wait_send(cx);
-        Poll::Pending
     }
 
     pub fn clone_to_opaque(&self) -> OpaqueStreamRef {

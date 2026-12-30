@@ -2,14 +2,15 @@ use std::io;
 use std::num::NonZeroU32;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use aws_lc_rs::aead::{Aad, CHACHA20_POLY1305, LessSafeKey, Nonce, UnboundKey};
+use aws_lc_rs::aead::{CHACHA20_POLY1305, LessSafeKey, Nonce, UnboundKey};
 use aws_lc_rs::pbkdf2;
 use chacha20::R20;
 use rand::Rng;
 use sha2::{Digest, Sha256};
 
-use super::meta::{NONCE_LEN, invalid};
+use super::meta::{NONCE_LEN, TAG_LEN, invalid};
 use super::pattern::{NonceKind, NoncePattern};
+use crate::util::{open_into, seal_append};
 
 const KEY_ITERATIONS: NonZeroU32 = match NonZeroU32::new(64) {
     Some(n) => n,
@@ -214,24 +215,16 @@ impl XChaCha {
         out: &mut Vec<u8>,
         plain: &[u8],
     ) -> io::Result<()> {
-        let start = out.len();
-        out.extend_from_slice(plain);
-        let body = out.get_mut(start..).unwrap_or_default();
-        let tag = key
-            .seal_in_place_separate_tag(nonce, Aad::empty(), body)
-            .map_err(|_| invalid("encryption failed"))?;
-        out.extend_from_slice(tag.as_ref());
-        Ok(())
+        seal_append(key, nonce, &[], plain, out).map_err(|_| invalid("encryption failed"))
     }
 
-    fn open_with(key: &LessSafeKey, nonce: Nonce, sealed: &[u8]) -> io::Result<Vec<u8>> {
-        let mut plain = sealed.to_vec();
-        let len = key
-            .open_in_place(nonce, Aad::empty(), &mut plain)
-            .map_err(|_| invalid("authentication failed"))?
-            .len();
-        plain.truncate(len);
-        Ok(plain)
+    fn open_with(
+        key: &LessSafeKey,
+        nonce: Nonce,
+        sealed: &[u8],
+        plain: &mut [u8],
+    ) -> io::Result<()> {
+        open_into(key, nonce, &[], sealed, plain).map_err(|_| invalid("authentication failed"))
     }
 
     fn seal(&mut self, nonce: &[u8; NONCE_LEN], out: &mut Vec<u8>, plain: &[u8]) -> io::Result<()> {
@@ -239,9 +232,9 @@ impl XChaCha {
         XChaCha::seal_with(key, short, out, plain)
     }
 
-    fn open(&mut self, nonce: &[u8; NONCE_LEN], sealed: &[u8]) -> io::Result<Vec<u8>> {
+    fn open(&mut self, nonce: &[u8; NONCE_LEN], sealed: &[u8], plain: &mut [u8]) -> io::Result<()> {
         let (key, short) = self.key_for(nonce)?;
-        XChaCha::open_with(key, short, sealed)
+        XChaCha::open_with(key, short, sealed, plain)
     }
 
     fn seal_once(
@@ -256,7 +249,9 @@ impl XChaCha {
 
     fn open_once(&self, nonce: &[u8; NONCE_LEN], sealed: &[u8]) -> io::Result<Vec<u8>> {
         let (input, short) = XChaCha::split(nonce);
-        XChaCha::open_with(&self.subkey(&input)?, short, sealed)
+        let mut plain = vec![0; sealed.len().saturating_sub(TAG_LEN)];
+        XChaCha::open_with(&self.subkey(&input)?, short, sealed, &mut plain)?;
+        Ok(plain)
     }
 }
 
@@ -343,8 +338,14 @@ impl Opener {
         Ok(())
     }
 
-    /// The first `open` after `start` uses the nonce as read; later ones step it first.
     pub(crate) fn open(&mut self, sealed: &[u8]) -> io::Result<Vec<u8>> {
+        let mut plain = vec![0; sealed.len().saturating_sub(TAG_LEN)];
+        self.open_to(sealed, &mut plain)?;
+        Ok(plain)
+    }
+
+    /// The first `open` after `start` uses the nonce as read; later ones step it first.
+    pub(super) fn open_to(&mut self, sealed: &[u8], plain: &mut [u8]) -> io::Result<()> {
         let nonce = self
             .nonce
             .as_mut()
@@ -355,7 +356,7 @@ impl Opener {
             increment(nonce);
         }
         let nonce = *nonce;
-        self.aead.open(&nonce, sealed)
+        self.aead.open(&nonce, sealed, plain)
     }
 }
 

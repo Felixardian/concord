@@ -208,7 +208,7 @@ async fn a_provider_that_swaps_its_nodes_moves_the_route_and_the_same_content_do
         eventually(|| rig
             .engine
             .providers()
-            .get("sub")
+            .get("sub", None)
             .is_some_and(|view| view.count == 1))
         .await
     );
@@ -219,6 +219,7 @@ async fn a_provider_that_swaps_its_nodes_moves_the_route_and_the_same_content_do
         .providers()
         .side_load(
             "sub",
+            None,
             "proxies:\n  - {name: one, type: socks5, server: 127.0.0.1, port: 1}\n".to_string(),
         )
         .await
@@ -230,6 +231,7 @@ async fn a_provider_that_swaps_its_nodes_moves_the_route_and_the_same_content_do
         .providers()
         .side_load(
             "sub",
+            None,
             "proxies:\n  - {name: two, type: socks5, server: 127.0.0.1, port: 1}\n".to_string(),
         )
         .await

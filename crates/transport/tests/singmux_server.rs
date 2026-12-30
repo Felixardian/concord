@@ -518,7 +518,7 @@ impl tokio::io::AsyncWrite for GatedStream {
 
 impl concord_common::Stream for GatedStream {
     concord_common::stream_policy!(own: into_split;
-        default: read_requirements, write_requirements, poll_read_buffer, poll_write_buffer, tcp, peer_addr, needs_handshake, direct, into_tcp);
+        default: read_requirements, write_requirements, poll_read_buffer, poll_write_buffer, tcp, peer_addr, needs_handshake, direct, into_tcp, write_closed);
 
     fn into_split(self: Box<Self>) -> (concord_common::BoxRead, concord_common::BoxWrite) {
         (Box::new(self.read), Box::new(self.write))
@@ -1186,7 +1186,7 @@ async fn smux_serve_with_pre_cancelled_stop_exits_without_hanging() {
     }
     impl concord_common::Stream for CancelAfterHeader {
         concord_common::stream_policy!(own: into_split;
-            default: read_requirements, write_requirements, poll_read_buffer, poll_write_buffer, tcp, peer_addr, needs_handshake, direct, into_tcp);
+            default: read_requirements, write_requirements, poll_read_buffer, poll_write_buffer, tcp, peer_addr, needs_handshake, direct, into_tcp, write_closed);
 
         fn into_split(self: Box<Self>) -> (concord_common::BoxRead, concord_common::BoxWrite) {
             Box::new(self.inner).into_split()
@@ -1254,7 +1254,7 @@ async fn smux_a_failed_write_retires_the_connection_for_every_writer() {
         }
     }
     impl concord_common::Stream for FailingStream {
-        concord_common::stream_policy!(default: read_requirements, write_requirements, poll_read_buffer, poll_write_buffer, tcp, peer_addr, needs_handshake, direct, into_tcp, into_split);
+        concord_common::stream_policy!(default: read_requirements, write_requirements, poll_read_buffer, poll_write_buffer, tcp, peer_addr, needs_handshake, direct, into_tcp, into_split, write_closed);
     }
 
     let (mut client, server) = duplex(1 << 16);

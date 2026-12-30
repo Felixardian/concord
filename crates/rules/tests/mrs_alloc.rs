@@ -7,7 +7,7 @@ use std::sync::Arc;
 use concord_rules::geo::GeoStore;
 use concord_rules::mrs::{self, MrsBehavior};
 use concord_rules::{
-    Behavior, CompileEnv, Format, RuleSet, RuleSetStore, SetInfo, compile_rule_set,
+    Behavior, CompileEnv, Format, RuleSet, RuleSetStore, SetInfo, inspect_rule_set,
 };
 
 struct Counting;
@@ -40,26 +40,33 @@ fn recognizing_mrs_allocates_only_what_decoding_needs() {
     let source: String = (0..128)
         .map(|i| format!("host{i}.example.test\n"))
         .collect();
-    let bytes = compile_rule_set(source.as_bytes(), false)
-        .unwrap()
-        .mrs
-        .unwrap();
+    let env = CompileEnv::new(Arc::new(GeoStore::new(".")), Arc::new(RuleSetStore::new()));
+    let bytes = RuleSet::parse_bounded(
+        Behavior::Domain,
+        Format::Text,
+        source.as_bytes(),
+        &env,
+        1 << 20,
+    )
+    .unwrap()
+    .set
+    .to_compiled(1 << 20)
+    .unwrap();
     ALLOCATED.set(0);
     let decoded = mrs::decode(&bytes, MrsBehavior::Domain).unwrap();
     let decode_bytes = ALLOCATED.get();
     assert_eq!(decoded.count, 128);
     ALLOCATED.set(0);
-    let compiled = compile_rule_set(&bytes, false).unwrap();
-    let compile_bytes = ALLOCATED.get();
+    let inspected = inspect_rule_set(&bytes, false).unwrap();
+    let inspect_bytes = ALLOCATED.get();
     assert_eq!(
-        compiled.info,
+        inspected,
         SetInfo {
             behavior: Behavior::Domain,
             format: Format::Mrs
         }
     );
-    assert!(compiled.mrs.is_none());
-    assert_eq!(compile_bytes, decode_bytes);
+    assert_eq!(inspect_bytes, decode_bytes);
 }
 
 #[test]

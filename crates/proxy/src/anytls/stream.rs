@@ -10,7 +10,7 @@ use tokio::sync::mpsc;
 
 use super::frame::{CMD_PSH, HEADER, MAX_FRAME, frame, header};
 use super::owner::Half;
-use super::session::{Chunk, Flow, Out, OwnedWrite, Payload, Session};
+use super::session::{Chunk, Flow, Lease, Out, OwnedWrite, Payload, Session};
 #[cfg(feature = "server")]
 use super::writer::ControlEnd;
 use super::writer::OwnedWriteTry;
@@ -19,6 +19,7 @@ struct Closer {
     sid: u32,
     session: Arc<Session>,
     flow: Arc<Flow>,
+    lease: Option<Arc<Lease>>,
 }
 
 impl Closer {
@@ -67,6 +68,9 @@ impl Inbox {
             let take = self.pending.len().min(out.remaining());
             out.put_slice(self.pending.as_slice().get(..take).unwrap_or_default());
             self.pending.consume(take)?;
+            if self.pending.is_empty() {
+                self.pending = StreamBuffer::default();
+            }
         }
         Poll::Ready(Ok(()))
     }
@@ -276,8 +280,21 @@ impl AnyTlsStream {
                 wrote_since_read: false,
                 opened: true,
             },
-            closer: Arc::new(Closer { sid, session, flow }),
+            closer: Arc::new(Closer {
+                sid,
+                session,
+                flow,
+                lease: None,
+            }),
         }
+    }
+
+    /// For a stream not yet split.
+    pub(super) fn holding(mut self, lease: Arc<Lease>) -> Self {
+        if let Some(closer) = Arc::get_mut(&mut self.closer) {
+            closer.lease = Some(lease);
+        }
+        self
     }
 
     /// A client stream, over a flow whose `SYN` is still to be queued.
@@ -380,7 +397,7 @@ impl AsyncWrite for WriteHalf {
 
 impl Stream for AnyTlsStream {
     concord_common::stream_policy!(own: into_split, poll_read_buffer, write_requirements, poll_write_buffer;
-        default: read_requirements, tcp, peer_addr, needs_handshake, direct, into_tcp);
+        default: read_requirements, tcp, peer_addr, needs_handshake, direct, into_tcp, write_closed);
 
     fn poll_read_buffer(
         &mut self,
@@ -398,7 +415,7 @@ impl Stream for AnyTlsStream {
         BufferRequirements {
             mtu: MAX_FRAME,
             front: HEADER,
-            rear: 0,
+            ..BufferRequirements::default()
         }
     }
 
@@ -426,5 +443,16 @@ impl Stream for AnyTlsStream {
             }),
             Box::new(WriteHalf { outbox, closer }),
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    impl AnyTlsStream {
+        pub(in crate::anytls) fn test_frame(&mut self) -> &mut StreamBuffer {
+            &mut self.inbox.pending
+        }
     }
 }

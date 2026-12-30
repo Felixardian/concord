@@ -50,7 +50,7 @@ async fn runs_every_checker_by_default() {
         stub("beta", item(UNSUPPORTED_REGION)),
     ]);
 
-    let items = prober.services("", &[], 1000).await;
+    let items = prober.services("", &[], Some(Duration::from_secs(1))).await;
 
     assert_eq!(names(&items), ["alpha", "beta"]);
     assert_eq!(items[0].status, AVAILABLE);
@@ -70,7 +70,7 @@ async fn stamps_the_registered_name() {
         },
     )]);
 
-    let items = prober.services("", &[], 1000).await;
+    let items = prober.services("", &[], Some(Duration::from_secs(1))).await;
 
     assert_eq!(items[0].name, "alpha");
 }
@@ -84,7 +84,11 @@ async fn keeps_the_requested_order() {
     ]);
 
     let items = prober
-        .services("", &strings(&["gamma", "alpha"]), 1000)
+        .services(
+            "",
+            &strings(&["gamma", "alpha"]),
+            Some(Duration::from_secs(1)),
+        )
         .await;
 
     assert_eq!(names(&items), ["gamma", "alpha"]);
@@ -94,7 +98,12 @@ async fn keeps_the_requested_order() {
 async fn ignores_an_unknown_name() {
     let prober = prober(vec![stub("alpha", item(AVAILABLE))]);
 
-    assert_eq!(prober.services("", &strings(&["nope"]), 1000).await, []);
+    assert_eq!(
+        prober
+            .services("", &strings(&["nope"]), Some(Duration::from_secs(1)))
+            .await,
+        []
+    );
 }
 
 #[tokio::test]
@@ -106,7 +115,7 @@ async fn survives_a_panicking_rule() {
         stub("alpha", item(AVAILABLE)),
     ]);
 
-    let items = prober.services("", &[], 1000).await;
+    let items = prober.services("", &[], Some(Duration::from_secs(1))).await;
 
     assert_eq!(items[0].status, FAILED);
     assert_eq!(items[1].status, AVAILABLE);
@@ -118,7 +127,7 @@ async fn answers_carry_the_route_stamp() {
     env.set_stamp(7, 42);
     let prober = Prober::with_checkers(env, vec![stub("alpha", item(AVAILABLE))]);
 
-    let items = prober.services("", &[], 1000).await;
+    let items = prober.services("", &[], Some(Duration::from_secs(1))).await;
 
     assert_eq!((items[0].core_epoch, items[0].route_version), (7, 42));
 }
@@ -165,7 +174,7 @@ async fn bounds_concurrency() {
     let tracker = tracker();
     let prober = prober((0..12).map(|_| tracker.checker("x")).collect());
 
-    prober.services("", &[], 5000).await;
+    prober.services("", &[], Some(Duration::from_secs(5))).await;
 
     tracker.verify(12);
 }
@@ -180,7 +189,11 @@ async fn bounds_concurrency_across_requests() {
         .into_iter()
         .map(|name| {
             let prober = prober.clone();
-            tokio::spawn(async move { prober.services("", &[name], 5000).await })
+            tokio::spawn(async move {
+                prober
+                    .services("", &[name], Some(Duration::from_secs(5)))
+                    .await
+            })
         })
         .collect();
     for request in requests {
@@ -216,7 +229,11 @@ async fn drops_a_queued_check_asked_again() {
         .unwrap();
     let ask = |prober: &Arc<Prober>| {
         let prober = prober.clone();
-        tokio::spawn(async move { prober.services("", &strings(&["alpha"]), 5000).await })
+        tokio::spawn(async move {
+            prober
+                .services("", &strings(&["alpha"]), Some(Duration::from_secs(5)))
+                .await
+        })
     };
 
     let older = ask(&prober);
@@ -267,7 +284,11 @@ async fn hands_the_cancelled_checks_slot_to_its_replacement() {
             let prober = prober.clone();
             tokio::spawn(async move {
                 prober
-                    .services("", &[format!("service-{index}")], 5000)
+                    .services(
+                        "",
+                        &[format!("service-{index}")],
+                        Some(Duration::from_secs(5)),
+                    )
                     .await
             })
         })
@@ -278,7 +299,7 @@ async fn hands_the_cancelled_checks_slot_to_its_replacement() {
 
     let replacement = tokio::time::timeout(
         Duration::from_secs(2),
-        prober.services("", &strings(&["service-0"]), 5000),
+        prober.services("", &strings(&["service-0"]), Some(Duration::from_secs(5))),
     )
     .await
     .expect("the replacement waited behind the checks every slot was held by");
@@ -286,7 +307,11 @@ async fn hands_the_cancelled_checks_slot_to_its_replacement() {
     assert_eq!(replacement[0].status, AVAILABLE);
     for index in 1..4 {
         prober
-            .services("", &[format!("service-{index}")], 5000)
+            .services(
+                "",
+                &[format!("service-{index}")],
+                Some(Duration::from_secs(5)),
+            )
             .await;
     }
     for older in older {
@@ -308,7 +333,7 @@ async fn retries_a_timeout_once() {
         })
     })]);
 
-    let items = prober.services("", &[], 1000).await;
+    let items = prober.services("", &[], Some(Duration::from_secs(1))).await;
 
     assert_eq!(items[0].status, AVAILABLE);
     assert_eq!(items[0].chains, ["second"]);
@@ -324,7 +349,7 @@ async fn reports_a_repeated_timeout_after_one_retry() {
         Box::pin(async { item(TIMEOUT) })
     })]);
 
-    let items = prober.services("", &[], 1000).await;
+    let items = prober.services("", &[], Some(Duration::from_secs(1))).await;
 
     assert_eq!(items[0].status, TIMEOUT);
     assert_eq!(calls.load(Ordering::SeqCst), 2);
@@ -361,12 +386,14 @@ async fn cancels_the_older_check_of_the_same_service() {
     let prober = prober(vec![alpha, beta]);
     let older = {
         let prober = prober.clone();
-        tokio::spawn(async move { prober.services("", &[], 5000).await })
+        tokio::spawn(async move { prober.services("", &[], Some(Duration::from_secs(5))).await })
     };
     started.recv().await.unwrap();
     beta_started.recv().await.unwrap();
 
-    let newer = prober.services("", &strings(&["alpha"]), 5000).await;
+    let newer = prober
+        .services("", &strings(&["alpha"]), Some(Duration::from_secs(5)))
+        .await;
 
     assert_eq!(newer[0].status, AVAILABLE);
     let older = tokio::time::timeout(Duration::from_secs(2), older)
@@ -407,7 +434,7 @@ fn transport_errors_map_to_a_status() {
         ..ProbeResult::default()
     };
     let judged = item_from(&ok);
-    assert_eq!((judged.status, judged.delay), ("", 120));
+    assert_eq!((judged.status, judged.delay), (FAILED, 120));
 }
 
 #[test]

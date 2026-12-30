@@ -1,7 +1,7 @@
 use bytes::{Buf, Bytes};
 use concord_common::H2WindowLimit;
 use concord_common::stream_buffer::StreamBuffer;
-use concord_common::{BoxRead, BoxStream, BoxWrite, Stream};
+use concord_common::{BoxRead, BoxStream, BoxWrite, Guarded, Stream};
 use h2::client::ResponseFuture;
 use h2::{RecvStream, ResetHandle, SendStream};
 use std::io;
@@ -10,7 +10,7 @@ use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll, Waker, ready};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::sync::oneshot;
-use tokio::time::{Instant, Sleep, sleep, sleep_until};
+use tokio::time::{Instant, sleep_until};
 
 use crate::ended::Ended;
 
@@ -21,8 +21,8 @@ mod opening;
 mod slot;
 pub use checked::checked_handshake;
 pub use conn::H2Conn;
-pub(crate) use drive::spawn_checked_connection;
 pub use drive::{Activity, spawn_handshake};
+pub(crate) use drive::{SilenceWatch, spawn_checked_connection};
 pub(crate) use slot::ClientSlot;
 pub use slot::{StreamGuard, reserve_stream};
 
@@ -368,19 +368,8 @@ enum WriteHalf {
 enum Shutdown {
     /// Ends this side with END_STREAM.
     HalfClose,
-    /// Resets the whole stream once its DATA has drained or `drain` fires, ending `reader` too.
-    Tunnel {
-        reader: Arc<Ended>,
-        drain: Option<Pin<Box<Sleep>>>,
-    },
-}
-
-struct OwnedData(StreamBuffer);
-
-impl AsRef<[u8]> for OwnedData {
-    fn as_ref(&self) -> &[u8] {
-        self.0.as_slice()
-    }
+    /// Resets the whole stream, ending the reader too.
+    Tunnel(Arc<Ended>),
 }
 
 impl H2Writer {
@@ -422,21 +411,14 @@ impl H2Writer {
         }
     }
 
-    fn poll_owned_data(
+    pub(crate) fn poll_owned_data(
         &mut self,
         cx: &mut Context<'_>,
         buffer: &mut StreamBuffer,
     ) -> Poll<io::Result<usize>> {
-        let length = buffer.len();
-        self.poll_send(cx, length, |take| {
-            if take == length {
-                Bytes::from_owner(OwnedData(buffer.take_owned()))
-            } else {
-                let bytes = Bytes::copy_from_slice(buffer.as_slice().get(..take).unwrap_or(&[]));
-                // `take` is within the buffer, so this cannot fail.
-                let _ = buffer.consume(take);
-                bytes
-            }
+        // At most `len` bytes are taken, so the split cannot fail.
+        self.poll_send(cx, buffer.len(), |take| {
+            buffer.split_to(take).unwrap_or_default()
         })
     }
 
@@ -486,7 +468,7 @@ fn end_tunnel(send: &mut SendStream<Bytes>, reader: &Ended) {
 /// in `sink` before sending the queued padded reset.
 impl Drop for H2Writer {
     fn drop(&mut self) {
-        if let WriteHalf::Open(Shutdown::Tunnel { reader, .. }) = &self.half {
+        if let WriteHalf::Open(Shutdown::Tunnel(reader)) = &self.half {
             end_tunnel(&mut self.send, reader);
         }
     }
@@ -518,16 +500,8 @@ impl AsyncWrite for H2Writer {
         let direct = this.send.has_direct_writer();
         match &mut this.half {
             WriteHalf::Ended => return Poll::Ready(Ok(())),
-            WriteHalf::Open(Shutdown::Tunnel { reader, drain }) => {
-                if direct {
-                    ready!(this.send.poll_flush_direct(cx)).map_err(h2_io_error)?;
-                }
-                if this.send.poll_drained(cx).is_pending() {
-                    let deadline = drain.get_or_insert_with(|| Box::pin(sleep(crate::RESET_DRAIN)));
-                    if deadline.as_mut().poll(cx).is_pending() {
-                        return Poll::Pending;
-                    }
-                }
+            WriteHalf::Open(Shutdown::Tunnel(reader)) => {
+                ready!(this.send.poll_flush_direct(cx)).map_err(h2_io_error)?;
                 end_tunnel(&mut this.send, reader);
             }
             WriteHalf::Open(Shutdown::HalfClose) if direct => {
@@ -571,16 +545,20 @@ impl H2Body {
         self
     }
 
-    /// Shutdown ends the whole stream rather than half of it, as a Chromium tunnel does: it waits
-    /// up to `RESET_DRAIN` for the queued DATA, sends an empty padded END_STREAM DATA frame when
-    /// the windows allow, resets the stream, and reads end.
+    /// Shutdown ends the whole stream rather than half of it, as a Chromium tunnel does: it sends
+    /// an empty padded END_STREAM DATA frame when the windows allow, resets the stream, and reads
+    /// end. Only for a split-I/O connection, whose writes queue no DATA the reset would drop.
     pub fn without_half_close(mut self) -> Self {
+        debug_assert!(self.writer.send.has_direct_writer());
         let ended = Arc::new(Ended::default());
         self.reader.ended = Some(ended.clone());
-        self.writer.half = WriteHalf::Open(Shutdown::Tunnel {
-            reader: ended,
-            drain: None,
-        });
+        self.writer.half = WriteHalf::Open(Shutdown::Tunnel(ended));
+        self
+    }
+
+    /// For a stream whose peer is gone: it still reads to its end, and writes fail.
+    pub(crate) fn read_only(mut self) -> Self {
+        self.writer.half = WriteHalf::Ended;
         self
     }
 
@@ -620,7 +598,7 @@ impl AsyncWrite for H2Body {
 }
 
 impl Stream for H2Body {
-    concord_common::stream_policy!(own: into_split, poll_write_buffer;
+    concord_common::stream_policy!(own: into_split, poll_write_buffer, write_closed;
         default: read_requirements, write_requirements, poll_read_buffer, tcp, peer_addr, needs_handshake, direct, into_tcp);
 
     fn poll_write_buffer(
@@ -631,6 +609,10 @@ impl Stream for H2Body {
         self.writer.poll_owned_data(cx, buffer)
     }
 
+    fn write_closed(&self) -> bool {
+        matches!(self.writer.half, WriteHalf::Ended)
+    }
+
     fn into_split(self: Box<Self>) -> (BoxRead, BoxWrite) {
         let H2Body {
             reader,
@@ -639,49 +621,9 @@ impl Stream for H2Body {
         } = *self;
         let held = Arc::new(Mutex::new(held));
         (
-            Box::new(Held {
-                io: reader,
-                _held: Arc::clone(&held),
-            }),
-            Box::new(Held {
-                io: writer,
-                _held: held,
-            }),
+            Box::new(Guarded::new(reader, Some(held.clone()))),
+            Box::new(Guarded::new(writer, Some(held))),
         )
-    }
-}
-
-/// A half that keeps the held values alive until both halves are gone.
-struct Held<T> {
-    io: T,
-    _held: Arc<Mutex<Vec<Box<dyn Send>>>>,
-}
-
-impl<T: AsyncRead + Unpin> AsyncRead for Held<T> {
-    fn poll_read(
-        self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-        buf: &mut ReadBuf<'_>,
-    ) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.get_mut().io).poll_read(cx, buf)
-    }
-}
-
-impl<T: AsyncWrite + Unpin> AsyncWrite for Held<T> {
-    fn poll_write(
-        self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-        data: &[u8],
-    ) -> Poll<io::Result<usize>> {
-        Pin::new(&mut self.get_mut().io).poll_write(cx, data)
-    }
-
-    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.get_mut().io).poll_flush(cx)
-    }
-
-    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.get_mut().io).poll_shutdown(cx)
     }
 }
 

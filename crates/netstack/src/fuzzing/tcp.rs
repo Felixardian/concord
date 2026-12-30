@@ -259,10 +259,9 @@ impl Run {
                 8 => self.connect(arg % TUPLES),
                 9 => self.wire.room = (arg != 15).then_some(arg),
                 10 => {
-                    self.admit = match arg % 3 {
+                    self.admit = match arg % 2 {
                         0 => Admit::Accept(arg as u32),
-                        1 => Admit::Reject,
-                        _ => Admit::Drop,
+                        _ => Admit::Reject,
                     }
                 }
                 11 => self.raw(arg % TUPLES, &mut input),

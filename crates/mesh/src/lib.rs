@@ -4,12 +4,6 @@
 mod attempt;
 mod claims;
 mod control;
-mod digest;
-mod inbox;
-#[cfg(test)]
-#[path = "tests/alloc.rs"]
-mod inline_alloc;
-mod inline_gate;
 mod launch;
 mod outbound;
 mod probe;
@@ -20,6 +14,9 @@ mod service_start;
 mod slot;
 mod slot_view;
 mod tailnet;
+#[cfg(test)]
+#[path = "tests/tailnet.rs"]
+mod tailnet_tests;
 #[cfg(any(test, feature = "test-support"))]
 mod test_node;
 #[cfg(feature = "test-support")]
@@ -27,12 +24,10 @@ pub mod test_support;
 #[cfg(any(test, feature = "test-support"))]
 mod testing;
 mod tunnel;
-mod via;
 
-pub use concord_tsnet::runtime_bytes as tailscale_runtime_bytes;
 pub use remembered::SUFFIXES_FILE;
 pub use service::{
-    Candidate, Committed, Mesh, MeshPlan, Staged, StagedToken, Stale, TailscaleSpec,
+    Candidate, Committed, Mesh, MeshPlan, NodeHost, Staged, StagedToken, Stale, TailscaleSpec,
 };
 pub use slot::Inbound;
 pub use slot_view::CommitTarget;

@@ -302,6 +302,8 @@ async fn network_update_reports_the_current_network() {
                     dns_servers: None,
                     interface_changed: false,
                     network: Some(network),
+                    default_interface: None,
+                    gateway: None,
                 })
                 .await
         }

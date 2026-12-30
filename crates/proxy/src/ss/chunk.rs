@@ -81,7 +81,9 @@ impl Tail {
         self.draining = !self.held.is_empty();
         ready!(self.poll_drain(cx, writer))?;
         self.bulk = false;
-        Pin::new(writer).poll_flush(cx)
+        ready!(Pin::new(writer).poll_flush(cx))?;
+        self.held = Vec::new();
+        Poll::Ready(Ok(()))
     }
 
     pub(crate) fn poll_shutdown<W: AsyncWrite + Unpin>(
@@ -124,6 +126,8 @@ mod tests {
     struct Chunks {
         sizes: Vec<usize>,
         shut: bool,
+        full: bool,
+        unflushed: bool,
     }
 
     impl AsyncWrite for Chunks {
@@ -132,12 +136,18 @@ mod tests {
             _: &mut Context<'_>,
             data: &[u8],
         ) -> Poll<io::Result<usize>> {
+            if self.full {
+                return Poll::Pending;
+            }
             let taken = data.len().min(CHUNK);
             self.sizes.push(taken);
             Poll::Ready(Ok(taken))
         }
 
         fn poll_flush(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+            if self.unflushed {
+                return Poll::Pending;
+            }
             Poll::Ready(Ok(()))
         }
 
@@ -280,5 +290,24 @@ mod tests {
             Poll::Ready(Ok(9))
         ));
         assert_eq!(out.sizes, [CHUNK, CHUNK]);
+    }
+
+    #[tokio::test]
+    async fn a_tail_is_freed_when_its_flush_ends_and_not_before() {
+        let mut io = Buffered::new();
+        io.write_all(&[1; CHUNK + 8]).await;
+        let mut cx = Context::from_waker(std::task::Waker::noop());
+        io.out.full = true;
+        assert!(io.tail.poll_flush(&mut cx, &mut io.out).is_pending());
+        assert!(io.tail.poll_shutdown(&mut cx, &mut io.out).is_pending());
+        assert_eq!(io.tail.held, [1; 8]);
+        io.out.full = false;
+        io.out.unflushed = true;
+        assert!(io.tail.poll_flush(&mut cx, &mut io.out).is_pending());
+        assert!(io.tail.held.capacity() > 0);
+        io.out.unflushed = false;
+        io.flush().await;
+        assert_eq!(io.tail.held.capacity(), 0);
+        assert_eq!(io.out.sizes, [CHUNK, 8]);
     }
 }

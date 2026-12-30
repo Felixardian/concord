@@ -1,3 +1,4 @@
+use std::io::IoSlice;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 
 pub const IPV4_HEADER: usize = 20;
@@ -65,6 +66,19 @@ pub fn sum_bytes(mut sum: u64, data: &[u8]) -> u64 {
     }
     let (added, carry) = sum.overflowing_add(u64::from_be_bytes(tail));
     added + u64::from(carry)
+}
+
+/// `sum_bytes` over `parts` laid end to end. A part that starts at an odd offset has its bytes in
+/// the other half of each 16-bit word, which swaps the bytes of its sum (RFC 1071, section 2(B)).
+fn sum_parts(sum: u64, parts: &[IoSlice<'_>]) -> u64 {
+    let mut sum = u64::from(fold(sum));
+    let mut odd = false;
+    for part in parts {
+        let own = fold(sum_bytes(0, part));
+        sum += u64::from(if odd { own.swap_bytes() } else { own });
+        odd ^= part.len() % 2 == 1;
+    }
+    sum
 }
 
 pub fn fold(mut sum: u64) -> u16 {
@@ -365,30 +379,45 @@ pub fn build_udp(
     payload: &[u8],
     checksum: L4Checksum,
 ) -> Result<usize, BuildError> {
+    let head = emit_udp_head(out, src, dst, payload, checksum)?;
+    put(out, head, payload).ok_or(BuildError::TooLarge)?;
+    Ok(head + payload.len())
+}
+
+/// The headers of a datagram whose `payload` stays where it lies. Returns their length.
+pub fn emit_udp_head(
+    out: &mut [u8],
+    src: SocketAddr,
+    dst: SocketAddr,
+    payload: &[u8],
+    checksum: L4Checksum,
+) -> Result<usize, BuildError> {
     if src.is_ipv4() != dst.is_ipv4() {
         return Err(BuildError::Family);
     }
     let l4_len = UDP_HEADER + payload.len();
     let header = ip_header_len(src.ip());
-    let total = header + l4_len;
-    if l4_len > usize::from(u16::MAX) || total > out.len() {
+    let head = header + UDP_HEADER;
+    if l4_len > usize::from(u16::MAX) || head > out.len() {
         return Err(BuildError::TooLarge);
     }
     emit_ip(out, src.ip(), dst.ip(), PROTO_UDP, l4_len).ok_or(BuildError::TooLarge)?;
-    let udp = out.get_mut(header..total).ok_or(BuildError::TooLarge)?;
+    let udp = out.get_mut(header..head).ok_or(BuildError::TooLarge)?;
     let len = l4_len as u16;
     put16(udp, 0, src.port()).ok_or(BuildError::TooLarge)?;
     put16(udp, 2, dst.port()).ok_or(BuildError::TooLarge)?;
     put16(udp, 4, len).ok_or(BuildError::TooLarge)?;
     put16(udp, 6, 0).ok_or(BuildError::TooLarge)?;
-    put(udp, UDP_HEADER, payload).ok_or(BuildError::TooLarge)?;
     let pseudo = pseudo_header(src.ip(), dst.ip(), PROTO_UDP, l4_len);
-    let mut sum = l4_checksum(checksum, pseudo, udp);
+    let mut sum = match checksum {
+        L4Checksum::Full => finish(sum_parts(sum_bytes(pseudo, udp), &[IoSlice::new(payload)])),
+        L4Checksum::Pseudo => fold(pseudo),
+    };
     if sum == 0 && checksum == L4Checksum::Full {
         sum = 0xffff;
     }
     put16(udp, 6, sum).ok_or(BuildError::TooLarge)?;
-    Ok(total)
+    Ok(head)
 }
 
 const FRAG_MORE: u16 = 0x2000;
@@ -719,14 +748,15 @@ pub fn emit_tcp(
     put16(tcp, 16, sum).map(|()| head_len + payload_len)
 }
 
-/// The headers of a segment whose payload follows elsewhere, with the checksum a device with
-/// checksum offload completes. Returns their length.
+/// The headers of a segment whose `payload` stays where it lies. Returns their length.
 pub fn emit_tcp_head(
     out: &mut [u8],
     header: &TcpHeader,
     options: &TcpOptions,
-    payload_len: usize,
+    payload: &[IoSlice<'_>],
+    checksum: L4Checksum,
 ) -> Option<usize> {
+    let payload_len = payload.iter().map(|part| part.len()).sum();
     let (ip_len, head_len) = emit_tcp_headers(out, header, options, payload_len)?;
     let pseudo = pseudo_header(
         header.src.ip(),
@@ -734,7 +764,12 @@ pub fn emit_tcp_head(
         PROTO_TCP,
         head_len - ip_len + payload_len,
     );
-    put16(out.get_mut(ip_len..head_len)?, 16, fold(pseudo))?;
+    let tcp = out.get_mut(ip_len..head_len)?;
+    let sum = match checksum {
+        L4Checksum::Full => finish(sum_parts(sum_bytes(pseudo, tcp), payload)),
+        L4Checksum::Pseudo => fold(pseudo),
+    };
+    put16(tcp, 16, sum)?;
     Some(head_len)
 }
 
@@ -827,6 +862,48 @@ mod tests {
             let m = emit_tcp(&mut partial, &header, &options, 5, L4Checksum::Pseudo, fill).unwrap();
             complete(&mut partial[..m], 16);
             assert_eq!(partial[..m], full[..n]);
+        }
+    }
+
+    #[test]
+    fn a_head_over_scattered_payload_matches_the_assembled_packet() {
+        let payload: Vec<u8> = (0..1001u32).map(|at| (at * 7 + 3) as u8).collect();
+        let parts: Vec<IoSlice<'_>> = [0..333, 333..333, 333..800, 800..1001]
+            .map(|range| IoSlice::new(&payload[range]))
+            .into();
+        let options = TcpOptions {
+            timestamp: Some((1, 2)),
+            ..TcpOptions::default()
+        };
+        for (src, dst) in [
+            ("10.0.0.2:5000", "8.8.8.8:53"),
+            ("[fd00::2]:5000", "[2001:db8::1]:53"),
+        ] {
+            let header = TcpHeader {
+                src: src.parse().unwrap(),
+                dst: dst.parse().unwrap(),
+                seq: 7,
+                ack: 9,
+                flags: FLAG_ACK | FLAG_PSH,
+                window: 512,
+            };
+            let mut whole = vec![0u8; 2048];
+            let len = payload.len();
+            let n = emit_tcp(
+                &mut whole,
+                &header,
+                &options,
+                len,
+                L4Checksum::Full,
+                |body| {
+                    body.copy_from_slice(&payload);
+                    Some(())
+                },
+            )
+            .unwrap();
+            let mut head = [0u8; 128];
+            let m = emit_tcp_head(&mut head, &header, &options, &parts, L4Checksum::Full).unwrap();
+            assert_eq!([&head[..m], &payload].concat(), whole[..n]);
         }
     }
 
@@ -990,18 +1067,15 @@ mod tests {
 
     fn rebuilt(frags: &[Vec<u8>]) -> Vec<u8> {
         let mut reassembler = crate::frag::Reassembler::default();
-        let mut out = Vec::new();
-        let mut done = 0;
+        let mut whole = Vec::new();
         for frag in frags {
             let Ok(Parsed::Fragment(view)) = parse_packet(frag) else {
                 panic!("expected a fragment");
             };
-            if reassembler.push(&view, 0, &mut out) {
-                done += 1;
-            }
+            whole.extend(reassembler.push(&view, 0));
         }
-        assert_eq!(done, 1);
-        out
+        assert_eq!(whole.len(), 1);
+        whole[0].as_slice().to_vec()
     }
 
     #[test]

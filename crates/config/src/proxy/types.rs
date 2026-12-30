@@ -1,37 +1,8 @@
-use concord_common::xhttp::{DataPlacement, IdPlacement, PaddingPlacement};
+use concord_common::IpVersion;
+use concord_common::xhttp::{XhttpClientOptions, XhttpReuse};
 use indexmap::IndexMap;
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum IpVersionPref {
-    #[default]
-    Dual,
-    V4,
-    V6,
-    V4Prefer,
-    V6Prefer,
-}
-
-impl IpVersionPref {
-    pub fn parse(text: &str) -> IpVersionPref {
-        match text.to_ascii_lowercase().as_str() {
-            "ipv4" => IpVersionPref::V4,
-            "ipv6" => IpVersionPref::V6,
-            "ipv4-prefer" => IpVersionPref::V4Prefer,
-            "ipv6-prefer" => IpVersionPref::V6Prefer,
-            _ => IpVersionPref::Dual,
-        }
-    }
-
-    pub fn as_str(self) -> &'static str {
-        match self {
-            IpVersionPref::Dual => "dual",
-            IpVersionPref::V4 => "ipv4",
-            IpVersionPref::V6 => "ipv6",
-            IpVersionPref::V4Prefer => "ipv4-prefer",
-            IpVersionPref::V6Prefer => "ipv6-prefer",
-        }
-    }
-}
+use crate::congestion::{BbrProfile, Congestion};
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct CommonOpts {
@@ -39,7 +10,7 @@ pub struct CommonOpts {
     pub mptcp: bool,
     pub interface_name: String,
     pub routing_mark: u32,
-    pub ip_version: IpVersionPref,
+    pub ip_version: IpVersion,
     pub dialer_proxy: String,
     pub udp: bool,
 }
@@ -57,6 +28,9 @@ pub struct EchOpts {
     pub config: String,
     pub query_server_name: String,
 }
+
+/// What Trojan and JLS offer when the profile sets no `alpn`.
+pub const DEFAULT_ALPN: [&str; 2] = ["h2", "http/1.1"];
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct JlsOpts {
@@ -167,16 +141,6 @@ pub struct HttpOpts {
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct XhttpReuse {
-    pub max_concurrency: String,
-    pub max_connections: String,
-    pub c_max_reuse_times: String,
-    pub h_max_request_times: String,
-    pub h_max_reusable_secs: String,
-    pub h_keep_alive_period: u32,
-}
-
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct XhttpDownload {
     pub path: Option<String>,
     pub host: Option<String>,
@@ -205,27 +169,8 @@ pub struct XhttpDownload {
 pub struct XhttpOpts {
     pub path: String,
     pub host: String,
-    pub mode: String,
     pub headers: IndexMap<String, String>,
-    pub no_grpc_header: bool,
-    pub x_padding_bytes: String,
-    pub x_padding_obfs_mode: bool,
-    pub x_padding_key: String,
-    pub x_padding_header: String,
-    pub x_padding_placement: PaddingPlacement,
-    pub x_padding_method: String,
-    pub uplink_http_method: String,
-    pub session_placement: IdPlacement,
-    pub session_key: String,
-    pub session_table: String,
-    pub session_length: String,
-    pub seq_placement: IdPlacement,
-    pub seq_key: String,
-    pub uplink_data_placement: DataPlacement,
-    pub uplink_data_key: String,
-    pub uplink_chunk_size: String,
-    pub sc_max_each_post_bytes: String,
-    pub sc_min_posts_interval_ms: String,
+    pub request: XhttpClientOptions,
     /// 0 for the default.
     pub max_receive_buffer_per_stream: u32,
     pub reuse: Option<XhttpReuse>,
@@ -329,6 +274,32 @@ pub struct SsOpts {
     pub client_fingerprint: String,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PacketEncoding {
+    PacketAddr,
+    Xudp,
+}
+
+impl PacketEncoding {
+    /// `None` is the protocol's own UDP. `xudp` in either key wins.
+    pub fn of_vmess(packet_addr: bool, xudp: bool, encoding: &str) -> Option<Self> {
+        match encoding {
+            "xudp" => Some(Self::Xudp),
+            _ if xudp => Some(Self::Xudp),
+            "packetaddr" | "packet" => Some(Self::PacketAddr),
+            _ => packet_addr.then_some(Self::PacketAddr),
+        }
+    }
+
+    pub fn of_vless(packet_addr: bool, xudp: bool, encoding: &str) -> Self {
+        match encoding {
+            "packetaddr" | "packet" => Self::PacketAddr,
+            _ if packet_addr && !xudp => Self::PacketAddr,
+            _ => Self::Xudp,
+        }
+    }
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct VmessOpts {
     pub server: String,
@@ -407,7 +378,7 @@ pub struct Hysteria2Opts {
     pub obfs_max_packet_size: u32,
     pub tls: TlsOpts,
     pub cwnd: u32,
-    pub bbr_profile: String,
+    pub bbr_profile: BbrProfile,
     pub udp_mtu: u32,
     pub handshake_timeout: u32,
     pub realm: Option<Hysteria2Realm>,
@@ -429,13 +400,13 @@ pub struct TuicOpts {
     pub tls: TlsOpts,
     pub request_timeout: u32,
     pub udp_relay_mode: String,
-    pub congestion_controller: String,
+    pub congestion_controller: Congestion,
     pub disable_sni: bool,
     pub max_udp_relay_packet_size: u32,
     pub fast_open: bool,
     pub max_open_streams: u32,
     pub cwnd: u32,
-    pub bbr_profile: String,
+    pub bbr_profile: BbrProfile,
     pub recv_window_conn: u32,
     pub recv_window: u32,
     pub disable_mtu_discovery: bool,
@@ -486,9 +457,9 @@ pub struct TrustTunnelOpts {
     pub tls: TlsOpts,
     pub health_check: bool,
     pub quic: bool,
-    pub congestion_controller: String,
+    pub congestion_controller: Congestion,
     pub cwnd: u32,
-    pub bbr_profile: String,
+    pub bbr_profile: BbrProfile,
     pub max_connections: u32,
     pub min_streams: u32,
     pub max_streams: u32,
@@ -510,7 +481,7 @@ pub struct NaiveOpts {
     /// Bytes; zero keeps the default.
     pub stream_receive_window: u64,
     pub quic_session_receive_window: u64,
-    pub quic_congestion_control: String,
+    pub quic_congestion_control: Congestion,
 }
 
 /// sing-box's `cns` outbound; mihomo has no such type. `key` names the request
@@ -561,6 +532,39 @@ pub struct AmneziaWgOpts {
     pub disable_cookies: bool,
 }
 
+/// `network`; any other name is HTTP/3.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum MasqueNetwork {
+    #[default]
+    H3,
+    H2,
+    H3L4Proxy,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ConnectIpVersion {
+    H1,
+    H2,
+    H3,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ConnectIpOpts {
+    pub server: String,
+    pub port: u16,
+    pub username: String,
+    pub password: String,
+    pub path: String,
+    pub headers: IndexMap<String, String>,
+    pub tls: TlsOpts,
+    /// `None` tries HTTP/3 first and falls back.
+    pub network: Option<ConnectIpVersion>,
+    pub mtu: u32,
+    pub ip_stack_congestion_controller: String,
+    pub remote_dns_resolve: bool,
+    pub dns: Vec<String>,
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct MasqueOpts {
     pub server: String,
@@ -574,10 +578,10 @@ pub struct MasqueOpts {
     pub mtu: u32,
     pub handshake_timeout: u64,
     pub skip_cert_verify: bool,
-    pub network: String,
-    pub congestion_controller: String,
+    pub network: MasqueNetwork,
+    pub congestion_controller: Congestion,
     pub cwnd: u32,
-    pub bbr_profile: String,
+    pub bbr_profile: BbrProfile,
     pub ip_stack_congestion_controller: String,
     pub remote_dns_resolve: bool,
     pub dns: Vec<String>,
@@ -684,11 +688,11 @@ pub struct ShadowQuicOpts {
     pub quic_versions: Vec<String>,
     pub udp_over_stream: bool,
     pub keep_alive_interval: u32,
-    pub congestion_controller: String,
+    pub congestion_controller: Congestion,
     pub up: String,
     pub down: String,
     pub cwnd: u32,
-    pub bbr_profile: String,
+    pub bbr_profile: BbrProfile,
     pub recv_window_conn: u32,
     pub recv_window: u32,
     pub disable_mtu_discovery: bool,
@@ -712,6 +716,42 @@ pub struct ProxyDef {
     pub ignored: Vec<crate::lenient::Ignored>,
 }
 
+impl ProxyDef {
+    /// Whether what it sends goes through its `dialer-proxy`.
+    pub fn uses_dialer(&self) -> bool {
+        use super::ProxyKind;
+        match &self.kind {
+            ProxyKind::Direct(_)
+            | ProxyKind::Reject(_)
+            | ProxyKind::Dns(_)
+            | ProxyKind::Rematch(_) => false,
+            ProxyKind::Ss(_)
+            | ProxyKind::Vmess(_)
+            | ProxyKind::Vless(_)
+            | ProxyKind::Trojan(_)
+            | ProxyKind::Hysteria2(_)
+            | ProxyKind::Tuic(_)
+            | ProxyKind::AnyTls(_)
+            | ProxyKind::Socks5(_)
+            | ProxyKind::GostRelay(_)
+            | ProxyKind::Http(_)
+            | ProxyKind::WireGuard(_)
+            | ProxyKind::Masque(_)
+            | ProxyKind::ConnectIp(_)
+            | ProxyKind::OpenVpn(_)
+            | ProxyKind::Hysteria(_)
+            | ProxyKind::Ssr(_)
+            | ProxyKind::Snell(_)
+            | ProxyKind::Mieru(_)
+            | ProxyKind::Ssh(_)
+            | ProxyKind::ShadowQuic(_)
+            | ProxyKind::Naive(_)
+            | ProxyKind::TrustTunnel(_)
+            | ProxyKind::EasyTier(_) => true,
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ProxyParse {
     Ok(Box<ProxyDef>),
@@ -724,8 +764,6 @@ pub enum ProxyParse {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Quarantined {
-    pub index: Option<usize>,
-    pub provider: Option<String>,
     pub name: String,
     pub kind: String,
     pub reason: String,

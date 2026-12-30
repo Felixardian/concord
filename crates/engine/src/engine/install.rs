@@ -4,7 +4,7 @@
 use std::sync::Arc;
 
 use concord_common::sync::lock;
-use concord_common::{Change, CoreOptions, Origin};
+use concord_common::{Change, CoreOptions, Origin, Picks};
 use concord_group::SelectionStore;
 use concord_platform::HomeDir;
 use concord_tunnel::{Runtime, TunnelStatus};
@@ -32,6 +32,8 @@ pub(super) struct Prepared {
     pub(super) target: Option<Target>,
     /// A replay's hold on the target, taken before it read the header it installs.
     pub(super) held: Option<HeldTarget>,
+    /// The number of the last pick the ones it was asked with reflect.
+    pub(super) selection_seq: Option<u64>,
     pub(super) host_credential: Option<String>,
     pub(super) on_committed: Option<OnCommitted>,
 }
@@ -58,6 +60,7 @@ struct Live {
     rule_providers: Arc<crate::resources::RuleProviders>,
     deferred_geo: Vec<concord_rules::geo::GeoFile>,
     durable: Option<(Durable, Header)>,
+    replaced: Option<Picks>,
     retiring: Option<CancellationToken>,
     mitm: PostCommitWork,
 }
@@ -88,7 +91,12 @@ impl Prepared {
             Some(held) => held,
             None => engine.config.target.clone().lock_owned().await,
         };
-        let save = std::mem::replace(&mut self.save, Save::Nothing);
+        let mut save = std::mem::replace(&mut self.save, Save::Nothing);
+        if let (Some(target), Save::Header(header)) = (&mut self.target, &mut save) {
+            target.go_on_from(accepted.as_ref(), self.selection_seq);
+            self.selections.replace_all(target.header.selection.clone());
+            **header = target.header.clone();
+        }
         let durable = write_save(&self.home, save).await?;
         Ok(Steps {
             mesh,
@@ -113,7 +121,7 @@ impl Saved {
         // Goes first, so it neither samples nor sheds a runtime it was not configured for.
         engine.memory.retire(&steps.watchdog);
         let trusted_ca = setup.options.mitm_trusted_ca.clone();
-        let mitm = engine.mitm.commit_apply_locked(setup.mitm, trusted_ca);
+        let mitm = setup.mitm.commit(trusted_ca);
         engine.install_merged_options(setup.options);
         let retiring = state.applied.as_ref().map(|old| old.stop.clone());
         built.globals.put_in_force(&engine.env, &engine.resources);
@@ -129,7 +137,7 @@ impl Saved {
         if refuses_all {
             engine.close_all_connections();
         }
-        *steps.accepted = setup.target;
+        let replaced = std::mem::replace(&mut *steps.accepted, setup.target);
         engine.memory.start(steps.watchdog);
         let Exclusive {
             applied, listeners, ..
@@ -160,6 +168,7 @@ impl Saved {
             rule_providers: built.rule_providers,
             deferred_geo: built.deferred_geo,
             durable: steps.durable,
+            replaced: replaced.map(|target| target.picks()),
             retiring,
             mitm,
         }
@@ -190,6 +199,15 @@ impl Live {
             old.cancel();
         }
         env.fake_ip_store.retire().await;
+        env.smart_store.retire().await;
+        self.outbounds
+            .begin_network(engine.network_name().as_deref());
+        env.smart_store.start(
+            &engine.own,
+            self.home.clone(),
+            self.outbounds.clone(),
+            applied.stop.clone(),
+        );
         if applied.store_fake_ip {
             crate::fake_ip_store::start(
                 env.fake_ip_store.clone(),
@@ -203,12 +221,18 @@ impl Live {
         let answered = engine.resources.answered();
         self.outbounds
             .start_background(applied.stop.clone(), answered.clone());
+        engine.own.spawn_to_end(crate::references::follow(
+            self.runtime.clone(),
+            engine.route.changes(),
+            applied.stop.clone(),
+        ));
         engine
             .own
             .spawn_to_end(super::proxies::report_selection_changes(
                 self.selections,
-                self.outbounds,
+                Arc::downgrade(&self.outbounds),
                 env.tunnel.clone(),
+                engine.config.target.clone(),
                 engine.config.changes.clone(),
                 applied.stop.clone(),
             ));
@@ -256,11 +280,14 @@ async fn sweep_replaced(home: &Arc<HomeDir>, header: Header) {
 }
 
 impl Engine {
-    pub(super) async fn commit_setup(&self, prepared: Prepared) -> Result<(), Failure> {
+    /// Answers the picks of the config it replaced.
+    pub(super) async fn commit_setup(&self, prepared: Prepared) -> Result<Option<Picks>, Failure> {
         let committed = match prepared.save(self).await {
             Ok(saved) => {
-                saved.install(self).await.settle(self).await;
-                Ok(())
+                let mut live = saved.install(self).await;
+                let replaced = live.replaced.take();
+                live.settle(self).await;
+                Ok(replaced)
             }
             Err(failure) => Err(failure),
         };
@@ -275,6 +302,8 @@ impl Engine {
             runtime.dns.set_system_servers(servers);
         }
         runtime.program.set_stats_enabled(settings.rule_stats);
+        // Before the first flow, so none finds the node it takes about to close its connection.
+        runtime.keep_referenced();
         self.env.tunnel.install(runtime.clone());
     }
 }

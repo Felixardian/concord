@@ -8,9 +8,10 @@ use super::super::data::{Cipher, DataKey};
 use super::super::keys::{
     ClientRecord, Credentials, Digest, options_string, parse_server, peer_info,
 };
+use super::super::link::LENGTH_PREFIX;
 use super::super::wire::{CONTROL, ControlPacket};
 use super::super::wrap::{Wrap, static_key};
-use super::{CLIENT, SERVER, material, mirrored, open, strings};
+use super::{CLIENT, SERVER, material, mirrored, open, sealed, strings};
 
 fn unhex(text: &str) -> Vec<u8> {
     hex::decode(text).unwrap()
@@ -61,7 +62,7 @@ fn tls_auth_matches_mihomo() {
             .seal(&HEADER, 7, TIME, PLAIN)
             .unwrap();
         let want = [&HEADER[..], &unhex(tag), &unhex("0000000766323ad2"), PLAIN].concat();
-        assert_eq!(sealed, want, "{direction:?}");
+        assert_eq!(sealed[LENGTH_PREFIX..], want, "{direction:?}");
     }
 }
 
@@ -70,7 +71,7 @@ fn tls_crypt_matches_mihomo() {
     let client = Wrap::crypt(&key(), None);
     let sealed = client.seal(&HEADER, 7, TIME, PLAIN).unwrap();
     assert_eq!(
-        sealed,
+        sealed[LENGTH_PREFIX..],
         unhex(
             "3801020304050607080000000766323ad2d9b86357201263af3f72dc776e86bf935b0831c01cacc246ebd897f987478d4fcc92dcbba02af2d398f4789f261262e725302defcba25f3538904d5822f9a44f96b71069853658dd76"
         )
@@ -207,8 +208,7 @@ fn aead_data_packets_match_mihomo() {
         let client = DataKey::new(&material(), cipher, digest, peer_id, key_id).unwrap();
         let server = DataKey::new(&mirrored(&material()), cipher, digest, peer_id, key_id).unwrap();
         for packet in packets {
-            let mut sealed = Vec::new();
-            client.seal(&[], &IP_PACKET, &mut sealed).unwrap();
+            let sealed = sealed(&client, &[], &IP_PACKET);
             assert_eq!(sealed, unhex(packet), "{name}");
             assert_eq!(open(&server, &unhex(packet)).unwrap(), IP_PACKET, "{name}");
         }
@@ -244,8 +244,7 @@ fn cbc_data_packets_from_mihomo_open() {
         for packet in packets {
             assert_eq!(open(&server, &unhex(packet)).unwrap(), IP_PACKET, "{name}");
         }
-        let mut sealed = Vec::new();
-        client.seal(&[], &IP_PACKET, &mut sealed).unwrap();
+        let sealed = sealed(&client, &[], &IP_PACKET);
         assert_eq!(sealed.len(), unhex(packets[0]).len(), "{name}");
     }
 }
@@ -381,9 +380,9 @@ fn digest_mac_matches_rfc_vectors_across_all_digests_and_chunks() {
     let server = Wrap::auth(&super::vectors::key(), "0", Digest::Sha384);
     let sealed = client.seal(&HEADER, 7, TIME, PLAIN).unwrap();
     assert_eq!(
-        sealed.len(),
+        sealed.len() - LENGTH_PREFIX,
         HEADER.len() + Digest::Sha384.len() + 8 + PLAIN.len()
     );
-    let opened = server.open(&sealed).unwrap();
+    let opened = server.open(&sealed[LENGTH_PREFIX..]).unwrap();
     assert_eq!(opened.plain, PLAIN);
 }

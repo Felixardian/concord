@@ -97,7 +97,8 @@ async fn boot() -> Rig {
         .setup(ticket, Origin::Host, request, None, None, admission)
         .await
         .unwrap();
-    engine.start_listeners().await;
+    let ticket = engine.life_ticket().unwrap();
+    engine.start_listeners_with(ticket, None).await.unwrap();
     Rig {
         control,
         proxy,

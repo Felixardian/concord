@@ -3,15 +3,18 @@
     reason = "unit tests connect to loopback TCP listeners to verify RST behavior"
 )]
 
+use std::net::{IpAddr, SocketAddr};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
+use bytes::BytesMut;
 use concord_common::{FlowHandler, PacketBuf, PacketSession, UdpFlow, UdpPayload, UdpReply};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 use super::*;
 use crate::server::quic_testing::{inbound_cx, inbound_cx_on};
 use crate::snell::V6Profile;
+use crate::snell::testing::open_frame;
 use crate::testing::Tracked;
 use crate::util::lock;
 
@@ -59,7 +62,7 @@ impl FlowHandler for EchoHandler {
         let data = payload.as_slice().to_vec();
         let reply = reply.clone();
         tokio::spawn(async move {
-            let _ = std::future::poll_fn(|cx| reply.poll_write_back(cx, &data, &from)).await;
+            let _ = std::future::poll_fn(|cx| reply.poll_write_back(cx, None, &data, &from)).await;
         });
     }
 }
@@ -98,10 +101,10 @@ async fn read_frame<D: Decode>(
     opener: &mut D,
     input: &mut BytesMut,
     plain: &mut BytesMut,
-) -> io::Result<Chunk> {
+) -> io::Result<usize> {
     loop {
-        if let Some(chunk) = opener.open(input, plain)? {
-            return Ok(chunk);
+        if let Some(len) = open_frame(opener, input, plain)? {
+            return Ok(len);
         }
         let mut buf = [0u8; 4096];
         let n = io.read(&mut buf).await?;
@@ -133,9 +136,10 @@ async fn round_trip_reuse<E: Encode, D: Decode>(
         wire.clear();
 
         let mut got = Vec::new();
-        while let Chunk::Data = read_frame(client, opener, &mut input, &mut plain)
+        while read_frame(client, opener, &mut input, &mut plain)
             .await
             .unwrap()
+            > 0
         {
             got.extend_from_slice(&plain.split());
         }
@@ -213,12 +217,12 @@ async fn ping_remote_eof_wrong_psk_and_replayed_salt_across_reloads() {
     client.write_all(&wire).await.unwrap();
     let mut input = BytesMut::new();
     let mut plain = BytesMut::new();
-    assert!(matches!(
+    assert!(
         read_frame(&mut client, &mut opener, &mut input, &mut plain)
             .await
-            .unwrap(),
-        Chunk::Data
-    ));
+            .unwrap()
+            > 0
+    );
     assert_eq!(plain.as_ref(), &[PONG]);
     drop(client);
     srv.await.unwrap();
@@ -243,12 +247,12 @@ async fn ping_remote_eof_wrong_psk_and_replayed_salt_across_reloads() {
     client.write_all(&wire).await.unwrap();
     let mut input = BytesMut::new();
     let mut plain = BytesMut::new();
-    assert!(matches!(
+    assert!(
         read_frame(&mut client, &mut opener, &mut input, &mut plain)
             .await
-            .unwrap(),
-        Chunk::Data
-    ));
+            .unwrap()
+            > 0
+    );
     assert_eq!(plain.first(), Some(&REPLY_ERROR));
     assert_eq!(plain.get(1), Some(&ERR_REMOTE_EOF));
     assert_eq!(plain.get(3..), Some(&b"Remote EOF"[..]));
@@ -517,9 +521,9 @@ async fn dropped_flow_with_unflushed_out_does_not_reuse_or_write_zero() {
     let mut opener = Opener::new(Scheme::V4, psk.as_bytes());
     let mut input = BytesMut::from(got.as_slice());
     let mut plain = BytesMut::new();
-    while let Some(chunk) = opener.open(&mut input, &mut plain).unwrap() {
+    while let Some(len) = open_frame(&mut opener, &mut input, &mut plain).unwrap() {
         assert!(
-            !matches!(chunk, Chunk::Zero),
+            len > 0,
             "connection must not append a zero chunk after partial frame drop"
         );
     }
@@ -597,10 +601,10 @@ async fn reuse_shutdown_without_data_emits_single_remote_eof_and_keeps_reuse_syn
     sealer.seal_zero(&mut wire).unwrap();
     client.write_all(&wire).await.unwrap();
 
-    let chunk = read_frame(&mut client, &mut opener, &mut input, &mut plain)
+    let len = read_frame(&mut client, &mut opener, &mut input, &mut plain)
         .await
         .unwrap();
-    assert!(matches!(chunk, Chunk::Data));
+    assert!(len > 0);
     assert_eq!(plain.first().copied(), Some(REPLY_ERROR));
     assert_eq!(plain.get(1).copied(), Some(ERR_REMOTE_EOF));
     plain.clear();
@@ -610,11 +614,11 @@ async fn reuse_shutdown_without_data_emits_single_remote_eof_and_keeps_reuse_syn
     sealer.seal_stream(&mut ping, &[PROTOCOL, PING]).unwrap();
     client.write_all(&ping).await.unwrap();
 
-    let chunk = read_frame(&mut client, &mut opener, &mut input, &mut plain)
+    let len = read_frame(&mut client, &mut opener, &mut input, &mut plain)
         .await
         .unwrap();
     assert!(
-        matches!(chunk, Chunk::Data),
+        len > 0,
         "reused request after Remote EOF must not emit a trailing zero chunk"
     );
     assert_eq!(&plain[..], &[PONG]);
@@ -645,20 +649,20 @@ async fn idle_reused_connection() -> (tokio::io::DuplexStream, Tracked) {
     sealer.seal_zero(&mut wire).unwrap();
     client.write_all(&wire).await.unwrap();
 
-    assert!(matches!(
+    assert!(
         read_frame(&mut client, &mut opener, &mut input, &mut plain)
             .await
-            .unwrap(),
-        Chunk::Data
-    ));
+            .unwrap()
+            > 0
+    );
     assert_eq!(&plain[..], &[REPLY_TUNNEL, b'h', b'i']);
     plain.clear();
-    assert!(matches!(
+    assert_eq!(
         read_frame(&mut client, &mut opener, &mut input, &mut plain)
             .await
             .unwrap(),
-        Chunk::Zero
-    ));
+        0
+    );
     (client, tracked)
 }
 

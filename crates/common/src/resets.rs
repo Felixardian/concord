@@ -5,6 +5,7 @@ use tokio::sync::watch;
 
 pub struct Resets(watch::Sender<()>);
 
+#[derive(Clone)]
 pub struct Ticket(watch::Receiver<()>);
 
 impl Default for Resets {
@@ -35,6 +36,13 @@ impl Ticket {
             biased;
             _ = resets.changed() => Err(overtaken()),
             dialled = dial => dialled,
+        }
+    }
+
+    /// Ends once a reset runs, and never when the pool is gone without one.
+    pub async fn reset(&self) {
+        if self.0.clone().changed().await.is_err() {
+            std::future::pending().await
         }
     }
 }

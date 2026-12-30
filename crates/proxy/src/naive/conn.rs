@@ -1,8 +1,9 @@
 use std::io;
-use std::sync::{Arc, Weak};
+use std::sync::Arc;
 
+use concord_common::resets::Ticket;
 use concord_common::{BoxStream, DialCx, Tasks};
-use concord_transport::h2io::{Activity, ResponseCheck};
+use concord_transport::h2io::ResponseCheck;
 use http::Request;
 
 use super::{h2, h3};
@@ -45,22 +46,27 @@ pub(super) enum Dialer {
 
 pub(super) enum Conn {
     H2(h2::Session),
-    H3(Arc<h3::Session>),
+    H3(h3::Session),
 }
 
+/// A tunnel, which holds the connection it is on.
 pub(super) enum Opened {
     H2(h2::Opened),
     H3(Box<h3::Opened>),
 }
 
 impl Dialer {
-    pub(super) async fn connect(&self, cx: &DialCx<'_>) -> io::Result<Arc<Conn>> {
+    pub(super) async fn connect(
+        &self,
+        cx: &DialCx<'_>,
+        ticket: Option<Ticket>,
+    ) -> io::Result<Arc<Conn>> {
         let conn = match self {
             Dialer::H2 {
                 link,
                 windows,
                 tasks,
-            } => Conn::H2(h2::Session::connect(link, *windows, tasks, cx).await?),
+            } => Conn::H2(h2::Session::connect(link, *windows, tasks, cx, ticket).await?),
             Dialer::H3(link) => Conn::H3(h3::Session::connect(link, cx).await?),
         };
         Ok(Arc::new(conn))
@@ -74,53 +80,7 @@ impl Dialer {
     }
 }
 
-/// A connection a slot moved off, by what its tunnels keep alive: the h2 connection task holds
-/// its `Activity`, and each h3 stream its `Session`.
-pub(super) enum Retired {
-    H2(Weak<Activity>),
-    H3(Weak<h3::Session>),
-}
-
-impl Retired {
-    pub(super) fn gone(&self) -> bool {
-        match self {
-            Retired::H2(activity) => activity.strong_count() == 0,
-            Retired::H3(session) => session.strong_count() == 0,
-        }
-    }
-
-    pub(super) fn same(&self, other: &Retired) -> bool {
-        match (self, other) {
-            (Retired::H2(a), Retired::H2(b)) => a.ptr_eq(b),
-            (Retired::H3(a), Retired::H3(b)) => a.ptr_eq(b),
-            _ => false,
-        }
-    }
-
-    pub(super) fn close(&self) {
-        match self {
-            Retired::H2(activity) => {
-                if let Some(activity) = activity.upgrade() {
-                    activity.close();
-                }
-            }
-            Retired::H3(session) => {
-                if let Some(session) = session.upgrade() {
-                    session.close();
-                }
-            }
-        }
-    }
-}
-
 impl Conn {
-    pub(super) fn retired(&self) -> Retired {
-        match self {
-            Conn::H2(session) => Retired::H2(session.activity_weak()),
-            Conn::H3(session) => Retired::H3(Arc::downgrade(session)),
-        }
-    }
-
     pub(super) fn usable(&self) -> bool {
         match self {
             Conn::H2(session) => session.usable(),
@@ -135,10 +95,11 @@ impl Conn {
         }
     }
 
-    pub(super) async fn open(&self, request: Request<()>) -> io::Result<Opened> {
-        Ok(match self {
-            Conn::H2(session) => Opened::H2(session.open(request).await?),
-            Conn::H3(session) => Opened::H3(Box::new(session.open(request).await?)),
+    pub(super) async fn open(self: &Arc<Self>, request: Request<()>) -> io::Result<Opened> {
+        let conn = self.clone();
+        Ok(match &**self {
+            Conn::H2(session) => Opened::H2(session.open(request, conn).await?),
+            Conn::H3(session) => Opened::H3(Box::new(session.open(request, conn).await?)),
         })
     }
 }

@@ -2,7 +2,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use crate::capture::ExchangeQuery;
-use arc_swap::{ArcSwap, ArcSwapOption};
+use arc_swap::ArcSwapOption;
 use async_trait::async_trait;
 use concord_common::budget::BudgetExceeded;
 use concord_common::intercept::{ConnInterceptor, InterceptFlow, Offer, UpstreamDialer};
@@ -13,7 +13,9 @@ use concord_platform::HomeDir;
 use concord_tls::TrustStore;
 
 use crate::ca::{Authority, CaError, CertificateInfo, PreparedCa};
-use crate::capture::{Body, CaptureStore, Exchange, ExchangeList, QueryAnswer};
+use crate::capture::{
+    Body, BodyPart, CaptureStore, Exchange, ExchangeList, MemoryShort, QueryAnswer,
+};
 use crate::config::{
     Applied, CompiledSection, ParseEnv, PreparedCandidate, RawConfig, SectionError, Validation,
     check_def,
@@ -23,9 +25,10 @@ use crate::engine::{MitmEngine, Shared};
 use crate::leave::{HostPin, Section};
 use crate::limits::{HostCeilings, JQ_MEMORY, JqGate, Limits, Pressure, ScriptPool};
 use crate::module_view::{ModuleView, view_module};
+use crate::regexes::RegexPool;
 use crate::rules::{Pins, PreparedResources};
 use crate::script::{EVENT_ENGINE_STARTED, EVENT_PROFILE_RELOADED, ScriptHost, ScriptRuntime};
-use crate::shortage::Room;
+use crate::shortage::{MemoryLine, Room};
 use crate::task::{ScriptOutput, ScriptRunError};
 
 /// Input to the single [`Mitm::prepare`] transition path. Construct via [`PrepareTarget::from_def`]
@@ -65,12 +68,10 @@ impl PrepareTarget {
 
 pub struct MitmEnv {
     pub home: Arc<HomeDir>,
-    pub trust: Arc<TrustStore>,
     pub dialer: Arc<dyn UpstreamDialer>,
     pub clock: Arc<dyn LocalClock>,
     pub ceilings: Option<HostCeilings>,
-    /// Scripts and body rewrites run only where what they need keeps the process below this.
-    pub memory: Option<u64>,
+    pub memory: Option<MemoryLine>,
     /// Where scripts' notifications go.
     pub events: Arc<dyn EventSink>,
     /// Where the engines of the sections committed before the next `commit` run.
@@ -126,20 +127,13 @@ impl PreparedMitm {
         self
     }
 
-    fn errors(&self) -> impl Iterator<Item = &SectionError> {
-        let applied = match &self.kind {
+    fn applied(&self) -> Option<&Applied> {
+        match &self.kind {
             PreparedKind::Disable => None,
             PreparedKind::KeepUnchanged { applied } => Some(&**applied),
             PreparedKind::Enable { compiled, .. } => Some(&compiled.applied),
-        };
-        applied.into_iter().flat_map(Applied::section_errors)
+        }
     }
-}
-
-#[must_use]
-pub struct CommitOutcome {
-    pub errors: Vec<String>,
-    pub all_errors: Vec<String>,
 }
 
 pub struct Mitm {
@@ -174,6 +168,13 @@ impl ConnInterceptor for Router {
             .as_ref()
             .is_some_and(|engine| engine.drop_quic(flow))
     }
+
+    fn reads_quic_name(&self, flow: &InterceptFlow) -> bool {
+        self.current
+            .load()
+            .as_ref()
+            .is_some_and(|engine| engine.reads_quic_name(flow))
+    }
 }
 
 fn lock(mutex: &Mutex<State>) -> MutexGuard<'_, State> {
@@ -202,7 +203,7 @@ fn prepare_blocking(
     }
     let candidate = PreparedCandidate::prepare_with_resolved(def, Ok(limits), env, &prepared);
     let compiled = candidate.compiled;
-    let prepared_ca = if compiled.config.enable && compiled.config.decrypt_tls {
+    let prepared_ca = if compiled.config.decrypt_tls {
         authority
             .prepare_ca_for(&compiled.config.ca_fingerprint)
             .map(Box::new)
@@ -272,7 +273,6 @@ impl Mitm {
     }
 
     pub(crate) fn with_runtime(env: MitmEnv, runtime: Option<Arc<dyn ScriptRuntime>>) -> Mitm {
-        let trust = Arc::new(ArcSwap::new(env.trust));
         let ceilings = env.ceilings;
         let defaults = Limits::defaults();
         let script_pool =
@@ -286,7 +286,7 @@ impl Mitm {
             authority: Arc::new(Authority::new(env.home)),
             captures: CaptureStore::new(pressure.clone()),
             pressure,
-            trust,
+            regexes: RegexPool::default(),
             dialer: env.dialer,
             scripts: Arc::new(ScriptHost::new(runtime)),
             clock: env.clock,
@@ -309,8 +309,12 @@ impl Mitm {
         }
     }
 
+    #[cfg(any(test, feature = "testing"))]
     pub fn current_trust(&self) -> Arc<TrustStore> {
-        self.shared.trust.load_full()
+        self.current.load_full().map_or_else(
+            || TrustStore::new(&[], Vec::new()),
+            |engine| engine.trust_store(),
+        )
     }
 
     pub fn interceptor(&self) -> Arc<dyn ConnInterceptor> {
@@ -326,10 +330,6 @@ impl Mitm {
         })
     }
 
-    pub fn authority(&self) -> &Arc<Authority> {
-        &self.shared.authority
-    }
-
     fn parse_env(&self) -> ParseEnv {
         ParseEnv {
             resources: crate::rules::ResourceDir::new(
@@ -338,6 +338,7 @@ impl Mitm {
             ),
             scripts: self.shared.scripts.clone(),
             ceilings: self.ceilings,
+            regexes: self.shared.regexes.section(&self.shared.pressure),
         }
     }
 
@@ -440,7 +441,9 @@ impl Mitm {
             .flat_map(|applied| applied.section_errors())
             .collect();
         prepared
-            .errors()
+            .applied()
+            .into_iter()
+            .flat_map(Applied::section_errors)
             .filter(|error| !current.contains(error))
             .cloned()
             .collect()
@@ -448,16 +451,15 @@ impl Mitm {
 
     /// Atomically installs a prepared section (or disables MITM when given
     /// [`PreparedMitm::disable`]). Callers serialize `prepare -> commit` externally.
-    pub fn commit(&self, prepared: PreparedMitm, tasks: Tasks) -> CommitOutcome {
+    /// Returns its errors but for those its reading found.
+    #[must_use]
+    pub fn commit(&self, prepared: PreparedMitm, tasks: Tasks) -> Vec<String> {
         let mut state = lock(&self.state);
         let PreparedMitm { kind, trusted } = prepared;
         match kind {
             PreparedKind::Disable => {
                 self.disable_locked(&mut state, trusted);
-                CommitOutcome {
-                    errors: Vec::new(),
-                    all_errors: Vec::new(),
-                }
+                Vec::new()
             }
             PreparedKind::KeepUnchanged { applied } => {
                 if let Some(trusted) = trusted {
@@ -469,10 +471,7 @@ impl Mitm {
                 {
                     previous.notify(EVENT_PROFILE_RELOADED);
                 }
-                CommitOutcome {
-                    errors: applied.errors(false),
-                    all_errors: applied.errors(true),
-                }
+                applied.errors(false)
             }
             PreparedKind::Enable {
                 compiled,
@@ -485,12 +484,10 @@ impl Mitm {
                     applied,
                     newly_compiled,
                 } = *compiled;
-                self.shared.trust.store(trust.clone());
                 self.shared
                     .scripts
                     .commit_programs(newly_compiled, &config.rules.scripts);
                 let errors = applied.errors(false);
-                let all_errors = applied.errors(true);
                 let applied = Arc::new(applied);
                 let section = Section::of(config.decrypt_tls, &config.ca_fingerprint);
                 self.shared
@@ -503,7 +500,7 @@ impl Mitm {
                     if state.running {
                         previous.notify(EVENT_PROFILE_RELOADED);
                     }
-                    return CommitOutcome { errors, all_errors };
+                    return errors;
                 }
                 state.applied = Some(applied);
                 self.shared.apply_limits(&config.limits);
@@ -521,7 +518,7 @@ impl Mitm {
                         EVENT_ENGINE_STARTED
                     });
                 }
-                CommitOutcome { errors, all_errors }
+                errors
             }
         }
     }
@@ -626,13 +623,20 @@ impl Mitm {
         self.shared.captures.find(id)
     }
 
-    pub fn body(&self, id: i64, response: bool) -> Option<Body> {
-        self.shared.captures.find_body(id, response)
+    pub fn body(
+        &self,
+        id: i64,
+        response: bool,
+        part: BodyPart,
+    ) -> Result<Option<Body>, MemoryShort> {
+        let left = || self.shared.room.left();
+        self.shared.captures.find_body(id, response, part, left)
     }
 
     pub fn set_pressure(&self, level: u8) {
         if self.shared.pressure.set(level) {
             self.shared.captures.shed();
+            self.shared.regexes.shed();
         }
     }
 
@@ -651,5 +655,24 @@ impl Mitm {
     #[cfg(test)]
     pub(crate) fn engine(&self) -> Option<Arc<MitmEngine>> {
         self.current.load_full()
+    }
+}
+
+#[cfg(test)]
+mod access {
+    use super::*;
+
+    impl PreparedMitm {
+        pub(crate) fn all_errors(&self) -> Vec<String> {
+            self.applied()
+                .map(|applied| applied.errors(true))
+                .unwrap_or_default()
+        }
+    }
+
+    impl Mitm {
+        pub(crate) fn authority(&self) -> &Arc<Authority> {
+            &self.shared.authority
+        }
     }
 }

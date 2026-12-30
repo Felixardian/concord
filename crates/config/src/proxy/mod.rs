@@ -16,4 +16,4 @@ pub use parse::{
 };
 pub use types::*;
 pub(crate) use warn::proxy_notes;
-pub use warn::{deprecated_fingerprint, wireguard_dns};
+pub use warn::{DnsTransport, deprecated_fingerprint, wireguard_dns};

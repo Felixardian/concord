@@ -232,7 +232,7 @@ async fn race(
             .collect();
         while let Some((index, result)) = running.next().await {
             match result {
-                Ok((peer, _kind)) => {
+                Ok(peer) => {
                     winner = Some((index, peer));
                     break;
                 }
@@ -384,7 +384,7 @@ mod tests {
                     .try_into()
                     .unwrap(),
             };
-            let (from, _) = punch::punch(&peer, &mapped, &metadata).await.unwrap();
+            let from = punch::punch(&peer, &mapped, &metadata).await.unwrap();
             (head, mapped, from)
         };
         let (punched, (head, mapped, from)) = tokio::join!(punching, answering);

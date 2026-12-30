@@ -7,7 +7,7 @@ use concord_config::mesh::TailscaleMesh;
 
 use super::{CurrentState, Mesh};
 use crate::probe::Point;
-use crate::remembered::{PendingDirStage, StateFile, SuffixBacking, SuffixStore, read_state_file};
+use crate::remembered::{PendingDirStage, StateFile, SuffixStore, read_state_file};
 use crate::service_start::{Staged, StagedToken};
 use crate::slot::{StagedGuard, TailnetSlot};
 use crate::slot_view::{NodeIdentity, canonical_dir_key};
@@ -108,18 +108,8 @@ impl Mesh {
     ) -> io::Result<Staged> {
         let canonical_dir = canonical_dir_key(state_dir);
         let identity = NodeIdentity::new(config, &canonical_dir, custom_root_cas);
-        let backing = match (config.ephemeral, remembered) {
-            (true, _) => SuffixBacking::Ephemeral,
-            (false, Some(file)) => SuffixBacking::Persistent(file),
-            (false, None) => {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    "persistent tailscale mesh staging requires a suffix state file",
-                ));
-            }
-        };
-        let (epoch, slot, guard) = match backing {
-            SuffixBacking::Ephemeral => {
+        let (epoch, slot, guard) = match (config.ephemeral, remembered) {
+            (true, _) => {
                 let current = self.lock_current();
                 self.bind_candidate_locked(
                     &current,
@@ -128,8 +118,12 @@ impl Mesh {
                     SuffixStore::ephemeral,
                 )
             }
-            SuffixBacking::Persistent(file) => {
-                self.stage_persistent(&canonical_dir, &identity, file).await
+            (false, Some(file)) => self.stage_persistent(&canonical_dir, &identity, file).await,
+            (false, None) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "persistent tailscale mesh staging requires a suffix state file",
+                ));
             }
         };
         let claims: Arc<dyn MeshClaims> = Arc::new(slot.clone());

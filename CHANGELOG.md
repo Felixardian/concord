@@ -12,13 +12,24 @@
   saved from a recipe.
 - `profile.clearEffect` is gone. Hosts that keep files in `profiles/providers/<id>` under Concord's home delete them
   themselves.
-- A host's apply is now saved in `accepted/` as the file the host gave, not rewritten, and `digest` is that of the file.
+- `profile.inspect`, `convert.subscription`, `ruleSet.compile`, `delay.run` and `provider.healthCheck` are gone. Use
+  `ruleSet.inspect` to learn what a rule set holds and `delay.test` to test a proxy. The Clash API still tests groups and
+  proxy providers.
+- `mesh.setExitNode` is gone. Set `exit-node` under `mesh.tailscale` and apply the config again.
+- `config.apply` no longer returns `digest`.
+- `config.decrypt` is gone. Encrypted profiles load as before, and the `age` tool decrypts one to plain text.
+- A reload that changes a listener's settings or its users now cuts off the clients that connected before it. They went
+  on under the old settings.
+- A host's apply is now saved in `accepted/` as the file the host gave, not rewritten.
   `external-controller`, `secret`, `external-controller-cors`, `external-ui` and `external-ui-name` were taken out of
   the saved copy before. They still have no effect in a host's profile, but a file that has them is saved with them, so
   take them out before the apply.
 - `ConcordIosOptions` no longer has `in_app`.
 - EasyTier is part of every build, which makes the core larger. The separate EasyTier library and
   `cargo xtask dist --easytier` are gone, and a library left beside the core is not read.
+- Tailscale is built into the core. The separate Tailscale library is gone, and one left beside the core is not read.
+- `core.stats` no longer returns `tailscale`, and `mesh.ping` no longer answers with the path `peer`: Concord does not
+  reach a Tailscale peer through a peer relay.
 - On iOS and HarmonyOS, Concord ignores routing marks and does not open redirect or TProxy ports and listeners.
   HarmonyOS also ignores `interface-name`. Each is reported with a warning, and the rest of the profile applies.
 - A module requirement no longer reads `SYSTEM_VERSION`, `DEVICE_MODEL` or `DEVICE_NAME` as empty text when Concord does
@@ -50,9 +61,16 @@
   `x-padding-placement` to `queryInHeader`, `header`, `cookie` or `query`, or remove the key to use its default.
 - After a restart, a select group whose saved node Concord cannot run refuses connections until another node is picked.
   A standalone core sent them through another node before.
+- With no `exit-node` set under `mesh.tailscale`, the `GLOBAL` group that Concord adds no longer lists `TAILSCALE`,
+  which could not reach the Internet. In global mode with `TAILSCALE` selected, clearing the exit node now sends
+  traffic `DIRECT`, where connections outside the tailnet were refused before; setting one again brings the selection
+  back. Rules and groups that name `TAILSCALE` are not affected.
 
 ### Features
 
+- `smart` groups move a site only when connections through its member wait clearly longer than through another, judge
+  HTTP/3 apart from TCP, give up sooner on a member that does not answer, and keep what they learned for each network
+  in `smart.cache` across restarts.
 - `trusttunnel` nodes and listeners carry TCP and UDP over HTTP/2 and HTTP/3. Listeners serve mihomo's client and the
   official one. They do not serve sing-mux, so leave `smux` off for the node.
 - `naive` listeners serve CONNECT over HTTP/2, HTTP/1.1 and, with `network: [udp]`, HTTP/3. Without a certificate,
@@ -60,16 +78,32 @@
 - EasyTier nodes work without a separate library, in the release archives too.
 - iOS packet tunnels can decrypt traffic and run rewrites and scripts, within lower limits than other platforms.
   `docs/usage.md` lists them. Concord lowers a higher value under `mitm.limits` and warns.
+- `masque` nodes with `protocol: connect-ip` connect to a server of standard CONNECT-IP (RFC 9484), and `masque`
+  listeners serve it, over HTTP/3, HTTP/2 and HTTP/1.1.
+- `docs/config.yaml` shows every key Concord reads, with its default and what it does.
 - When a limit, memory pressure or a timeout leaves a script or body rewrite undone, the log names it and gives the
   reason, and the capture lists it as `skipped`.
 - Gost relay nodes can use WebSocket with `ws` and `ws-opts`.
 - XHTTP nodes accept `max-receive-buffer-per-stream`, which `download-settings` can override.
 - DNS supports `fake-ip-disable-mapping`.
 - Tailscale Services are reachable without `accept-routes`.
+- The Tailscale node asks the home router for a port by NAT-PMP, PCP or UPnP, so more devices reach it without a relay,
+  and answers for the names below a device whose tailnet policy gives it `dns-subdomain-resolve`.
+- The connection of a node that rules, groups, DNS and listeners no longer lead to closes with its last stream, so nodes
+  that a delay test reached stop sending keepalives.
+- `url-test` and `fallback` groups test their members again as soon as the device is on another network.
+- With MITM on, a connection made to an alias of a listed host is decrypted by the server name its client sends, and
+  QUIC to such an alias is blocked, so that the app falls back to HTTPS. The log names each listed host whose connection
+  was not decrypted, with the reason.
+- A module can name the User-Agent of its downloads with `user-agent`.
 - Hosts can give `source.whole` a `sha256` in `config.apply`. A file without that digest is refused, and the config in
-  force stays. A core that checks it answers `features.checksProfileSha256` in `core.hello`.
-- Hosts can set `refuseEmpty` in `ruleSet.inspect` and `ruleSet.compile`. A stored file without rules is then refused
-  with `rule_set_empty`, as a download is.
+  force stays.
+- `provider.list` and `provider.get` say in `loadError` why a rule set has never loaded, and in `fromModule` that a MITM
+  module brought it.
+- `provider.get`, `provider.update` and `provider.sideLoad` take a `type` of `proxy` or `rule`. With it, only a provider
+  of that kind is found, so hosts can reach either of two that share a name.
+- Hosts can set `refuseEmpty` in `ruleSet.inspect`. A stored file without rules is then refused with `rule_set_empty`,
+  as a download is.
 - Hosts can give a `*.watch` a long `maxBatchMs` and still get what the core holds at once with a `$/credit` whose `n`
   is 0. A `connection.watch` also sends once its queue is half full, before it would have to start over.
 - Android hosts can pass `systemProxy` to `engine.start`, the loopback address they gave the system as the VPN's HTTP
@@ -78,12 +112,21 @@
   picks. The log now includes Wintun's own messages and the step that failed.
 - On macOS and iOS, hosts can give the system's version for module requirements to read as `SYSTEM_VERSION`, in
   `mitm.module-system-version` and as `systemVersion` in `mitm.readModule`. `<` and `>` compare it by its numbers.
+- `mitm.body` takes `offset` and `length` to return a part of a body, with the `size` of the whole.
+- `rule.match` tells hosts which rule a new connection would match, without making one. `network.closeIdle` closes the
+  connections of nodes that nothing uses.
+- `rule.list` and `proxy.groups` take `search` and `limit`, `proxy.groups` also the name of one group, and
+  `connection.watch` a `limit` for its first list.
+- `NodeInfo.dialerProxy` names the proxy a node goes out through.
+- `mitm.fetchModule` takes the `url` of one file, and asks for a file only if it changed.
+- Hosts can give `selectionSeq` and `label` in `config.apply`, so that a node picked while a config is on its way is
+  kept.
 
 ### Fixes
 
 - Provider downloads send the user name and password of a URL as basic authorization, as mihomo does. They replace
   an `Authorization` set in `header`, and a redirect to another origin drops them.
-- `ruleSet.inspect` and `ruleSet.compile` can download a rule set before the first `config.apply`.
+- `ruleSet.inspect` can download a rule set before the first `config.apply`.
 - Domain rules and rule sets match names without regard to case.
 - Rules after `MATCH` that UDP can still reach are no longer reported as unreachable.
 - Whole numbers written as `30.0` or `1e3` are read as integers. `hysteria2` links keep escaped passwords and the port
@@ -170,6 +213,29 @@
 - On Windows, Concord finds the index of an adapter that has only IPv6, and prefers an interface with an IPv4 default
   route when it picks the default interface.
 - An HTTP message whose `Connection` header names thousands of headers no longer takes long to forward.
+- REALITY and JLS listeners no longer drop a connection when part of its first data arrives with the end of the
+  handshake.
+- In an iOS Packet Tunnel, scripts, body rewrites and capture go on up to 44 MiB, where the connections are closed. They
+  stopped at 38 MiB, sooner for a large body, and for a minute after any memory warning of the system.
+- With `tun.auto-route` on Linux, Concord puts its policy rules back when another program deletes them, as
+  `systemd-networkd` does when it restarts. Traffic went around the TUN before.
+- gRPC and SSH nodes open a new connection once the old one went silent. New streams joined the dead one before.
+- A DNS query that times out no longer leaves its dead connection to the queries after it.
+- A provider or GEO file whose first download failed offline is fetched as soon as the network changes.
+- `system` DNS servers follow a change of the system's own within seconds.
+- An upload whose client closes right after sending is delivered whole over sing-mux, gRPC, XHTTP and Mieru.
+- Hysteria nodes join UDP datagrams whose pieces arrive interleaved. Over Hysteria, Hysteria 2 and TUIC, pieces that
+  never complete no longer keep new datagrams out.
+- OpenVPN nodes keep data that arrives with the end of the handshake.
+- A provider's node no longer takes the place of a node, group or built-in policy of the profile that has its name.
+- Share links keep a colon in a password and `packet-encoding`, and a node that a link cannot describe without losing
+  its protection gets none.
+- `config.validate` reports nodes that load but cannot be built, such as REALITY without a fingerprint.
+- With MITM on, a connection whose server is out of reach for a moment is tried again instead of being passed on
+  undecrypted.
+- The log no longer carries the values in the query of a URL, nor the debug lines of the libraries Concord uses.
+- Applying a config takes less memory at its highest, and rule providers whose files did not change are not parsed
+  again.
 
 ## 0.1.1
 

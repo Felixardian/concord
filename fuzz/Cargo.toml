@@ -34,6 +34,7 @@ h3-quinn = { path = "../vendor/h3-quinn" }
 mio = { path = "../vendor/mio" }
 quinn = { path = "../vendor/quinn" }
 quinn-proto = { path = "../vendor/quinn-proto" }
+quinn-udp = { path = "../vendor/quinn-udp" }
 rustls = { path = "../vendor/rustls" }
 shadowsocks = { path = "../vendor/shadowsocks" }
 tokio = { path = "../vendor/tokio" }

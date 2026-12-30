@@ -53,8 +53,8 @@ notes += """
 ### Downloads
 
 Choose x86_64 or aarch64 and your OS (Linux glibc: gnu, musl: musl).
-Download the standalone executable or the archive with the Tailscale library.
-Keep that library beside the executable. Binaries are unsigned and macOS builds are not notarized.
+Download the standalone executable or the archive with its license notices.
+Binaries are unsigned and macOS builds are not notarized.
 
 Compare `shasum -a 256 <file>` or PowerShell `Get-FileHash <file> -Algorithm SHA256`
 with `SHA256SUMS` before use. On Linux, rename the standalone executable to `concord` and run:

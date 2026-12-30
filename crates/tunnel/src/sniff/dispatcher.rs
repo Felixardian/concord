@@ -139,6 +139,7 @@ enum Eligibility {
     Forced,
 }
 
+#[derive(Default)]
 pub(super) struct Policy {
     force_domain: Vec<Arc<dyn DomainMatch>>,
     skip_domain: Vec<Arc<dyn DomainMatch>>,

@@ -29,11 +29,16 @@ mod openvpn;
 mod origin;
 mod pace;
 mod peers;
+#[cfg(any(target_os = "linux", target_os = "android"))]
+mod perf;
 mod plan;
 mod probe;
+mod procs;
+mod reference;
 mod report;
 mod revs;
 mod runner;
+mod singbox;
 mod sockets;
 mod socks;
 mod stats;
@@ -111,10 +116,12 @@ struct RunArgs {
     #[arg(long, value_enum, default_value = "quick")]
     tier: Tier,
     #[arg(
-        help = "`NAME=concord:PATH`, `NAME=mihomo:PATH`, `NAME=singbox:PATH` (the direct, trojan-tls, plain Shadowsocks and naive cases), `NAME=ssrust:PATH` (sslocal), or `NAME=rev:GITREV`, repeatable. The first is the subject; the others are what it is compared with. Defaults to `concord=concord:target/release/concord` and, with --mihomo, `go=mihomo:<that binary>`."
+        help = "`NAME=concord:PATH`, `NAME=mihomo:PATH`, `NAME=singbox:PATH` (sits out the cases `list` marks `no sing-box client`), `NAME=ssrust:PATH` (sslocal), or `NAME=rev:GITREV`, repeatable. The first is the subject; the others are what it is compared with. Defaults to `concord=concord:target/release/concord`, with --sing-box `sing-box=singbox:<that binary>` and with --mihomo `go=mihomo:<that binary>`."
     )]
     #[arg(long = "core")]
     cores: Vec<String>,
+    #[arg(long, help = "Run the default cores as well as those --core names.")]
+    default_cores: bool,
     #[arg(
         help = "Compare servers in place of clients: `NAME=concord:PATH`, `NAME=mihomo:PATH` or `NAME=rev:GITREV`, repeatable, each an arm whose server runs that binary on the same `listeners:`, behind the one --core. The arms run one after another in rotating order, client and server started afresh for each round. Read the server_* figures; the core's are the client's."
     )]
@@ -127,7 +134,7 @@ struct RunArgs {
     mihomo: Option<PathBuf>,
     #[arg(
         long,
-        help = "sing-box with QUIC support, serving the Hysteria v1 Brutal and naive cases."
+        help = "sing-box with QUIC support: serves the hysteria-brutal, naive, vless-h2-tls and wireguard cases and, without --core, is the client the others are compared with."
     )]
     sing_box: Option<PathBuf>,
     #[arg(
@@ -198,7 +205,7 @@ struct RunArgs {
     #[arg(long)]
     tun: bool,
     #[arg(
-        help = "With --tun, also run the mihomo cores on the TUN entry. They are diagnostic arms: the TUN reference is a sing-box core (`NAME=singbox:PATH`), which runs sing-tun's default Go stack."
+        help = "With --tun, also run the mihomo cores on the TUN entry. The TUN reference is a sing-box core (`NAME=singbox:PATH`), which runs sing-tun's default Go stack, in every case sing-box has."
     )]
     #[arg(long)]
     tun_mihomo: bool,
@@ -324,10 +331,11 @@ fn list() {
     println!("cases:");
     for c in cases::ALL {
         println!(
-            "  {:<14} {}{}",
+            "  {:<14} {}{}{}",
             c.name,
             c.about,
-            if c.udp { "" } else { " (no UDP)" }
+            if c.udp { "" } else { " (no UDP)" },
+            singbox::remark(*c)
         );
     }
     println!("workloads:");
@@ -391,15 +399,12 @@ fn compare(args: CompareArgs) -> Result<bool, String> {
     };
     let base_core = pick(&base, args.base_core)?;
     let new_core = pick(&new, args.new_core)?;
-    let (table, regressed) = report::compare(&base, &new, &base_core, &new_core, args.threshold);
+    let (table, failures) = report::compare(&base, &new, &base_core, &new_core, args.threshold);
     println!("{table}");
-    if regressed {
-        eprintln!(
-            "regression beyond {:.0}% with significance",
-            args.threshold * 100.0
-        );
+    for failure in &failures {
+        eprintln!("{failure}");
     }
-    Ok(!regressed)
+    Ok(failures.is_empty())
 }
 
 fn parse_attach(text: &str) -> Result<runner::Attached, String> {
@@ -527,6 +532,9 @@ fn run(args: RunArgs) -> Result<bool, String> {
             .iter()
             .map(|n| cases::find(n).ok_or(format!("unknown case {n}; see `concord-bench list`")))
             .collect::<Result<_, _>>()?;
+    } else if args.default_cores && args.mihomo.is_none() {
+        eprintln!("no --mihomo or MIHOMO: only the direct case runs unless --cases names others");
+        plan.cases.retain(|case| case.name == "direct");
     }
     if !args.workloads.is_empty() {
         plan.workloads = args
@@ -601,18 +609,9 @@ fn run(args: RunArgs) -> Result<bool, String> {
         (Some(via), false) => Some(parse_via(via)?),
     };
     let mihomo = args.mihomo.clone();
-    let mut specs = args.cores.clone();
-    if !attached.is_empty() {
-        specs.clear();
-    } else if specs.is_empty() {
-        specs.push("concord=concord:target/release/concord".into());
-        if let Some(m) = mihomo.as_ref().filter(|_| !args.tun || args.tun_mihomo) {
-            specs.push(format!("go=mihomo:{}", m.display()));
-        }
-    }
-    let cores: Vec<CoreSpec> = specs
+    let cores: Vec<CoreSpec> = core::specs(&args)
         .iter()
-        .map(|s| CoreSpec::parse(s, &out.join("bin"), args.tun))
+        .map(|s| CoreSpec::parse(s, &out.join("bin")))
         .collect::<Result<_, _>>()?;
     core::check_tun_cores(&cores, args.tun, args.tun_mihomo)?;
     let cores = runner::servers::arms(cores, &args.servers, &mut plan, &out);
@@ -626,7 +625,7 @@ fn run(args: RunArgs) -> Result<bool, String> {
         && plan.cases.iter().any(|c| cases::needs_singbox(*c))
         && args.sing_box.is_none()
     {
-        return Err("hysteria-brutal and the naive cases need --sing-box with QUIC support".into());
+        return Err("a case that sing-box serves (see `list`) needs --sing-box".into());
     }
     let served = !attached.is_empty() || !args.servers.is_empty();
     let mihomo = server_binary(mihomo, served, &plan, &cores)
@@ -705,6 +704,7 @@ fn run(args: RunArgs) -> Result<bool, String> {
         } else {
             attached.iter().map(|a| a.name.clone()).collect()
         },
+        references: reference::of(&plan, &cores, &args.servers)?,
         ..Results::default()
     };
 
@@ -793,4 +793,32 @@ fn run(args: RunArgs) -> Result<bool, String> {
         out.join("results.json").display()
     );
     outcome.map(|()| results.verdict())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn specs(given: &[&str]) -> Vec<String> {
+        let line = [&["concord-bench", "run"], given].concat();
+        match Cli::try_parse_from(line).unwrap().command {
+            Command::Run(args) => core::specs(&args),
+            _ => unreachable!(),
+        }
+    }
+
+    #[test]
+    fn a_go_core_that_is_given_runs_however_it_is_written() {
+        let concord = "concord=concord:target/release/concord";
+        let both = [concord, "sing-box=singbox:S", "go=mihomo:M"];
+        assert_eq!(specs(&["--sing-box", "S", "--mihomo", "M"]), both);
+        assert_eq!(specs(&["--sing-box=S", "--mihomo=M"]), both);
+        let xtask = ["--default-cores", "--core", "base=rev:HEAD"];
+        let given = [&xtask[..], &["--sing-box=S", "--mihomo=M"]].concat();
+        assert_eq!(specs(&given), [&both[..], &["base=rev:HEAD"]].concat());
+        let named = ["--core", "a=concord:C", "--sing-box=S", "--mihomo=M"];
+        assert_eq!(specs(&named), ["a=concord:C"]);
+        let tun = ["--tun", "--sing-box=S", "--mihomo=M"];
+        assert_eq!(specs(&tun), both[..2]);
+    }
 }

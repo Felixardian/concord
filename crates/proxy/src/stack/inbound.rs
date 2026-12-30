@@ -8,8 +8,7 @@ use std::sync::{Arc, Weak};
 use std::task::{Context, Poll};
 
 use concord_common::mesh::InboundPorts;
-use concord_common::packet::SendFuture;
-use concord_common::waiters::{Ticket, send_future};
+use concord_common::waiters::Ticket;
 use concord_common::{
     Address, FlowHandler, FlowMeta, InboundInfo, InboundKind, Network, UdpAssoc, UdpFlow,
     UdpPayload, UdpReply,
@@ -231,8 +230,11 @@ impl Stack {
             return Poll::Pending;
         }
         let result = inner.tx.send_udp(src, dst, data);
+        let queued = !inner.tx.queue.is_empty();
         drop(guard);
-        self.poke();
+        if queued {
+            self.poke();
+        }
         Poll::Ready(result)
     }
 }
@@ -294,32 +296,18 @@ struct Reply {
     peer: SocketAddr,
 }
 
-impl Reply {
-    fn poll_with(
+impl UdpReply for Reply {
+    fn poll_write_back(
         &self,
         cx: &mut Context<'_>,
         ticket: Option<&mut Ticket>,
         payload: &[u8],
+        _from: &Address,
     ) -> Poll<io::Result<()>> {
         let Some(stack) = self.stack.upgrade() else {
             return Poll::Ready(Err(io::Error::from(io::ErrorKind::NotConnected)));
         };
         stack.poll_send_udp(cx, ticket, payload, |_| Ok(self.node), self.peer)
-    }
-}
-
-impl UdpReply for Reply {
-    fn poll_write_back(
-        &self,
-        cx: &mut Context<'_>,
-        payload: &[u8],
-        _from: &Address,
-    ) -> Poll<io::Result<()>> {
-        self.poll_with(cx, None, payload)
-    }
-
-    fn write_back<'a>(&'a self, payload: &'a [u8], _from: &'a Address) -> SendFuture<'a> {
-        send_future(move |cx, ticket| self.poll_with(cx, ticket, payload))
     }
 }
 

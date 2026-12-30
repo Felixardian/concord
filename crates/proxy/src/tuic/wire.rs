@@ -12,7 +12,6 @@ pub(crate) const CMD_AUTH: u8 = 0;
 pub(crate) const CMD_CONNECT: u8 = 1;
 pub(crate) const CMD_PACKET: u8 = 2;
 pub(crate) const CMD_DISSOCIATE: u8 = 3;
-pub(crate) const CMD_HEARTBEAT: u8 = 4;
 pub(crate) const CMD_RESPONSE: u8 = 0xff;
 
 const ATYP_NONE: u8 = 255;
@@ -191,31 +190,25 @@ pub(crate) struct Incoming {
     pub(crate) part: Part<Address>,
 }
 
-pub(crate) enum Command {
-    Packet(Incoming),
-    Heartbeat,
-    Other,
-}
-
 #[cfg(feature = "server")]
 pub(crate) enum Credential {
     V4 { token: [u8; 32] },
     V5 { uuid: [u8; 16], token: [u8; 32] },
 }
 
-/// Parses one datagram command. A version byte that is not ours is an error.
-pub(crate) fn parse_command(version: Version, input: &Bytes) -> io::Result<Command> {
+/// The packet one datagram carries, `None` for any other command. A version byte that is not
+/// ours is an error.
+pub(crate) fn parse_datagram(version: Version, input: &Bytes) -> io::Result<Option<Incoming>> {
     let [ver, kind, ..] = input.as_ref() else {
         return Err(invalid_data("short tuic command"));
     };
     if *ver != version.byte() {
         return Err(invalid_data("unexpected tuic version"));
     }
-    match *kind {
-        CMD_HEARTBEAT => Ok(Command::Heartbeat),
-        CMD_PACKET => parse_packet(version, input).map(Command::Packet),
-        _ => Ok(Command::Other),
+    if *kind != CMD_PACKET {
+        return Ok(None);
     }
+    parse_packet(version, input).map(Some)
 }
 
 fn parse_packet(version: Version, input: &Bytes) -> io::Result<Incoming> {
@@ -289,7 +282,8 @@ pub(crate) struct Fragment<'a> {
 
 pub(crate) fn packet(version: Version, part: &Fragment<'_>) -> io::Result<Vec<u8>> {
     let size = u16::try_from(part.data.len()).map_err(|_| invalid_data("datagram too large"))?;
-    let mut out = Vec::with_capacity(V5_OVERHEAD + part.data.len());
+    let addr = part.addr.map_or(1, |addr| TUIC.len(addr));
+    let mut out = Vec::with_capacity(V5_HEADER + addr + part.data.len());
     out.push(version.byte());
     out.push(CMD_PACKET);
     match version {
@@ -311,6 +305,13 @@ pub(crate) fn packet(version: Version, part: &Fragment<'_>) -> io::Result<Vec<u8
     }
     out.extend_from_slice(part.data);
     Ok(out)
+}
+
+/// Sets the packet id of a framed [`packet`]. A v4 packet carries none.
+pub(crate) fn set_packet_id(version: Version, frame: &mut [u8], packet: u16) {
+    if let (Version::V5, Some(id)) = (version, frame.get_mut(4..6)) {
+        id.copy_from_slice(&packet.to_be_bytes());
+    }
 }
 
 #[cfg(test)]
@@ -337,8 +338,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(&wire[..8], &[5, 2, 0x12, 0x34, 0, 7, 1, 0]);
-        let Command::Packet(parsed) = parse_command(Version::V5, &Bytes::from(wire)).unwrap()
-        else {
+        let Some(parsed) = parse_datagram(Version::V5, &Bytes::from(wire)).unwrap() else {
             panic!("expected a packet");
         };
         let part = &parsed.part;
@@ -362,8 +362,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(&wire[..8], &[4, 2, 0xde, 0xad, 0xbe, 0xef, 0, 1]);
-        let Command::Packet(parsed) = parse_command(Version::V4, &Bytes::from(wire)).unwrap()
-        else {
+        let Some(parsed) = parse_datagram(Version::V4, &Bytes::from(wire)).unwrap() else {
             panic!("expected a packet");
         };
         assert_eq!(parsed.assoc, 0xdead_beef);
@@ -372,9 +371,9 @@ mod tests {
 
     #[test]
     fn a_wrong_version_or_short_input_is_an_error() {
-        assert!(parse_command(Version::V5, &Bytes::from_static(&[4, 2])).is_err());
-        assert!(parse_command(Version::V5, &Bytes::from_static(&[5])).is_err());
-        assert!(parse_command(Version::V5, &Bytes::from_static(&[5, 2, 0, 1])).is_err());
+        assert!(parse_datagram(Version::V5, &Bytes::from_static(&[4, 2])).is_err());
+        assert!(parse_datagram(Version::V5, &Bytes::from_static(&[5])).is_err());
+        assert!(parse_datagram(Version::V5, &Bytes::from_static(&[5, 2, 0, 1])).is_err());
     }
 
     #[cfg(feature = "server")]
@@ -510,7 +509,7 @@ mod tests {
         ];
         for (version, frag) in samples {
             let wire = Bytes::from(packet(version, &frag).unwrap());
-            let Command::Packet(dgram) = parse_command(version, &wire).unwrap() else {
+            let Some(dgram) = parse_datagram(version, &wire).unwrap() else {
                 panic!("expected packet");
             };
             let mut reader = wire.get(2..).unwrap();
@@ -549,7 +548,7 @@ mod tests {
             }
         }
 
-        // 1. TUIC v5 fragmented datagram decoded through real `parse_command`.
+        // 1. TUIC v5 fragmented datagram decoded through real `parse_datagram`.
         let addr = Address::new("1.2.3.4", 53);
         let raw = packet(
             Version::V5,
@@ -572,8 +571,7 @@ mod tests {
         });
         let tuic_sessions = Sessions::<Address>::default();
         let (sid, _inbox) = tuic_sessions.register(|_| Some(1)).unwrap();
-        let Command::Packet(decoded) =
-            parse_command(Version::V5, &tuic_buf.slice(..raw.len())).unwrap()
+        let Some(decoded) = parse_datagram(Version::V5, &tuic_buf.slice(..raw.len())).unwrap()
         else {
             panic!("expected tuic packet");
         };

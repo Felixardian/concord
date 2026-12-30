@@ -21,7 +21,8 @@ const BROWSER_NAMES: [&str; 10] = [
     "randomized",
 ];
 
-pub(crate) fn provider() -> Arc<rustls::crypto::CryptoProvider> {
+/// The aws-lc provider with X25519MLKEM768 first, as Go's client offers it.
+pub fn provider() -> Arc<rustls::crypto::CryptoProvider> {
     static PROVIDER: OnceLock<Arc<rustls::crypto::CryptoProvider>> = OnceLock::new();
     PROVIDER
         .get_or_init(|| Arc::new(prefer_hybrid(rustls_aws_lc::default_provider())))

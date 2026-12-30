@@ -197,7 +197,7 @@ proxy-groups:
 }
 
 #[tokio::test(start_paused = true)]
-async fn smart_attempt_budget_prechecks_without_building_candidates_or_locking_health() {
+async fn a_smart_budget_builds_no_candidates_and_locks_one_members_health() {
     let mut yaml = String::from("proxies:\n");
     for i in 0..300 {
         yaml.push_str(&format!("  - {{name: p{i}, type: direct}}\n"));
@@ -224,7 +224,7 @@ proxy-groups:
     ));
 
     let rig = Rig::new(&yaml);
-    let chain_p0: Vec<Arc<str>> = vec![Arc::from("p0"), Arc::from("s"), Arc::from("o")];
+    let chain_p0 = rig.dialed(&["p0", "s", "o"]);
     rig.out
         .smart_dial_succeeded(&chain_p0, None, Duration::from_millis(200));
 
@@ -234,26 +234,23 @@ proxy-groups:
     let _ = take_match_calls();
 
     // `bad` is quarantined (Rejected) and `PASS` is non-routable, so walk skips both to `p1`.
-    let budget = rig.out.smart_attempt_budget(
-        &chain_p0,
-        &Rig::flow("example.com"),
-        None,
-        &[Arc::from("p0")],
-    );
-    assert_eq!(budget, Some(Duration::from_secs(1)));
+    let flow = Rig::flow("example.com");
+    let more = |tried: &[Arc<str>]| rig.out.smart_has_more(&chain_p0, &flow, None, tried);
+    assert!(more(&[Arc::from("p0")]));
     assert_eq!(take_table_builds(), 0);
     assert_eq!(take_lock_calls(), 0);
     assert_eq!(take_match_calls(), 0);
 
-    let none = rig.out.smart_attempt_budget(
-        &chain_p0,
-        &Rig::flow("example.com"),
-        None,
-        &[Arc::from("p0"), Arc::from("p1")],
-    );
-    assert_eq!(none, None);
+    assert!(!more(&[Arc::from("p0"), Arc::from("p1")]));
     assert_eq!(take_table_builds(), 0);
     assert_eq!(take_lock_calls(), 0);
+
+    let traffic = rig.traffic("example.com");
+    let budget = rig.out.smart_budget(&chain_p0, traffic).unwrap();
+    assert!(budget.short.is_some_and(|short| short < budget.full));
+    assert_eq!(budget.full, Duration::from_secs(1));
+    assert_eq!(take_table_builds(), 0);
+    assert_eq!(take_lock_calls(), 1);
 
     let (resolved, chosen) = rig
         .out
@@ -779,17 +776,17 @@ proxy-groups:
     let _ = take_refresh_visits();
     rig.out.refresh_dirty_picks();
     assert_eq!(take_refresh_visits(), 2);
-    assert_eq!(rig.moved.count(), moved_before + 1);
+    assert_eq!(rig.moved.count(), moved_before + 2);
 
     prov.side_load(b"proxies:\n  - {name: y, type: direct}\n  - {name: x, type: direct}\n")
         .await
         .unwrap();
-    assert_eq!(rig.moved.count(), moved_before + 2);
+    assert_eq!(rig.moved.count(), moved_before + 3);
     let _ = rig.out.group("up").unwrap().members();
     let _ = take_refresh_visits();
     rig.out.refresh_dirty_picks();
     assert_eq!(take_refresh_visits(), 2);
-    assert_eq!(rig.moved.count(), moved_before + 3);
+    assert_eq!(rig.moved.count(), moved_before + 4);
 
     let moved_sel = rig.moved.count();
     assert!(rig.out.select("sel", "b").await.unwrap());
@@ -816,16 +813,14 @@ proxy-groups:
     let chain_sa: Vec<Arc<str>> = vec![Arc::from("sa"), Arc::from("s")];
     let err = io::Error::new(io::ErrorKind::TimedOut, "timed out");
     for _ in 0..3 {
-        rig.out.smart_dial_failed(
-            rig.out.network_epoch(),
+        rig.smart_failed(
             &chain_sa,
             Some("site-a.test"),
             &err,
             Duration::from_secs(5),
             true,
         );
-        rig.out.smart_dial_failed(
-            rig.out.network_epoch(),
+        rig.smart_failed(
             &chain_sa,
             Some("site-b.test"),
             &err,
@@ -841,7 +836,7 @@ proxy-groups:
     let _ = take_refresh_visits();
     rig.out.refresh_dirty_picks();
     assert_eq!(take_refresh_visits(), 1);
-    assert_eq!(rig.leaf("s"), "sa");
+    assert_eq!(rig.leaf_at("s", "fresh.test"), "sa");
     assert_eq!(rig.moved.count(), moved_smart + 2);
 }
 
@@ -1119,16 +1114,14 @@ proxy-groups:
     let err = io::Error::new(io::ErrorKind::TimedOut, "timed out");
     for rig in both {
         for _ in 0..3 {
-            rig.out.smart_dial_failed(
-                rig.out.network_epoch(),
+            rig.smart_failed(
                 &chain_sa,
                 Some("site-a.test"),
                 &err,
                 Duration::from_secs(5),
                 true,
             );
-            rig.out.smart_dial_failed(
-                rig.out.network_epoch(),
+            rig.smart_failed(
                 &chain_sa,
                 Some("site-b.test"),
                 &err,

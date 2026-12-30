@@ -11,12 +11,14 @@ use concord_netstack::wire::{
     FLAG_ACK, FLAG_SYN, L4Checksum, PROTO_ICMP, PROTO_ICMPV6, Parsed, TcpHeader, TcpOptions,
     emit_ip, emit_tcp, finish, parse_packet, parse_tcp, parse_udp, pseudo_header, sum_bytes,
 };
+use gotatun::tun::IpSend;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 
 use super::*;
 
 mod checksum;
+mod direct;
 
 impl StackSend {
     pub(crate) fn channel(capacity: usize) -> (Self, mpsc::Receiver<Packet>) {
@@ -101,7 +103,6 @@ async fn a_stopped_stack_ends_its_listeners() {
         &StackConfig {
             addrs: vec![ADDR.into()],
             mtu: 1280,
-            gso: false,
         },
         None,
         &crate::testing::test_tasks(),
@@ -117,7 +118,6 @@ fn unwired() -> Wired {
         &StackConfig {
             addrs: vec![ADDR.into()],
             mtu: 1280,
-            gso: false,
         },
         None,
         &crate::testing::test_tasks(),
@@ -154,7 +154,6 @@ async fn a_datagram_past_the_mtu_leaves_in_fragments_that_rebuild_it() {
         &StackConfig {
             addrs: vec![ADDR.into(), ADDR6.into()],
             mtu,
-            gso: false,
         },
         None,
         &crate::testing::test_tasks(),
@@ -164,9 +163,8 @@ async fn a_datagram_past_the_mtu_leaves_in_fragments_that_rebuild_it() {
     for peer in [peer_at(53), SocketAddr::new(PEER6.into(), 53)] {
         port.send_to(&data, peer).await.unwrap();
         let mut reassembler = Reassembler::default();
-        let mut whole = Vec::new();
-        let mut rebuilt = false;
-        while !rebuilt {
+        let mut whole = None;
+        while whole.is_none() {
             let mut out = Vec::new();
             let received = wired.recv.recv_many(&mut out, 8);
             let received = tokio::time::timeout(Duration::from_secs(5), received).await;
@@ -176,10 +174,11 @@ async fn a_datagram_past_the_mtu_leaves_in_fragments_that_rebuild_it() {
                 let Ok(Parsed::Fragment(view)) = parse_packet(packet) else {
                     panic!("expected a fragment");
                 };
-                rebuilt |= reassembler.push(&view, 0, &mut whole);
+                whole = whole.or(reassembler.push(&view, 0));
             }
         }
-        let Ok(Parsed::Packet(view)) = parse_packet(&whole) else {
+        let whole = whole.unwrap();
+        let Ok(Parsed::Packet(view)) = parse_packet(whole.as_slice()) else {
             panic!("expected a whole packet");
         };
         assert_eq!(view.dst, peer.ip());
@@ -192,10 +191,9 @@ async fn a_udp_receive_parked_when_the_stack_stops_fails() {
     let wired = unwired();
     let port = wired.stack.bind_udp().unwrap();
     let cx = &mut Context::from_waker(Waker::noop());
-    let mut buf = [0; 16];
-    assert!(port.poll_recv_from(cx, &mut buf).is_pending());
+    assert!(port.poll_recv(cx).is_pending());
     stop(&wired.driver).await;
-    let Poll::Ready(Err(err)) = port.poll_recv_from(cx, &mut buf) else {
+    let Poll::Ready(Err(err)) = port.poll_recv(cx) else {
         panic!("the receive waits on a stopped stack");
     };
     assert_eq!(err.kind(), io::ErrorKind::BrokenPipe);
@@ -214,7 +212,7 @@ async fn a_stopped_stack_delivers_no_queued_datagram() {
     }
     stop(&wired.driver).await;
     let cx = &mut Context::from_waker(Waker::noop());
-    let Poll::Ready(Err(err)) = port.poll_recv_from(cx, &mut [0; 16]) else {
+    let Poll::Ready(Err(err)) = port.poll_recv(cx) else {
         panic!("a stopped stack delivered a datagram");
     };
     assert_eq!(err.kind(), io::ErrorKind::BrokenPipe);
@@ -257,7 +255,6 @@ async fn answers_pings_to_its_own_addresses_only() {
         &StackConfig {
             addrs: vec![ADDR.into(), ADDR6.into()],
             mtu: 1280,
-            gso: false,
         },
         None,
         &crate::testing::test_tasks(),
@@ -306,7 +303,6 @@ async fn multiple_tcp_segments_reach_an_attached_socket_in_order() {
         &StackConfig {
             addrs: vec![ADDR.into()],
             mtu: 1280,
-            gso: false,
         },
         None,
         &crate::testing::test_tasks(),
@@ -390,426 +386,9 @@ async fn multiple_tcp_segments_reach_an_attached_socket_in_order() {
     assert_eq!(attached.moved().0, expected.len() as u64);
 }
 
-#[tokio::test]
-async fn gso_enabled_stack_emits_segmented_tcp_frames_and_disabled_stack_stays_at_mtu() {
-    for gso in [true, false] {
-        let wired = Stack::start_within(
-            &StackConfig {
-                addrs: vec![ADDR.into()],
-                mtu: 1280,
-                gso,
-            },
-            None,
-            &crate::testing::test_tasks(),
-        );
-        let peer: SocketAddr = "100.64.0.1:8082".parse().unwrap();
-        let mut conn = wired
-            .stack
-            .connect_tcp(peer, Congestion::default())
-            .unwrap();
-        let (mut send, mut recv) = (wired.send, wired.recv);
-        let mut out = Vec::new();
-        recv.recv_many_gso(&mut out, 4).await.unwrap();
-        let syn_ip = parse_ip(&out[0].packet).unwrap();
-        let syn = parse_tcp(syn_ip.l4).unwrap();
-        let local = SocketAddr::new(syn_ip.src, syn.src_port);
-        let peer_iss = 30_000u32;
-        send.send(
-            tcp_packet(
-                peer,
-                local,
-                peer_iss,
-                syn.seq.wrapping_add(1),
-                FLAG_SYN | FLAG_ACK,
-                &[],
-            )
-            .try_into_ip()
-            .unwrap(),
-        )
-        .await
-        .unwrap();
-        std::future::poll_fn(|cx| conn.poll_established(cx))
-            .await
-            .unwrap();
-
-        let payload = vec![0xab; 16 * 1024];
-        conn.write_all(&payload).await.unwrap();
-
-        let mut frames = Vec::new();
-        let mut data_bytes = 0usize;
-        while data_bytes < 4 * 1024 {
-            let mut batch = Vec::new();
-            tokio::time::timeout(Duration::from_secs(2), recv.recv_many_gso(&mut batch, 32))
-                .await
-                .unwrap()
-                .unwrap();
-            for frame in batch {
-                let ip = parse_ip(&frame.packet).unwrap();
-                let seg = parse_tcp(ip.l4).unwrap();
-                data_bytes += seg.payload.len();
-                frames.push(frame);
-            }
-        }
-        if gso {
-            assert!(
-                frames
-                    .iter()
-                    .any(|f| f.gso_size > 0 && f.packet.len() > 1280),
-                "expected at least one segmented frame above MTU"
-            );
-            recv.recycle_gso(&mut frames);
-            assert!(frames.is_empty());
-        } else {
-            assert!(
-                frames
-                    .iter()
-                    .all(|f| f.gso_size == 0 && f.packet.len() <= 1280),
-                "expected all frames at or below MTU when GSO is off"
-            );
-        }
-    }
-}
-
-#[tokio::test]
-async fn small_mss_gso_frames_stay_within_batch_segment_limit() {
-    let wired = Stack::start_within(
-        &StackConfig {
-            addrs: vec![ADDR.into()],
-            mtu: 1280,
-            gso: true,
-        },
-        None,
-        &crate::testing::test_tasks(),
-    );
-    let peer: SocketAddr = "100.64.0.1:8083".parse().unwrap();
-    let mut conn = wired
-        .stack
-        .connect_tcp(peer, Congestion::default())
-        .unwrap();
-    let (mut send, mut recv) = (wired.send, wired.recv);
-    let mut out = Vec::new();
-    recv.recv_many_gso(&mut out, 4).await.unwrap();
-    let syn_ip = parse_ip(&out[0].packet).unwrap();
-    let syn = parse_tcp(syn_ip.l4).unwrap();
-    let local = SocketAddr::new(syn_ip.src, syn.src_port);
-    let peer_iss = 40_000u32;
-    let syn_ack_opts = TcpOptions {
-        mss: Some(100),
-        window_scale: Some(6),
-        ..TcpOptions::default()
-    };
-    send.send(
-        tcp_packet_with_options(
-            peer,
-            local,
-            peer_iss,
-            syn.seq.wrapping_add(1),
-            FLAG_SYN | FLAG_ACK,
-            &syn_ack_opts,
-            &[],
-        )
-        .try_into_ip()
-        .unwrap(),
-    )
-    .await
-    .unwrap();
-    std::future::poll_fn(|cx| conn.poll_established(cx))
-        .await
-        .unwrap();
-
-    let payload: Vec<u8> = (0..64 * 1024).map(|i| (i % 251) as u8).collect();
-    let expected = payload.clone();
-    let writer = tokio::spawn(async move {
-        conn.write_all(&payload).await.unwrap();
-        conn
-    });
-
-    let mut received = Vec::with_capacity(expected.len());
-    let mut expected_seq = syn.seq.wrapping_add(1);
-    let mut gso_frames = 0usize;
-    let mut max_segs = 0usize;
-    tokio::time::timeout(Duration::from_secs(5), async {
-        while received.len() < expected.len() {
-            let mut batch = Vec::new();
-            recv.recv_many_gso(&mut batch, 32).await.unwrap();
-            for frame in &batch {
-                let ip = parse_ip(&frame.packet).unwrap();
-                let seg = parse_tcp(ip.l4).unwrap();
-                if seg.payload.is_empty() {
-                    continue;
-                }
-                if frame.gso_size > 0 {
-                    let segs = seg.payload.len().div_ceil(usize::from(frame.gso_size));
-                    assert!(
-                        segs <= super::GSO_MAX_SEGMENTS,
-                        "GSO frame carried {segs} segments (> GSO_MAX_SEGMENTS {}), payload {} gso {}",
-                        super::GSO_MAX_SEGMENTS,
-                        seg.payload.len(),
-                        frame.gso_size
-                    );
-                    gso_frames += 1;
-                    max_segs = max_segs.max(segs);
-                }
-                if seg.seq == expected_seq {
-                    received.extend_from_slice(seg.payload);
-                    expected_seq = expected_seq.wrapping_add(seg.payload.len() as u32);
-                }
-            }
-            recv.recycle_gso(&mut batch);
-            send.send(
-                tcp_packet(
-                    peer,
-                    local,
-                    peer_iss.wrapping_add(1),
-                    expected_seq,
-                    FLAG_ACK,
-                    &[],
-                )
-                .try_into_ip()
-                .unwrap(),
-            )
-            .await
-            .unwrap();
-        }
-    })
-    .await
-    .unwrap();
-    let _conn = writer.await.unwrap();
-    assert!(gso_frames > 0, "expected segmented frames under MSS=100");
-    assert!(
-        (64..=super::GSO_MAX_SEGMENTS).contains(&max_segs),
-        "expected cwnd to reach multi-segment GSO capped at GSO_MAX_SEGMENTS, got max_segs={max_segs}"
-    );
-    assert_eq!(received, expected);
-}
-
-#[tokio::test]
-async fn gso_outbound_queues_bound_in_flight_segments() {
-    let wired = Stack::start_within(
-        &StackConfig {
-            addrs: vec![ADDR.into()],
-            mtu: 1280,
-            gso: true,
-        },
-        None,
-        &crate::testing::test_tasks(),
-    );
-    let peer: SocketAddr = "100.64.0.1:8084".parse().unwrap();
-    let mut conn = wired
-        .stack
-        .connect_tcp(peer, Congestion::default())
-        .unwrap();
-    let (mut send, mut recv) = (wired.send, wired.recv);
-    let mut out = Vec::new();
-    recv.recv_many_gso(&mut out, 4).await.unwrap();
-    let syn_ip = parse_ip(&out[0].packet).unwrap();
-    let syn = parse_tcp(syn_ip.l4).unwrap();
-    let local = SocketAddr::new(syn_ip.src, syn.src_port);
-    let peer_iss = 50_000u32;
-    let syn_ack_opts = TcpOptions {
-        window_scale: Some(8),
-        ..TcpOptions::default()
-    };
-    send.send(
-        tcp_packet_with_options(
-            peer,
-            local,
-            peer_iss,
-            syn.seq.wrapping_add(1),
-            FLAG_SYN | FLAG_ACK,
-            &syn_ack_opts,
-            &[],
-        )
-        .try_into_ip()
-        .unwrap(),
-    )
-    .await
-    .unwrap();
-    std::future::poll_fn(|cx| conn.poll_established(cx))
-        .await
-        .unwrap();
-
-    let writer = tokio::spawn(async move {
-        let chunk = vec![0x5au8; 256 * 1024];
-        for _ in 0..24 {
-            if conn.write_all(&chunk).await.is_err() {
-                break;
-            }
-        }
-        conn
-    });
-
-    // Ramp cwnd past 2 MiB so the sender can saturate the outbound GSO queues.
-    let mut expected_seq = syn.seq.wrapping_add(1);
-    let mut acked = 0usize;
-    while acked < 2 << 20 {
-        let mut batch = Vec::new();
-        recv.recv_many_gso(&mut batch, 32).await.unwrap();
-        for frame in &batch {
-            let ip = parse_ip(&frame.packet).unwrap();
-            let seg = parse_tcp(ip.l4).unwrap();
-            if !seg.payload.is_empty() && seg.seq == expected_seq {
-                expected_seq = expected_seq.wrapping_add(seg.payload.len() as u32);
-                acked += seg.payload.len();
-            }
-        }
-        recv.recycle_gso(&mut batch);
-        send.send(
-            tcp_packet(
-                peer,
-                local,
-                peer_iss.wrapping_add(1),
-                expected_seq,
-                FLAG_ACK,
-                &[],
-            )
-            .try_into_ip()
-            .unwrap(),
-        )
-        .await
-        .unwrap();
-    }
-
-    // Pause draining so the outbound channel and Inner.tx hit their buffer-capacity caps.
-    tokio::time::sleep(Duration::from_millis(50)).await;
-    let ch_units = wired.stack.channel_units.load(Ordering::Acquire);
-    let tx_units = lock(&wired.stack.inner).tx.units;
-    assert!(
-        (1..=OUTBOUND_QUEUE).contains(&ch_units),
-        "channel_units {ch_units} should be in 1..={OUTBOUND_QUEUE}"
-    );
-    assert!(
-        tx_units <= egress::MAX_TX_BACKLOG + 64,
-        "tx_units {tx_units} exceeded backlog bound"
-    );
-
-    // Draining a batch releases channel credits and lets the driver move queued tx frames.
-    let mut drained = Vec::new();
-    tokio::time::timeout(Duration::from_secs(2), recv.recv_many_gso(&mut drained, 8))
-        .await
-        .unwrap()
-        .unwrap();
-    assert!(!drained.is_empty());
-    assert!(
-        drained.iter().any(|f| f.gso_size > 0),
-        "expected GSO frames in saturated queue"
-    );
-    wired.driver.stop();
-    let _ = writer.await;
-}
-
-#[tokio::test]
-async fn small_payload_gso_frames_are_charged_by_buffer_capacity() {
-    let wired = Stack::start_within(
-        &StackConfig {
-            addrs: vec![ADDR.into()],
-            mtu: 1280,
-            gso: true,
-        },
-        None,
-        &crate::testing::test_tasks(),
-    );
-    let (mut send, mut recv) = (wired.send, wired.recv);
-    let mut conns = Vec::new();
-    let syn_ack_opts = TcpOptions {
-        mss: Some(100),
-        ..TcpOptions::default()
-    };
-    // Open 30 flows with small MSS=100 so each 300 B write emits a 3-segment GSO frame backed by
-    // a 64 KiB buffer.
-    for i in 0..30u16 {
-        let peer: SocketAddr = format!("100.64.0.1:{}", 9000 + i).parse().unwrap();
-        let mut conn = wired
-            .stack
-            .connect_tcp(peer, Congestion::default())
-            .unwrap();
-        let mut out = Vec::new();
-        let (local, syn_seq) = loop {
-            out.clear();
-            recv.recv_many_gso(&mut out, 8).await.unwrap();
-            if let Some(found) = out.iter().find_map(|frame| {
-                let ip = parse_ip(&frame.packet).ok()?;
-                let seg = parse_tcp(ip.l4).ok()?;
-                (seg.has(FLAG_SYN) && ip.dst == peer.ip() && seg.dst_port == peer.port())
-                    .then_some((SocketAddr::new(ip.src, seg.src_port), seg.seq))
-            }) {
-                break found;
-            }
-        };
-        send.send(
-            tcp_packet_with_options(
-                peer,
-                local,
-                60_000 + u32::from(i) * 100,
-                syn_seq.wrapping_add(1),
-                FLAG_SYN | FLAG_ACK,
-                &syn_ack_opts,
-                &[],
-            )
-            .try_into_ip()
-            .unwrap(),
-        )
-        .await
-        .unwrap();
-        std::future::poll_fn(|cx| conn.poll_established(cx))
-            .await
-            .unwrap();
-        conns.push(conn);
-    }
-    // Drain any handshake ACKs before saturating the outbound GSO queues.
-    tokio::time::sleep(Duration::from_millis(20)).await;
-    let mut flush = Vec::new();
-    while tokio::time::timeout(
-        Duration::from_millis(10),
-        recv.recv_many_gso(&mut flush, 64),
-    )
-    .await
-    .is_ok()
-    {
-        flush.clear();
-    }
-
-    for conn in &mut conns {
-        conn.write_all(&[0x3cu8; 300]).await.unwrap();
-    }
-    tokio::time::sleep(Duration::from_millis(50)).await;
-
-    // Each 64 KiB GSO buffer charges ceil(65535/1280) = 52 MTU units, so 30 small 3-segment GSO
-    // frames cannot all enter the outbound channel (max floor(1024/52) = 19 frames, ~1.19 MiB) or
-    // Inner.tx (max 5 frames, ~320 KiB), capping total queued GSO frames at <= 24 (~1.5 MiB).
-    let ch_units = wired.stack.channel_units.load(Ordering::Acquire);
-    let (tx_frames, tx_units) = {
-        let inner = lock(&wired.stack.inner);
-        (inner.tx.queue.len(), inner.tx.units)
-    };
-    assert!(
-        (52..=OUTBOUND_QUEUE).contains(&ch_units),
-        "channel_units {ch_units} should reflect full 64 KiB buffer capacity up to {OUTBOUND_QUEUE}"
-    );
-    assert!(
-        tx_frames <= 5,
-        "Inner.tx held {tx_frames} GSO frames ({tx_units} units), exceeding 5-frame (~320 KiB) cap"
-    );
-    let mut in_channel = Vec::new();
-    tokio::time::timeout(
-        Duration::from_secs(2),
-        recv.recv_many_gso(&mut in_channel, 64),
-    )
-    .await
-    .unwrap()
-    .unwrap();
-    let gso_in_channel = in_channel.iter().filter(|f| f.gso_size > 0).count();
-    assert!(
-        (1..=19).contains(&gso_in_channel),
-        "outbound channel held {gso_in_channel} small-payload GSO frames, expected 1..=19 (~1.19 MiB cap)"
-    );
-    wired.driver.stop();
-}
-
 struct CountingRx {
     wake: Arc<Notify>,
     parks: Arc<AtomicUsize>,
-    wakeups: Arc<AtomicUsize>,
 }
 
 impl DirectRx for CountingRx {
@@ -819,10 +398,6 @@ impl DirectRx for CountingRx {
 
     fn drain_batches(&mut self, _visit: &mut dyn FnMut(&[&[u8]])) {}
 
-    fn try_drain_single(&mut self, _visit: &mut dyn FnMut(&[u8]) -> bool) -> bool {
-        false
-    }
-
     fn wake(&self) -> Arc<Notify> {
         self.wake.clone()
     }
@@ -831,39 +406,53 @@ impl DirectRx for CountingRx {
         self.parks.fetch_add(1, Ordering::SeqCst);
         false
     }
-
-    fn unpark(&mut self) {
-        self.wakeups.fetch_add(1, Ordering::SeqCst);
-    }
 }
 
 #[tokio::test(start_paused = true)]
 async fn an_idle_stack_without_tcp_timers_stays_parked() {
     let wake = Arc::new(Notify::new());
     let parks = Arc::new(AtomicUsize::new(0));
-    let wakeups = Arc::new(AtomicUsize::new(0));
     let wired = Stack::start_with_rx(
         &StackConfig {
             addrs: vec![ADDR.into()],
             mtu: 1280,
-            gso: false,
         },
+        None,
         &crate::testing::test_tasks(),
         Some(Box::new(CountingRx {
             wake: wake.clone(),
             parks: parks.clone(),
-            wakeups: wakeups.clone(),
         })),
     );
     yield_until(|| parks.load(Ordering::SeqCst) > 0).await;
-    let parked = wakeups.load(Ordering::SeqCst);
+    let parked = parks.load(Ordering::SeqCst);
 
     tokio::time::sleep(Duration::from_secs(4 * 60 * 60)).await;
-    assert_eq!(wakeups.load(Ordering::SeqCst), parked);
+    assert_eq!(parks.load(Ordering::SeqCst), parked);
 
     wake.notify_one();
-    yield_until(|| wakeups.load(Ordering::SeqCst) > parked).await;
+    yield_until(|| parks.load(Ordering::SeqCst) > parked).await;
     drop(wired);
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_idle_stack_gives_back_a_datagram_whose_fragments_stop_coming() {
+    let wired = unwired();
+    let mut raw = [0; 28];
+    emit_ip(&mut raw, peer_at(0).ip(), ADDR.into(), 17, 8).unwrap();
+    raw[6] = 0x20;
+    raw[10..12].fill(0);
+    let sum = finish(sum_bytes(0, &raw[..20]));
+    raw[10..12].copy_from_slice(&sum.to_be_bytes());
+    let packet = Packet::from_bytes(raw.as_slice().into());
+    wired.send.tx.try_send(packet).unwrap();
+    let held = || lock(&wired.stack.inner).fragments.len();
+    yield_until(|| held() == 1).await;
+
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert_eq!(held(), 1);
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert_eq!(held(), 0, "kept until the next fragment");
 }
 
 /// Lets the driver run without moving the paused clock.
@@ -877,120 +466,11 @@ async fn yield_until(done: impl Fn() -> bool) {
     panic!("the driver never got there");
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn try_inline_rx_never_blocks_on_lock_and_serializes_with_rx_return_teardown() {
-    use std::sync::{atomic::AtomicUsize, mpsc as std_mpsc};
-
-    struct BlockingDirectRx {
-        wake: Arc<Notify>,
-        entered: std_mpsc::SyncSender<()>,
-        release: Arc<Mutex<std_mpsc::Receiver<()>>>,
-        closed: Arc<AtomicBool>,
-        inline_calls: Arc<AtomicUsize>,
-    }
-
-    impl DirectRx for BlockingDirectRx {
-        fn open(&mut self) {}
-        fn close(&mut self) {
-            self.closed.store(true, Ordering::SeqCst);
-        }
-        fn drain_batches(&mut self, _visit: &mut dyn FnMut(&[&[u8]])) {}
-        fn try_drain_single(&mut self, _visit: &mut dyn FnMut(&[u8]) -> bool) -> bool {
-            assert!(
-                !self.closed.load(Ordering::SeqCst),
-                "inline RX ran after DirectRx::close()"
-            );
-            self.inline_calls.fetch_add(1, Ordering::SeqCst);
-            let _ = self.entered.send(());
-            let _ = lock(&self.release).recv_timeout(Duration::from_secs(5));
-            false
-        }
-        fn wake(&self) -> Arc<Notify> {
-            self.wake.clone()
-        }
-    }
-
-    let (entered_tx, entered_rx) = std_mpsc::sync_channel(1);
-    let (release_tx, release_rx) = std_mpsc::sync_channel(1);
-    let closed = Arc::new(AtomicBool::new(false));
-    let inline_calls = Arc::new(AtomicUsize::new(0));
-    let rx = Box::new(BlockingDirectRx {
-        wake: Arc::new(Notify::new()),
-        entered: entered_tx,
-        release: Arc::new(Mutex::new(release_rx)),
-        closed: closed.clone(),
-        inline_calls: inline_calls.clone(),
-    });
-    let tasks = crate::testing::test_tasks();
-    let wired = Stack::start_with_rx(
-        &StackConfig {
-            addrs: vec![ADDR.into()],
-            mtu: 1280,
-            gso: false,
-        },
-        &tasks,
-        Some(rx),
-    );
-
-    {
-        let _guard = lock(&wired.stack.inner);
-        let stack = wired.stack.clone();
-        let res = std::thread::spawn(move || stack.try_inline_rx())
-            .join()
-            .unwrap();
-        assert!(!res);
-        assert_eq!(inline_calls.load(Ordering::SeqCst), 0);
-    }
-
-    let stack_for_inline = wired.stack.clone();
-    let calls_for_inline = inline_calls.clone();
-    let inline_thread = std::thread::spawn(move || {
-        loop {
-            let before = calls_for_inline.load(Ordering::SeqCst);
-            let consumed = stack_for_inline.try_inline_rx();
-            if calls_for_inline.load(Ordering::SeqCst) > before {
-                return consumed;
-            }
-            std::thread::yield_now();
-        }
-    });
-    entered_rx
-        .recv_timeout(Duration::from_secs(2))
-        .expect("inline RX did not enter try_drain_single within timeout");
-
-    wired.driver.stop();
-    let mut rx_return = wired.rx_return;
-    std::thread::sleep(Duration::from_millis(50));
-    assert!(
-        rx_return.try_recv().is_err(),
-        "rx_return must not deliver DirectRx while an inline drain is still in flight"
-    );
-    assert!(
-        !closed.load(Ordering::SeqCst),
-        "DirectRx::close() must not run while an inline drain holds stack.inner"
-    );
-
-    release_tx.send(()).unwrap();
-    assert!(!inline_thread.join().unwrap());
-    assert_eq!(inline_calls.load(Ordering::SeqCst), 1);
-
-    let returned = tokio::time::timeout(Duration::from_secs(2), rx_return)
-        .await
-        .unwrap()
-        .unwrap();
-    assert!(returned.is_some());
-    assert!(closed.load(Ordering::SeqCst));
-
-    assert!(!wired.stack.try_inline_rx());
-    assert_eq!(inline_calls.load(Ordering::SeqCst), 1);
-}
-
 #[test]
-fn dropped_driver_future_closes_direct_rx_and_revokes_inline() {
+fn dropped_driver_future_closes_direct_rx() {
     struct CloseTracker {
         wake: Arc<Notify>,
         closed: Arc<AtomicBool>,
-        inline_calls: Arc<std::sync::atomic::AtomicUsize>,
     }
 
     impl DirectRx for CloseTracker {
@@ -999,44 +479,37 @@ fn dropped_driver_future_closes_direct_rx_and_revokes_inline() {
             self.closed.store(true, Ordering::SeqCst);
         }
         fn drain_batches(&mut self, _visit: &mut dyn FnMut(&[&[u8]])) {}
-        fn try_drain_single(&mut self, _visit: &mut dyn FnMut(&[u8]) -> bool) -> bool {
-            self.inline_calls.fetch_add(1, Ordering::SeqCst);
-            false
-        }
         fn wake(&self) -> Arc<Notify> {
             self.wake.clone()
         }
     }
 
     let closed = Arc::new(AtomicBool::new(false));
-    let inline_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
         .unwrap();
-    let (kept_stack, mut rx_return) = rt.block_on(async {
+    let wired = rt.block_on(async {
         let tasks = crate::testing::test_tasks();
         let wired = Stack::start_with_rx(
             &StackConfig {
                 addrs: vec![ADDR.into()],
                 mtu: 1280,
-                gso: false,
             },
+            None,
             &tasks,
             Some(Box::new(CloseTracker {
                 wake: Arc::new(Notify::new()),
                 closed: closed.clone(),
-                inline_calls: inline_calls.clone(),
             })),
         );
         tokio::task::yield_now().await;
-        (wired.stack, wired.rx_return)
+        wired
     });
     drop(rt);
     assert!(closed.load(Ordering::SeqCst));
-    assert!(rx_return.try_recv().unwrap().is_some());
-    assert!(!kept_stack.try_inline_rx());
-    assert_eq!(inline_calls.load(Ordering::SeqCst), 0);
+    let mut rx_return = wired.rx_return;
+    assert!(rx_return.try_recv().is_ok());
 }
 
 #[test]
@@ -1044,7 +517,6 @@ fn unpolled_driver_future_drop_closes_direct_rx_and_marks_finished() {
     struct UnpolledTracker {
         wake: Arc<Notify>,
         closed: Arc<AtomicBool>,
-        inline_calls: Arc<std::sync::atomic::AtomicUsize>,
     }
 
     impl DirectRx for UnpolledTracker {
@@ -1053,38 +525,32 @@ fn unpolled_driver_future_drop_closes_direct_rx_and_marks_finished() {
             self.closed.store(true, Ordering::SeqCst);
         }
         fn drain_batches(&mut self, _visit: &mut dyn FnMut(&[&[u8]])) {}
-        fn try_drain_single(&mut self, _visit: &mut dyn FnMut(&[u8]) -> bool) -> bool {
-            self.inline_calls.fetch_add(1, Ordering::SeqCst);
-            false
-        }
         fn wake(&self) -> Arc<Notify> {
             self.wake.clone()
         }
     }
 
     let closed = Arc::new(AtomicBool::new(false));
-    let inline_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
         .unwrap();
     // Return WITHOUT yielding so the spawned driver task is never polled even once.
-    let (kept_stack, driver, mut rx_return) = rt.block_on(async {
+    let (driver, mut rx_return) = rt.block_on(async {
         let tasks = crate::testing::test_tasks();
         let wired = Stack::start_with_rx(
             &StackConfig {
                 addrs: vec![ADDR.into()],
                 mtu: 1280,
-                gso: false,
             },
+            None,
             &tasks,
             Some(Box::new(UnpolledTracker {
                 wake: Arc::new(Notify::new()),
                 closed: closed.clone(),
-                inline_calls: inline_calls.clone(),
             })),
         );
-        (wired.stack, wired.driver, wired.rx_return)
+        (wired.driver, wired.rx_return)
     });
     assert!(!closed.load(Ordering::SeqCst));
     assert!(!driver.is_finished());
@@ -1098,9 +564,7 @@ fn unpolled_driver_future_drop_closes_direct_rx_and_marks_finished() {
         driver.is_finished(),
         "dropping an unpolled driver future must publish finished after close/return"
     );
-    assert!(rx_return.try_recv().unwrap().is_some());
-    assert!(!kept_stack.try_inline_rx());
-    assert_eq!(inline_calls.load(Ordering::SeqCst), 0);
+    assert!(rx_return.try_recv().is_ok());
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1123,9 +587,6 @@ async fn stop_while_driver_draining_closes_and_returns_only_after_drain_exits() 
             let _ = self.entered.try_send(());
             let _ = lock(&self.release).recv_timeout(Duration::from_secs(5));
         }
-        fn try_drain_single(&mut self, _visit: &mut dyn FnMut(&[u8]) -> bool) -> bool {
-            false
-        }
         fn wake(&self) -> Arc<Notify> {
             self.wake.clone()
         }
@@ -1139,8 +600,8 @@ async fn stop_while_driver_draining_closes_and_returns_only_after_drain_exits() 
         &StackConfig {
             addrs: vec![ADDR.into()],
             mtu: 1280,
-            gso: false,
         },
+        None,
         &tasks,
         Some(Box::new(PausingDrainRx {
             wake: Arc::new(Notify::new()),
@@ -1176,8 +637,7 @@ async fn stop_while_driver_draining_closes_and_returns_only_after_drain_exits() 
     );
     assert!(closed.load(Ordering::SeqCst));
     assert!(wired.driver.is_finished());
-    assert!(rx_return.try_recv().unwrap().is_some());
-    assert!(!wired.stack.try_inline_rx());
+    assert!(rx_return.try_recv().is_ok());
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1196,9 +656,6 @@ async fn drain_panic_loses_the_direct_source_and_errs_rx_return() {
             let _ = self.entered.try_send(());
             panic!("simulated DirectRx panic during drain_batches");
         }
-        fn try_drain_single(&mut self, _visit: &mut dyn FnMut(&[u8]) -> bool) -> bool {
-            false
-        }
         fn wake(&self) -> Arc<Notify> {
             self.wake.clone()
         }
@@ -1210,8 +667,8 @@ async fn drain_panic_loses_the_direct_source_and_errs_rx_return() {
         &StackConfig {
             addrs: vec![ADDR.into()],
             mtu: 1280,
-            gso: false,
         },
+        None,
         &tasks,
         Some(Box::new(PanickingDrainRx {
             wake: Arc::new(Notify::new()),
@@ -1237,7 +694,6 @@ async fn drain_panic_loses_the_direct_source_and_errs_rx_return() {
         ),
         "rx_return must be closed when drain_batches unwinds and drops return_tx"
     );
-    assert!(!wired.stack.try_inline_rx());
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1253,9 +709,6 @@ async fn a_dropped_rx_return_still_closes_the_direct_source() {
             self.closed.store(true, Ordering::SeqCst);
         }
         fn drain_batches(&mut self, _visit: &mut dyn FnMut(&[&[u8]])) {}
-        fn try_drain_single(&mut self, _visit: &mut dyn FnMut(&[u8]) -> bool) -> bool {
-            false
-        }
         fn wake(&self) -> Arc<Notify> {
             self.wake.clone()
         }
@@ -1267,8 +720,8 @@ async fn a_dropped_rx_return_still_closes_the_direct_source() {
         &StackConfig {
             addrs: vec![ADDR.into()],
             mtu: 1280,
-            gso: false,
         },
+        None,
         &tasks,
         Some(Box::new(CloseTracker {
             wake: Arc::new(Notify::new()),
@@ -1286,7 +739,6 @@ async fn a_dropped_rx_return_still_closes_the_direct_source() {
     );
     assert!(closed.load(Ordering::SeqCst));
     assert!(wired.driver.is_finished());
-    assert!(!wired.stack.try_inline_rx());
 }
 
 struct QueueRx {
@@ -1307,10 +759,6 @@ impl DirectRx for QueueRx {
         }
     }
 
-    fn try_drain_single(&mut self, _visit: &mut dyn FnMut(&[u8]) -> bool) -> bool {
-        false
-    }
-
     fn wake(&self) -> Arc<Notify> {
         self.wake.clone()
     }
@@ -1328,8 +776,8 @@ async fn a_packet_too_big_through_the_direct_source_shrinks_the_tcp_segments() {
         &StackConfig {
             addrs: vec![ADDR.into()],
             mtu: 1280,
-            gso: false,
         },
+        None,
         &crate::testing::test_tasks(),
         Some(Box::new(QueueRx {
             wake: wake.clone(),

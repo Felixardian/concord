@@ -217,6 +217,49 @@ async fn a_device_with_checksum_offload_takes_payloads_in_place() {
     h.shutdown().await;
 }
 
+#[tokio::test(start_paused = true)]
+async fn a_device_that_fills_up_gets_each_segment_once_and_in_order() {
+    // Fewer slots than the initial window has segments, so the device refuses some.
+    let (device, net) = fake_device(4, 2048);
+    let (device, placed) = device.gathering();
+    let mut h = start_with(
+        StackOptions::new(concord_common::Tasks::current(
+            Default::default(),
+            Default::default(),
+        )),
+        device,
+        net,
+    );
+    let mut peer = TcpPeer::new("10.0.0.2:40000", "93.184.216.34:443");
+    handshake(&h.net, &mut peer).await;
+    net_data(&h.net, &mut peer, b"hello");
+    let (_, mut stream) = h.tcp.recv().await.unwrap();
+    let big: Vec<u8> = (0..200_000u32).map(|i| (i % 251) as u8).collect();
+    let sent = big.clone();
+    let sender = tokio::spawn(async move {
+        stream.write_all(&sent).await.unwrap();
+        stream
+    });
+
+    let (mut got, mut segments) = (Vec::new(), 0);
+    while got.len() < big.len() {
+        let seg = next_seg(&h.net, &peer).await;
+        if !seg.payload.is_empty() {
+            assert_eq!(seg.seq, peer.ack, "a segment was lost, repeated or moved");
+            peer.absorb(&seg);
+            got.extend_from_slice(&seg.payload);
+            segments += 1;
+            h.net.inject(&peer.ack());
+        }
+    }
+
+    assert!(got == big);
+    let placed = placed.load(std::sync::atomic::Ordering::Relaxed);
+    assert!(0 < placed && placed < segments, "{placed} of {segments}");
+    drop(sender.await.unwrap());
+    h.shutdown().await;
+}
+
 fn net_data(net: &FakeNet, peer: &mut TcpPeer, payload: &[u8]) {
     assert!(net.inject(&peer.data(payload)));
 }
@@ -631,7 +674,7 @@ async fn udp_round_trip(client: &str, server: &str, batched: bool) {
     drop(packet);
 
     let from = Address::Socket(server);
-    poll_fn(|cx| reply.poll_write_back(cx, b"pong", &from))
+    poll_fn(|cx| reply.poll_write_back(cx, None, b"pong", &from))
         .await
         .unwrap();
     let raw = timeout(Duration::from_secs(2), h.net.take_vec())
@@ -688,7 +731,7 @@ async fn replies_waiting_on_a_full_device_neither_spin_nor_all_wake_for_one_slot
     let mut accepted = 0;
     for _ in 0..2 {
         while reply
-            .poll_write_back(&mut Context::from_waker(&filler), b"pong", &from)
+            .poll_write_back(&mut Context::from_waker(&filler), None, b"pong", &from)
             .is_ready()
         {
             accepted += 1;
@@ -703,7 +746,7 @@ async fn replies_waiting_on_a_full_device_neither_spin_nor_all_wake_for_one_slot
         let waker = Waker::from(Arc::clone(task));
         assert!(
             reply
-                .poll_write_back(&mut Context::from_waker(&waker), b"pong", &from)
+                .poll_write_back(&mut Context::from_waker(&waker), None, b"pong", &from)
                 .is_pending()
         );
     }

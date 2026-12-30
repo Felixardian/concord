@@ -1,15 +1,22 @@
+mod dial;
+
 use std::io;
 use std::sync::Arc;
 use std::time::Duration;
 
-use concord_common::{CoreError, FlowMeta, Network, is_refused};
+use concord_common::{CoreError, FlowMeta, is_refused};
 use concord_platform::is_local_exhaustion;
+use futures_util::future::join_all;
 
 use super::{Chains, Outbounds, Passed, Resolved, Route, non_route};
-use crate::group::{Group, Members, Touch};
+use crate::group::{Group, Members, Policy, Touch};
 use crate::node::Node;
-use crate::smart::{FailKind, Owner, SmartFlow, Stamp, run};
-use crate::strategy::destination_key;
+use crate::shared::Place;
+use crate::smart::{
+    Budget, Cut, FailKind, Failed, Left, Owner, SmartFlow, Stamp, Stored, Traffic, hashed, run,
+};
+
+pub use self::dial::{Before, SmartAttempt, SmartDial};
 
 /// A smart group on a chain, with the member of it the chain went through.
 struct OnChain<'a> {
@@ -18,6 +25,13 @@ struct OnChain<'a> {
     member: &'a Arc<str>,
     group: &'a Arc<Group>,
     owner: &'a Owner,
+}
+
+pub struct DialFailure<'a> {
+    pub err: &'a io::Error,
+    pub elapsed: Duration,
+    pub cut: Cut,
+    pub corroborated: bool,
 }
 
 fn fail_kind(err: &io::Error) -> Option<FailKind> {
@@ -74,13 +88,11 @@ impl Outbounds {
             })
     }
 
-    /// The site key of a flow: TCP only, the registrable domain of its name, else its destination address.
-    pub fn smart_site(meta: &FlowMeta, host: Option<&str>) -> Option<Arc<str>> {
-        if meta.network != Network::Tcp {
-            return None;
+    pub fn smart_traffic(&self, meta: &FlowMeta, host: Option<&str>) -> Traffic {
+        Traffic {
+            network: meta.network,
+            site: self.shared.memory.site_key(meta, host),
         }
-        let key = destination_key(&meta.dst, host);
-        (!key.is_empty()).then(|| Arc::from(key))
     }
 
     pub fn has_smart(&self, chain: &[Arc<str>]) -> bool {
@@ -96,13 +108,16 @@ impl Outbounds {
         &self,
         epoch: u64,
         chain: &[Arc<str>],
-        site: Option<&str>,
-        err: &io::Error,
-        elapsed: Duration,
-        corroborated: bool,
+        traffic: Traffic,
+        failure: &DialFailure<'_>,
     ) {
-        let Some(kind) = fail_kind(err) else {
+        let Some(kind) = fail_kind(failure.err) else {
             return;
+        };
+        let failed = Failed {
+            kind,
+            elapsed: failure.elapsed,
+            cut: failure.cut,
         };
         let now = Stamp::now();
         let booked = self.shared.network.publish_on(epoch, || {
@@ -110,7 +125,7 @@ impl Outbounds {
                 .map(|on| {
                     let state = on.owner.state();
                     let actions =
-                        state.dial_failed(now, on.member, site, kind, elapsed, corroborated);
+                        state.dial_failed(now, on.member, traffic, failed, failure.corroborated);
                     (on.group, actions)
                 })
                 .collect::<Vec<_>>()
@@ -118,6 +133,15 @@ impl Outbounds {
         for (group, actions) in booked.into_iter().flatten() {
             run(group, actions);
         }
+    }
+
+    /// The attempt through `chain` was left early, by no fault of its member.
+    fn smart_dial_cut(&self, epoch: u64, chain: &[Arc<str>]) {
+        self.shared.network.publish_on(epoch, || {
+            for on in self.smart_on(chain) {
+                on.owner.state().dial_cut(on.member);
+            }
+        });
     }
 
     pub fn smart_dial_succeeded(
@@ -139,14 +163,15 @@ impl Outbounds {
     }
 
     /// Allocate the flow IDs before dialing so a new binding cannot claim a pending attempt.
-    pub fn smart_flow(&self, chain: &[Arc<str>], site: &Arc<str>) -> Option<SmartFlow> {
+    pub fn smart_flow(&self, chain: &[Arc<str>], traffic: Traffic) -> Option<SmartFlow> {
+        let site = traffic.site?;
         let taps: Vec<_> = self
             .smart_on(chain)
             .map(|on| {
                 let tap = on
                     .owner
                     .state()
-                    .flow(on.member.clone(), site.clone(), false);
+                    .flow(on.member.clone(), site, traffic.network, false);
                 (on.group.clone(), tap)
             })
             .collect();
@@ -164,11 +189,7 @@ impl Outbounds {
             let members = group.members();
             let own: Vec<(Arc<str>, bool)> = results
                 .iter()
-                .filter(|(node, _)| {
-                    members
-                        .find(node.name())
-                        .is_some_and(|member| member.same(node))
-                })
+                .filter(|(node, _)| members.names().is_current(node.name()))
                 .map(|(node, answered)| (node.name().clone(), *answered))
                 .collect();
             if !own.is_empty() {
@@ -183,40 +204,153 @@ impl Outbounds {
         }
     }
 
-    pub fn network_changed(&self) {
-        let resets: Vec<_> = self.shared.network.advance(|| {
-            self.groups
-                .iter()
-                .filter_map(|group| Some((group, group.smart()?.state().reset_network())))
-                .collect()
-        });
-        for (group, actions) in resets {
-            run(group, actions);
+    /// `network` names the one the device is on now, when it can be told from others.
+    pub fn network_changed(&self, network: Option<&str>) {
+        self.move_network(network, || ());
+    }
+
+    /// The device moved to another interface: its sessions go before a test can start on the new one.
+    pub fn reset_network(&self, network: Option<&str>) {
+        self.move_network(network, || self.reset_sessions());
+        self.link_changed();
+        for group in &self.groups {
+            let retests = match group.policy() {
+                Policy::UrlTest { .. } | Policy::Fallback => true,
+                Policy::Select { .. } | Policy::Smart { .. } | Policy::LoadBalance(_) => false,
+            };
+            if retests {
+                group.checks().for_each(|check| check.retest());
+            }
         }
     }
 
-    pub fn smart_retryable(err: &io::Error) -> bool {
+    fn move_network(&self, network: Option<&str>, clear: impl FnOnce()) {
+        let next = self.shared.memory.network(network);
+        let epoch = self.shared.network.advance(next, |from| {
+            clear();
+            let stays = from.is_some() && from == next;
+            let mut left = Vec::new();
+            for (group, owner) in self.smart_groups() {
+                let learned = owner.state().reset_network(stays);
+                left.extend(from.zip(learned).map(|(network, learned)| Left {
+                    network,
+                    group,
+                    learned,
+                }));
+            }
+            if !stays {
+                self.shared.unsaved.leave(left);
+            }
+        });
+        let Some(me) = self.me.upgrade() else {
+            return;
+        };
+        if !self.has_smart_groups() {
+            return;
+        }
+        self.shared.request_refresh();
+        self.shared.tasks.spawn(async move {
+            let smart = me.groups.iter().filter(|group| group.is_smart());
+            let checks = smart.flat_map(|group| group.checks());
+            tokio::select! {
+                biased;
+                () = me.shared.network.left(epoch) => {}
+                _ = join_all(checks.map(|check| check.check(&me))) => {}
+            }
+        });
+    }
+
+    fn smart_groups(&self) -> impl Iterator<Item = (u64, &Owner)> {
+        self.groups.iter().filter_map(|group| {
+            let owner = group.smart()?;
+            Some((hashed(self.shared.memory.salt(), group.name()), owner))
+        })
+    }
+
+    fn has_smart_groups(&self) -> bool {
+        self.groups.iter().any(|group| group.is_smart())
+    }
+
+    pub fn keeps_smart(&self) -> bool {
+        self.has_smart_groups() && self.shared.memory.is_kept()
+    }
+
+    /// Names the network these outbounds came up on, as `network_changed` names the next.
+    pub fn begin_network(&self, network: Option<&str>) {
+        let network = self.shared.memory.network(network);
+        self.shared.network.begin(network);
+    }
+
+    /// Hands the groups what `file` holds of their network the first time on it, and returns its new content.
+    pub fn sync_smart(&self, file: &[u8]) -> Option<Vec<u8>> {
+        let shared = &self.shared;
+        let salt = shared.memory.salt();
+        let mut stored = Stored::read(salt, file);
+        for left in shared.unsaved.take_left() {
+            stored.put(left.network, left.group, left.learned);
+        }
+        let Place { epoch, network } = shared.network.place();
+        if let Some(network) = network {
+            stored.renew(network);
+            for (group, owner) in self.smart_groups() {
+                let learned = shared.network.publish_on(epoch, || {
+                    owner.state().sync_memory(stored.get(network, group))
+                });
+                if let Some(learned) = learned {
+                    stored.put(network, group, learned);
+                }
+            }
+        }
+        let groups: Vec<u64> = self.smart_groups().map(|(group, _)| group).collect();
+        let new = stored.write(salt, &groups);
+        (new != file).then_some(new)
+    }
+
+    pub async fn smart_learned(&self) {
+        self.shared.unsaved.learned().await;
+    }
+
+    pub async fn smart_moved(&self) {
+        self.shared.unsaved.moved().await;
+    }
+
+    pub(crate) fn smart_retryable(err: &io::Error) -> bool {
         matches!(
             fail_kind(err),
             Some(FailKind::Timeout | FailKind::Refused | FailKind::Other)
         )
     }
 
-    /// The time limit for one attempt through `chain` when a redial would follow it: the innermost smart
-    /// group's member's connect RTO. `None` (the attempt gets all the time left) when the group is pinned, when
-    /// no member left untried is both live and routable, or before a connect sample. An ejected member is a
-    /// redial's last resort after a failure, not a reason to cut a live attempt short.
-    pub fn smart_attempt_budget(
+    pub(crate) fn smart_returnable(err: &io::Error) -> bool {
+        fail_kind(err).is_some()
+    }
+
+    pub fn smart_budget(&self, chain: &[Arc<str>], traffic: Traffic) -> Option<Budget> {
+        let on = self.smart_on(chain).next()?;
+        let members = on.group.members();
+        let tests = members
+            .find(on.member)
+            .and_then(|node| node.health().delays_for(on.group.url()))
+            .map(|delays| delays.median);
+        let state = on.owner.state();
+        Some(state.connect_budget(on.member, traffic.site, tests))
+    }
+
+    /// Whether an attempt through `chain` may be cut short: not in a pinned group, nor when no member left untried is
+    /// both live and routable. An ejected member is a redial's last resort, only for after a failure.
+    pub(crate) fn smart_has_more(
         &self,
         chain: &[Arc<str>],
         meta: &FlowMeta,
         host: Option<&str>,
         tried: &[Arc<str>],
-    ) -> Option<Duration> {
-        let on = self.smart_on(chain).next()?;
+    ) -> bool {
+        let Some(on) = self.smart_on(chain).next() else {
+            return false;
+        };
         let members = on.group.members();
         if pinned(on.group, &members) {
-            return None;
+            return false;
         }
         let live = on.owner.state().live_untried(
             Stamp::now(),
@@ -224,17 +358,14 @@ impl Outbounds {
             tried,
             |i| matches!(members.nodes().get(i), Some(Node::Leaf(n)) if non_route(n).is_none()),
         );
-        if !self.has_route(&members, &live, meta, host) {
-            return None;
-        }
-        on.owner.state().connect_budget(on.member)
+        self.has_route(&members, &live, meta, host)
     }
 
-    pub fn smart_member(&self, chain: &[Arc<str>]) -> Option<Arc<str>> {
+    pub(crate) fn smart_member(&self, chain: &[Arc<str>]) -> Option<Arc<str>> {
         self.smart_on(chain).next().map(|on| on.member.clone())
     }
 
-    pub fn smart_retry(
+    pub(crate) fn smart_retry(
         &self,
         chain: &[Arc<str>],
         meta: &FlowMeta,
@@ -247,10 +378,27 @@ impl Outbounds {
             return None;
         }
         let candidates = on.owner.candidates(on.group, &members);
+        let site = self.smart_traffic(meta, host).site;
         let order = on
             .owner
             .state()
-            .retry_order(Stamp::now(), &candidates, tried);
+            .retry_order(Stamp::now(), site, &candidates, tried);
+        self.route_through(&on, &members, order, meta, host, Touch::Yes)
+    }
+
+    pub(crate) fn smart_return(
+        &self,
+        chain: &[Arc<str>],
+        meta: &FlowMeta,
+        host: Option<&str>,
+        member: &str,
+    ) -> Option<(Route, Arc<str>)> {
+        let on = self.smart_on(chain).next()?;
+        let members = on.group.members();
+        if pinned(on.group, &members) {
+            return None;
+        }
+        let order = members.index_of(member).into_iter().collect();
         self.route_through(&on, &members, order, meta, host, Touch::Yes)
     }
 

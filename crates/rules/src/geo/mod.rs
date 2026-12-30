@@ -141,43 +141,6 @@ impl std::error::Error for GeoError {
     }
 }
 
-impl PartialEq for GeoError {
-    fn eq(&self, other: &Self) -> bool {
-        match (self, other) {
-            (GeoError::Missing { file: a, path: pa }, GeoError::Missing { file: b, path: pb }) => {
-                a == b && pa == pb
-            }
-            (
-                GeoError::InvalidMmdb {
-                    file: a,
-                    source: sa,
-                },
-                GeoError::InvalidMmdb {
-                    file: b,
-                    source: sb,
-                },
-            ) => a == b && sa.to_string() == sb.to_string(),
-            (GeoError::InvalidSite { source: sa }, GeoError::InvalidSite { source: sb }) => {
-                sa.to_string() == sb.to_string()
-            }
-            (GeoError::Load(a), GeoError::Load(b)) => a == b,
-            (
-                GeoError::DecodeSite {
-                    file: a,
-                    source: sa,
-                },
-                GeoError::DecodeSite {
-                    file: b,
-                    source: sb,
-                },
-            ) => a == b && sa.to_string() == sb.to_string(),
-            _ => false,
-        }
-    }
-}
-
-impl Eq for GeoError {}
-
 pub struct SiteSlot {
     matcher: ArcSwap<SiteMatcher>,
 }
@@ -185,10 +148,6 @@ pub struct SiteSlot {
 impl SiteSlot {
     pub fn matches(&self, host: &str) -> bool {
         self.matcher.load().matches(host)
-    }
-
-    pub fn count(&self) -> usize {
-        self.matcher.load().count()
     }
 }
 
@@ -291,10 +250,6 @@ impl GeoStore {
         self.opener.store(Arc::new(opener));
     }
 
-    pub fn dir(&self) -> PathBuf {
-        (**self.dir.load()).clone()
-    }
-
     /// The store outlives configs, and the home directory arrives after it exists.
     pub fn set_dir(&self, dir: impl Into<PathBuf>) {
         self.dir.store(Arc::new(dir.into()));
@@ -325,10 +280,6 @@ impl GeoStore {
         } else {
             Err(GeoError::Missing { file, path })
         }
-    }
-
-    pub fn exists(&self, file: GeoFile) -> bool {
-        self.path(file).is_file()
     }
 
     /// Validates a downloaded MMDB or ASN database before it replaces a file in use.

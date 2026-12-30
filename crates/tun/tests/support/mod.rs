@@ -3,7 +3,7 @@
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 
-use concord_common::{BoxStream, FlowKey, PacketBuf, UdpReply};
+use concord_common::{BoxStream, FlowKey, PacketBuf, UdpPayload, UdpReply};
 use concord_tun::FlowSink;
 use smoltcp::phy::ChecksumCapabilities;
 use smoltcp::wire::{
@@ -31,10 +31,10 @@ impl FlowSink for ChannelSink {
         let _ = self.tcp.send((flow, stream));
     }
 
-    fn udp(&self, flow: FlowKey, payload: &[u8], reply: &Arc<dyn UdpReply>) {
+    fn udp(&self, flow: FlowKey, payload: UdpPayload<'_>, reply: &Arc<dyn UdpReply>) {
         let _ = self
             .udp
-            .send((flow, PacketBuf::from_slice(payload), Arc::clone(reply)));
+            .send((flow, payload.into_packet(), Arc::clone(reply)));
     }
 }
 

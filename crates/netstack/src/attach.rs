@@ -20,12 +20,7 @@ use crate::tcp::{RECV_BUFFER_MAX, Tcb, Wakes};
 
 const SLICES: usize = 8;
 
-/// Whether `try_write` can run directly on a foreign callback thread without blocking locks
-/// or heap allocation. Windows `Socket::Tokio` re-registers via mio's mutex-guarded `SockState`
-/// and `update_queue` on `WouldBlock`, so this batch enables inline RX only on Linux and Android.
-pub const INLINE_WRITE_SUPPORTED: bool = cfg!(any(target_os = "linux", target_os = "android"));
-
-pub(crate) fn try_write(socket: &Socket, parts: &[IoSlice<'_>]) -> io::Result<usize> {
+fn try_write(socket: &Socket, parts: &[IoSlice<'_>]) -> io::Result<usize> {
     match socket {
         Socket::Owned { stream, ready, .. } => ready.try_write(|| {
             if TRY_SEND_VECTORED {
@@ -128,16 +123,24 @@ impl Socket {
 pub(crate) struct Link {
     up: AtomicU64,
     down: AtomicU64,
+    parked: AtomicBool,
     cancelled: AtomicBool,
     done: Mutex<Option<Result<(), io::ErrorKind>>>,
     waker: AtomicWaker,
 }
 
 impl Link {
-    fn close(&self, state: &mut SharedState, result: Result<(), io::ErrorKind>) {
-        let passed = std::mem::take(&mut state.passed);
-        self.up.fetch_add(passed, Ordering::Relaxed);
-        self.finish(result);
+    pub fn count_up(&self, bytes: usize) {
+        self.count(&self.up, bytes);
+    }
+
+    /// `SeqCst`, as `wake_on_move` and the `moved` after it: one side always sees the other.
+    fn count(&self, total: &AtomicU64, bytes: usize) {
+        total.fetch_add(bytes as u64, Ordering::SeqCst);
+        if self.parked.load(Ordering::SeqCst) {
+            self.parked.store(false, Ordering::SeqCst);
+            self.waker.wake();
+        }
     }
 
     pub fn finish(&self, result: Result<(), io::ErrorKind>) {
@@ -192,8 +195,8 @@ impl PendingAttachment {
         (attachment, link)
     }
 
-    pub fn close(&self, state: &mut SharedState, result: Result<(), io::ErrorKind>) {
-        self.link.close(state, result);
+    pub fn finish(&self, result: Result<(), io::ErrorKind>) {
+        self.link.finish(result);
     }
 
     pub fn activate(self, owner: Option<&dyn SocketOwner>) -> io::Result<Attachment> {
@@ -221,6 +224,10 @@ impl Attachment {
         Arc::clone(&self.socket)
     }
 
+    pub fn link(&self) -> Arc<Link> {
+        Arc::clone(&self.link)
+    }
+
     pub fn limited(&self) -> bool {
         self.limited
     }
@@ -233,11 +240,6 @@ impl Attachment {
         self.link.finish(result);
     }
 
-    /// Ends the attachment when its connection goes, counting bytes passed straight through.
-    pub fn close(&self, state: &mut SharedState, result: Result<(), io::ErrorKind>) {
-        self.link.close(state, result);
-    }
-
     /// Moves what both sides allow; true once both directions have closed or the
     /// connection failed, after which the attachment is dropped.
     pub fn pump(
@@ -247,8 +249,6 @@ impl Attachment {
         pool: &ChunkPool,
         wakes: &mut Wakes,
     ) -> bool {
-        let passed = std::mem::take(&mut state.passed);
-        self.link.up.fetch_add(passed, Ordering::Relaxed);
         let finished = self.pump_inner(tcb, state, pool, wakes);
         if finished {
             state.passthrough = None;
@@ -317,7 +317,7 @@ impl Attachment {
                 Ok(written) => {
                     self.write_blocked = false;
                     state.consume_recv(pool, written);
-                    self.link.up.fetch_add(written as u64, Ordering::Relaxed);
+                    self.link.count_up(written);
                     wrote = true;
                 }
                 Err(err) if err.kind() == io::ErrorKind::WouldBlock => self.write_blocked = true,
@@ -361,7 +361,7 @@ impl Attachment {
                 }
                 Ok(read) => {
                     state.send.commit(pool, read);
-                    self.link.down.fetch_add(read as u64, Ordering::Relaxed);
+                    self.link.count(&self.link.down, read);
                 }
                 Err(err) => {
                     state.send.trim(pool);
@@ -384,9 +384,13 @@ pub(crate) struct Handle {
 impl Attached for Handle {
     fn moved(&self) -> (u64, u64) {
         (
-            self.link.up.load(Ordering::Relaxed),
-            self.link.down.load(Ordering::Relaxed),
+            self.link.up.load(Ordering::SeqCst),
+            self.link.down.load(Ordering::SeqCst),
         )
+    }
+
+    fn wake_on_move(&self) {
+        self.link.parked.store(true, Ordering::SeqCst);
     }
 
     fn poll_done(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
@@ -490,7 +494,9 @@ impl<'a> Gather<'a> {
             Some(socket) if state.recv.is_empty() => try_write(socket, gathered).unwrap_or(0),
             _ => 0,
         };
-        state.record_passed(written);
+        if written > 0 {
+            state.record_passed(written);
+        }
         let mut queued = false;
         for slice in gathered {
             let skip = written.min(slice.len());

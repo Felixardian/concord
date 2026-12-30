@@ -249,25 +249,21 @@ impl Session {
             .with_receiver_idx(self.sending_index)
             .with_counter(sending_key_counter);
 
-        // Copy inner packet into place.
-        debug_assert_eq!(packet.len(), data.encrypted_encapsulated_packet_mut().len());
-        data.encrypted_encapsulated_packet_mut()
-            .copy_from_slice(&packet);
-
         let mut nonce = [0u8; 12];
         nonce[4..12].copy_from_slice(&sending_key_counter.to_le_bytes());
 
-        // Encrypt the inner packet+padding in-place.
-        let tag = self
-            .sender
-            .seal_in_place_separate_tag(
-                Nonce::assume_unique_for_key(nonce),
-                Aad::from(&[]),
-                data.encrypted_encapsulated_packet_mut(),
-            )
-            .expect("encryption must succeed");
-
-        data.tag_mut().copy_from_slice(tag.as_ref());
+        // Concord: encrypt the inner packet+padding straight into place.
+        let (sealed, tag) = data
+            .encrypted_encapsulated_packet_and_tag
+            .split_at_mut(packet.len());
+        crate::crypto::seal(
+            &self.sender,
+            Nonce::assume_unique_for_key(nonce),
+            &packet,
+            sealed,
+            tag,
+        )
+        .expect("encryption must succeed");
 
         // this won't panic since we've correctly initialized a WgData packet
         let packet = buf.try_into_wg().expect("is a wireguard packet");

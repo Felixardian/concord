@@ -9,7 +9,10 @@ use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use concord_common::session_slot::SessionSlot;
-use concord_common::{Address, BoxStream, DialCx, Outbound, OutboundInfo, PacketSession, Tasks};
+use concord_common::{
+    Address, BoxStream, DialCx, IdleConnections, Outbound, OutboundInfo, PacketSession, Tasks,
+};
+use concord_config::net::parse_unsigned_ranges;
 use concord_config::proxy::{Hysteria2Opts, ProxyDef};
 use concord_quic::{
     Brutal, Hop, MAX_IDLE, ObfsSpec, QuicStream, SharedConn, Transport, bbr_window, io_error,
@@ -24,7 +27,7 @@ use crate::ctx::{BuildCtx, BuildError};
 use crate::lazy::{HeadFirst, Kick};
 use crate::node::Egress;
 use crate::quic::{LinkTransport, QuicLink, bbr_profile, node_crypto};
-use crate::util::{parse_bps, parse_ports};
+use crate::util::parse_bps;
 
 /// quic-go's MaxDatagramSize, the `max_datagram_frame_size` a Hysteria2 server sees from
 /// sing-box and mihomo; quinn would advertise its receive buffer instead.
@@ -232,6 +235,10 @@ impl Outbound for Hysteria2 {
             conn.close();
         }
     }
+
+    fn idle(&self) -> Option<&dyn IdleConnections> {
+        Some(&self.current)
+    }
 }
 
 fn hop_interval(text: &str) -> Result<(Duration, Duration), BuildError> {
@@ -301,7 +308,7 @@ pub(crate) fn transport(
 }
 
 fn initial_controller(opts: &Hysteria2Opts) -> Arc<dyn ControllerFactory + Send + Sync> {
-    bbr_profile(&opts.bbr_profile).hysteria2_factory(bbr_window(opts.cwnd))
+    bbr_profile(opts.bbr_profile).hysteria2_factory(bbr_window(opts.cwnd))
 }
 
 fn obfs_spec(opts: &Hysteria2Opts) -> Result<ObfsSpec, BuildError> {
@@ -339,7 +346,11 @@ fn build_hy2(
     opts: &Hysteria2Opts,
     ctx: &BuildCtx,
 ) -> Result<Arc<Hysteria2>, BuildError> {
-    let ports = parse_ports(&opts.ports)?;
+    let ports: Vec<u16> = parse_unsigned_ranges(&opts.ports)
+        .map_err(|err| BuildError::invalid(format!("invalid ports: {err}")))?
+        .into_iter()
+        .flat_map(|(low, high)| low..=high)
+        .collect();
     if opts.port == 0 && ports.is_empty() {
         return Err(BuildError::invalid("invalid port"));
     }
@@ -462,6 +473,19 @@ mod tests {
                 crate::testing::test_tasks(),
             ),
         )
+    }
+
+    #[test]
+    fn hopping_ports_are_written_as_mihomo_reads_them() {
+        let built = |ports: &str| {
+            build_node(serde_json::json!({"ports": ports, "realm-opts": {"enable": false}})).is_ok()
+        };
+        let many = |count: usize| vec!["1000"; count].join(",");
+        assert!(built("*"));
+        assert!(built("[80]"));
+        assert!(built(&many(28)));
+        assert!(!built("+5"));
+        assert!(!built(&many(29)));
     }
 
     #[test]
@@ -854,6 +878,43 @@ mod tests {
             .await
             .expect("timed out waiting on test barrier")
             .expect("test channel closed")
+    }
+
+    #[cfg(target_vendor = "apple")]
+    #[tokio::test]
+    async fn a_session_whose_socket_fails_is_dialed_again_by_the_next_flow() {
+        use std::net::{Shutdown, TcpStream};
+        use std::os::fd::OwnedFd;
+        use std::sync::atomic::Ordering;
+
+        let (port, accepted, _server) = accepting_server(|_| {});
+        let built = loopback_hy2(port, serde_json::json!({}));
+        let (sockets, env) = crate::testing::WatchedSockets::env();
+        let cx = DialCx::new(&env, Initiator::Other, None);
+
+        let dead = built.offer(&cx).await.unwrap();
+        let socket = concord_common::sync::lock(&sockets.udp).remove(0);
+        let broken = std::time::Instant::now();
+        TcpStream::from(OwnedFd::from(socket))
+            .shutdown(Shutdown::Read)
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(5), dead.shared.quic.conn.closed())
+            .await
+            .expect("the session outlived its socket");
+
+        sockets.offline.store(true, Ordering::SeqCst);
+        assert!(built.offer(&cx).await.is_err());
+        assert_eq!(
+            sockets.binds.load(Ordering::SeqCst),
+            2,
+            "one dial for one flow"
+        );
+
+        sockets.offline.store(false, Ordering::SeqCst);
+        let fresh = built.offer(&cx).await.unwrap();
+        assert!(!Arc::ptr_eq(&dead, &fresh));
+        assert_eq!(accepted.load(Ordering::SeqCst), 2);
+        assert!(broken.elapsed() < Duration::from_secs(5));
     }
 
     #[tokio::test]

@@ -1,8 +1,9 @@
-//! Holds background tasks to `concord_common::Tasks`. Fail-closed on unowned spawns/handles,
-//! tokio/spawn aliases, unknown macros, and unparsed DSLs; skips unshadowed std/core text macros.
+//! Holds background tasks to `concord_common::Tasks`, by path and import: fail-closed on unowned spawns/handles,
+//! tokio/spawn aliases, unknown macros, and unparsed DSLs; skips unshadowed std/core text macros. A method call such
+//! as `handle.spawn(…)` is not recognised, so review covers what an exempt import goes on to start.
 
 use std::collections::BTreeSet;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use proc_macro2::{Delimiter, Group, TokenTree};
 use syn::ext::IdentExt;
@@ -10,29 +11,83 @@ use syn::parse::{ParseStream, Parser, discouraged::Speculative};
 use syn::visit::{self, Visit};
 use syn::{Token, braced, bracketed};
 
-use crate::ratchets::is_test_file;
-use crate::stream_policy::rust_files;
-use crate::tunables::{TestCfg, test_only};
+use crate::sources::{self, Parsed, test_only};
 
-const ENFORCED: &str = "proxy quic transport tls dns tunnel inbound mitm controller";
-const DEFERRED: &str = "mesh net group tun api engine";
+/// Test code, every line of it.
+const SKIPPED: &str = "test-support";
+/// Crates whose own use of the blocking pool is not held to `Tasks` yet.
+const BLOCKING_UNCHECKED: &str = "mesh net group tun api engine";
+const RUNTIME: &str = "`Tasks` itself, and the worker count of the runtime it is on";
+const CONNECTION: &str = "the set lives in `serve` and stops with its connection";
+const HOST: &str = "each session ends when the host closes it or the listener stops";
+const LOOKUP: &str = "awaited where it starts, and a blocking call cannot be stopped";
+/// `(file under crates/, path or import, why it may stand)`, one entry for each place that names it.
+const EXEMPT: &[(&str, &str, &str)] = &[
+    (
+        "common/src/packet.rs",
+        "tokio::runtime::Handle::try_current",
+        RUNTIME,
+    ),
+    ("common/src/task.rs", "use tokio::runtime::Handle", RUNTIME),
+    ("common/src/task.rs", "Handle::current", RUNTIME),
+    ("common/src/task.rs", "Handle::try_current", RUNTIME),
+    ("ffi/src/hub.rs", "use tokio::runtime::Handle", HOST),
+    ("ffi/src/listen.rs", "use tokio::runtime::Handle", HOST),
+    (
+        "message/src/server.rs",
+        "use tokio::task::JoinSet",
+        CONNECTION,
+    ),
+    ("message/src/server.rs", "JoinSet::new", CONNECTION),
+    ("message/src/session.rs", "tokio::task::JoinSet", CONNECTION),
+    (
+        "platform/src/owner/batch.rs",
+        "tokio::spawn",
+        "one sleep, then it drops what the lookup kept",
+    ),
+    (
+        "platform/src/owner/mod.rs",
+        "tokio::task::spawn_blocking",
+        LOOKUP,
+    ),
+    (
+        "platform/src/process.rs",
+        "tokio::task::spawn_blocking",
+        LOOKUP,
+    ),
+    (
+        "platform/src/watch.rs",
+        "tokio::spawn",
+        "`Dir` aborts it when dropped",
+    ),
+];
 const TEXT_MACROS: &str = "stringify concat include_str include_bytes env option_env \
     compile_error cfg file line column module_path";
 const EXPR_MACROS: &str = "assert assert_eq assert_ne debug_assert debug_assert_eq \
-    debug_assert_ne format write writeln panic unreachable unimplemented todo println eprintln \
-    print eprint vec ready std::task::ready pin std::pin::pin tokio::pin tokio::join join \
+    debug_assert_ne format format_args write writeln panic unreachable unimplemented todo println \
+    eprintln print eprint vec ready std::task::ready pin std::pin::pin tokio::pin tokio::join join \
     tokio::try_join is_x86_feature_detected std::is_x86_feature_detected \
     std::arch::is_aarch64_feature_detected";
 const TRACING_MACROS: &str = "tracing::trace tracing::debug tracing::info tracing::warn \
     tracing::error tracing::enabled tracing::span tracing::trace_span tracing::debug_span \
     tracing::info_span tracing::warn_span tracing::error_span trace debug info warn error";
 const GLOBAL_ALLOW_MACROS: &str = "concord_common::stream_policy stream_policy \
-    concord_proto::with_methods format_description time::macros::format_description";
+    crate::stream_policy concord_proto::with_methods format_description \
+    time::macros::format_description offset_of std::mem::offset_of windows_sys::s windows_sys::w \
+    serde::forward_to_deserialize_any";
 const CONVERT: &str = "crates/api/src/convert.rs";
 const PROJECTION_MODULES: [&str; 2] = ["capture", "module"];
 const BAD_RENAMES: &str = "std core tokio spawn spawn_local Handle JoinSet TokioExecutor";
-/// Explicit per-file allowlist (under `crates/`) for local non-spawning declarative macros.
+/// Local declarative macros that spawn nothing, by the file or `/`-ended directory (under `crates/`) that uses them.
+/// Nothing inside one is looked at, so a task added there goes unreported.
 const FILE_ALLOW_MACROS: &str = "\
+common/src/stream.rs:macro_rules
+common/src/task.rs:pin_project_lite::pin_project pin_project
+config/src/report/cause.rs:macro_rules causes
+ipc/src/frame.rs:macro_rules delegate
+proto/src/:macro_rules dto with_methods crate::with_methods
+rpc/src/dispatch.rs:macro_rules
+tailscale/src/wire/keys.rs:macro_rules public_keys
 tun/src/device/queued.rs:macro_rules queued_device
 tun/src/device/android.rs:queued_device
 tun/src/device/linux.rs:queued_device
@@ -65,44 +120,42 @@ macro_rules! visit_live {
         fn $method(&mut self, node: &'ast syn::$ty) {
             use syn::$ty::*;
             let attrs = match node { $($var(x) => x.attrs.as_slice(),)+ _ => &[] };
-            if !test_only(attrs, TestCfg::TestOnly) { visit::$method(self, node); }
+            if !test_only(attrs) { visit::$method(self, node); }
         }
     )+};
 }
 
-pub(crate) fn check(root: &Path) -> Result<(), String> {
-    let mut entries = Vec::new();
-    for (crates, enforce) in [(ENFORCED, true), (DEFERRED, false)] {
-        for krate in crates.split_ascii_whitespace() {
-            let mut files = Vec::new();
-            rust_files(&root.join("crates").join(krate).join("src"), &mut files)?;
-            entries.extend(files.into_iter().map(|f| (f, enforce)));
-        }
-    }
-    entries.sort_by(|a, b| a.0.cmp(&b.0));
-    let (mut parsed, mut test_dirs) = (Vec::new(), BTreeSet::new());
-    for (file, enforce) in entries {
-        let rel = file.strip_prefix(root).unwrap_or(&file);
-        let name = rel.to_string_lossy().replace('\\', "/");
-        let src = std::fs::read_to_string(&file).map_err(|e| format!("{}: {e}", file.display()))?;
-        let syntax = syn::parse_file(&src).map_err(|e| format!("{name}: {e}"))?;
-        test_dirs.extend(test_modules(&file, &syntax));
-        parsed.push((file, name, syntax, enforce));
-    }
-    let live = |file: &Path, name: &str| {
-        !is_test_file(name) && !test_dirs.iter().any(|d| file.starts_with(d))
-    };
-    let callers = parsed
+fn check(root: &Path, exempt: &[(&str, &str, &str)]) -> Result<(), String> {
+    let mut files = sources::live(root, &["crates"])?;
+    files.retain(|file| file.name.split('/').nth(2) == Some("src"));
+    let callers = files
         .iter_mut()
-        .find(|(f, n, _, _)| n == CONVERT && live(f, n))
-        .map(|(_, _, syntax, _)| projection_callers(syntax))
+        .find(|file| file.name == CONVERT)
+        .map(|file| projection_callers(&mut file.syntax))
         .transpose()?;
+    let mut unused = exempt.to_vec();
     let mut problems = Vec::new();
-    for (file, name, syntax, enforce) in parsed {
-        let projections = callers.as_ref().is_some_and(|files| files.contains(&name));
-        if projections || live(&file, &name) {
-            problems.extend(unowned(&name, &syntax, enforce, projections));
+    for Parsed { name, syntax, .. } in files {
+        let krate = name.split('/').nth(1).unwrap_or_default();
+        if has_word(SKIPPED, krate) {
+            continue;
         }
+        let blocking = !has_word(BLOCKING_UNCHECKED, krate);
+        let projections = callers.as_ref().is_some_and(|files| files.contains(&name));
+        for (line, what) in unowned(&name, &syntax, blocking, projections) {
+            let entry = unused.iter().position(|(file, exempt, _)| {
+                name.strip_prefix("crates/") == Some(file) && what == *exempt
+            });
+            match entry {
+                Some(entry) => drop(unused.remove(entry)),
+                None => problems.push(format!(
+                    "{name}:{line}: `{what}` starts a task nothing owns; spawn it through `Tasks`"
+                )),
+            }
+        }
+    }
+    for (file, what, _) in unused {
+        problems.push(format!("crates/{file}: `{what}` is exempt but not there"));
     }
     if problems.is_empty() {
         Ok(())
@@ -111,71 +164,33 @@ pub(crate) fn check(root: &Path) -> Result<(), String> {
     }
 }
 
-fn test_modules(file: &Path, syntax: &syn::File) -> Vec<PathBuf> {
-    let Some(dir) = file.parent() else {
-        return Vec::new();
-    };
-    let own = match file.file_stem().and_then(|s| s.to_str()) {
-        Some("mod" | "lib" | "main") | None => dir.to_path_buf(),
-        Some(stem) => dir.join(stem),
-    };
-    let mut found = Vec::new();
-    for item in &syntax.items {
-        let syn::Item::Mod(m) = item else { continue };
-        if m.content.is_some() || !test_only(&m.attrs, TestCfg::TestOnly) {
-            continue;
-        }
-        let path = m.attrs.iter().find_map(|a| match &a.meta {
-            syn::Meta::NameValue(p) if p.path.is_ident("path") => match &p.value {
-                syn::Expr::Lit(syn::ExprLit {
-                    lit: syn::Lit::Str(s),
-                    ..
-                }) => Some(dir.join(s.value())),
-                _ => None,
-            },
-            _ => None,
-        });
-        match path {
-            Some(p) => found.push(p),
-            None => {
-                let n = m.ident.to_string();
-                found.extend([own.join(format!("{n}.rs")), own.join(n)]);
-            }
-        }
-    }
-    found
-}
-
 fn projection_module(id: &syn::Ident) -> Option<&'static str> {
     let name = id.unraw();
     PROJECTION_MODULES.into_iter().find(|s| name == *s)
 }
 
 fn projection_callers(parent: &mut syn::File) -> Result<[String; 2], String> {
-    let mut macros = BTreeSet::from(["project_struct", "project_enum"]);
+    let mut defined = false;
     let mut modules = BTreeSet::from(PROJECTION_MODULES);
     for item in std::mem::take(&mut parent.items) {
         if let syn::Item::Macro(m) = &item
             && m.mac.path.is_ident("macro_rules")
             && let Some(id) = &m.ident
-            && !test_only(&m.attrs, TestCfg::TestOnly)
+            && !test_only(&m.attrs)
         {
-            if !m.attrs.is_empty() || !macros.remove(id.to_string().as_str()) {
+            if !m.attrs.is_empty() || defined || id != "project_struct" {
                 return Err(format!("{CONVERT}: unexpected macro_rules! {id}"));
             }
+            defined = true;
             continue;
         }
         if let syn::Item::Mod(m) = &item
             && let Some(name) = projection_module(&m.ident)
-            && !test_only(&m.attrs, TestCfg::TestOnly)
+            && !test_only(&m.attrs)
         {
-            if !macros.is_empty()
-                || m.content.is_some()
-                || !m.attrs.is_empty()
-                || !modules.remove(name)
-            {
+            if !defined || m.content.is_some() || !m.attrs.is_empty() || !modules.remove(name) {
                 return Err(format!(
-                    "{CONVERT}: expected one external mod {} after both macros",
+                    "{CONVERT}: expected one external mod {} after project_struct!",
                     m.ident
                 ));
             }
@@ -183,31 +198,34 @@ fn projection_callers(parent: &mut syn::File) -> Result<[String; 2], String> {
         }
         parent.items.push(item);
     }
-    if !macros.is_empty() || !modules.is_empty() {
+    if !defined || !modules.is_empty() {
         return Err(format!(
-            "{CONVERT}: missing top-level macros {macros:?} or modules {modules:?}"
+            "{CONVERT}: missing top-level macro project_struct! or modules {modules:?}"
         ));
     }
     Ok(PROJECTION_MODULES.map(|name| format!("crates/api/src/convert/{name}.rs")))
 }
 
-fn unowned(file: &str, syntax: &syn::File, enforce: bool, projections: bool) -> Vec<String> {
+fn unowned(
+    file: &str,
+    syntax: &syn::File,
+    blocking: bool,
+    projections: bool,
+) -> Vec<(usize, String)> {
     let mut f = Unowned {
         file,
-        enforce,
+        blocking,
         projections,
         ..Default::default()
     };
     f.visit_file(syntax);
-    let msg =
-        |(l, c)| format!("{file}:{l}: `{c}` starts a task nothing owns; spawn it through `Tasks`");
-    f.found.into_iter().map(msg).collect()
+    f.found
 }
 
 #[derive(Default)]
 struct Unowned<'a> {
     file: &'a str,
-    enforce: bool,
+    blocking: bool,
     projections: bool,
     shadowed: BTreeSet<String>,
     found: Vec<(usize, String)>,
@@ -222,13 +240,13 @@ impl Unowned<'_> {
         let prev = self.shadowed.clone();
         for item in items {
             if let syn::Item::Macro(m) = item
-                && !test_only(&m.attrs, TestCfg::TestOnly)
+                && !test_only(&m.attrs)
                 && m.mac.path.is_ident("macro_rules")
             {
                 self.shadowed
                     .extend(m.ident.iter().map(ToString::to_string));
             } else if let syn::Item::Use(u) = item
-                && !test_only(&u.attrs, TestCfg::TestOnly)
+                && !test_only(&u.attrs)
             {
                 walk_use(&u.tree, &mut Vec::new(), &mut |_, a, _, _, _| {
                     self.shadowed.extend(a)
@@ -241,7 +259,7 @@ impl Unowned<'_> {
 
     fn check_path(&mut self, path: &syn::Path) {
         let names = path_names(path);
-        if unowned_names(&names, self.enforce) {
+        if unowned_names(&names, self.blocking) {
             self.found.push((line_of(path), names.join("::")));
         }
     }
@@ -255,9 +273,9 @@ impl Unowned<'_> {
                 has_word(BAD_RENAMES, x)
                     || has_word(GLOBAL_ALLOW_MACROS, x)
                     || has_word(TEXT_MACROS, x)
-                    || (self.enforce && x == "spawn_blocking")
+                    || (self.blocking && x == "spawn_blocking")
             });
-        if tokio_mod || (glob && is_tokio) || unowned_names(n, self.enforce) || bad_ren {
+        if tokio_mod || (glob && is_tokio) || unowned_names(n, self.blocking) || bad_ren {
             let j = n.join("::");
             let s = match (glob, ren, a) {
                 (true, _, _) => format!("use {j}::*"),
@@ -269,14 +287,14 @@ impl Unowned<'_> {
     }
 }
 
-fn unowned_names(names: &[String], enforce: bool) -> bool {
+fn unowned_names(names: &[String], blocking: bool) -> bool {
     let tail: Vec<&str> = names.iter().rev().take(2).map(String::as_str).collect();
     let from_tokio = names.first().is_some_and(|first| first == "tokio");
     let task_scope =
         names.len() == 1 || (from_tokio && names.len() == 2) || tail.get(1) == Some(&"task");
     let spawns = task_scope
         && (matches!(tail.as_slice(), ["spawn" | "spawn_local", ..])
-            || (enforce && matches!(tail.as_slice(), ["spawn_blocking", ..])));
+            || (blocking && matches!(tail.as_slice(), ["spawn_blocking", ..])));
     let handle = matches!(tail.as_slice(), ["current" | "try_current", "Handle"])
         || (from_tokio && matches!(tail.as_slice(), ["Handle"] | ["Handle", "runtime"]));
     spawns || handle || names.iter().any(|n| n == "JoinSet" || n == "TokioExecutor")
@@ -319,7 +337,7 @@ fn walk_use(
     }
 }
 
-fn parse_projection(i: ParseStream<'_>, variants: bool) -> syn::Result<Vec<syn::Expr>> {
+fn parse_projection(i: ParseStream<'_>) -> syn::Result<Vec<syn::Expr>> {
     i.parse::<syn::Visibility>()?;
     i.parse::<Token![fn]>()?;
     i.parse::<syn::Ident>()?;
@@ -327,19 +345,7 @@ fn parse_projection(i: ParseStream<'_>, variants: bool) -> syn::Result<Vec<syn::
     syn::parenthesized!(from in i);
     from.parse::<syn::Ident>()?;
     i.parse::<Token![->]>()?;
-    if !variants {
-        return Ok(vec![syn::Expr::Struct(i.parse()?)]);
-    }
-    i.parse::<syn::Ident>()?;
-    if i.peek(Token![,]) {
-        i.parse::<Token![,]>()?;
-        i.parse::<Token![fn]>()?;
-        i.parse::<syn::Ident>()?;
-    }
-    let body;
-    braced!(body in i);
-    body.parse_terminated(|item| item.parse::<syn::Ident>(), Token![,])?;
-    Ok(Vec::new())
+    Ok(vec![syn::Expr::Struct(i.parse()?)])
 }
 
 fn parse_select_exprs(i: ParseStream<'_>) -> syn::Result<Vec<syn::Expr>> {
@@ -469,7 +475,7 @@ impl<'ast> Visit<'ast> for Unowned<'_> {
     }
 
     fn visit_arm(&mut self, arm: &'ast syn::Arm) {
-        if !test_only(&arm.attrs, TestCfg::TestOnly) {
+        if !test_only(&arm.attrs) {
             visit::visit_arm(self, arm);
         }
     }
@@ -488,8 +494,9 @@ impl<'ast> Visit<'ast> for Unowned<'_> {
         let path = segs.join("::");
         let rel = self.file.strip_prefix("crates/").unwrap_or(self.file);
         let file_ok = |l: &str| {
-            l.split_once(':')
-                .is_some_and(|(f, w)| f == rel && has_word(w, &path))
+            l.split_once(':').is_some_and(|(f, w)| {
+                (f == rel || f.ends_with('/') && rel.starts_with(f)) && has_word(w, &path)
+            })
         };
         if is_text || has_word(GLOBAL_ALLOW_MACROS, &path) || FILE_ALLOW_MACROS.lines().any(file_ok)
         {
@@ -498,10 +505,8 @@ impl<'ast> Visit<'ast> for Unowned<'_> {
         let line = line_of(&mac.path);
         let tokens = mac.tokens.clone();
         let parsed = match path.as_str() {
-            "project_struct" | "project_enum"
-                if self.projections && !self.shadowed.contains(&path) =>
-            {
-                (|i: ParseStream<'_>| parse_projection(i, path == "project_enum")).parse2(tokens)
+            "project_struct" if self.projections && !self.shadowed.contains(&path) => {
+                parse_projection.parse2(tokens)
             }
             "tokio::select" | "select" => parse_select_exprs.parse2(tokens),
             "matches" | "std::matches" | "core::matches" => parse_matches_exprs.parse2(tokens),
@@ -538,6 +543,8 @@ impl<'ast> Visit<'ast> for Unowned<'_> {
 
 #[cfg(test)]
 mod tests {
+    use std::path::PathBuf;
+
     use super::*;
 
     struct TempRoot(PathBuf);
@@ -551,12 +558,7 @@ mod tests {
                 std::process::id()
             ));
             let _ = std::fs::remove_dir_all(&dir);
-            for krate in ENFORCED
-                .split_ascii_whitespace()
-                .chain(DEFERRED.split_ascii_whitespace())
-            {
-                std::fs::create_dir_all(dir.join("crates").join(krate).join("src")).unwrap();
-            }
+            std::fs::create_dir_all(dir.join("crates")).unwrap();
             Self(dir)
         }
 
@@ -578,9 +580,29 @@ mod tests {
     #[test]
     fn the_owned_crates_spawn_only_through_tasks() {
         let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
-        if let Err(problems) = check(&root) {
+        if let Err(problems) = check(&root, EXEMPT) {
             panic!("{problems}");
         }
+    }
+
+    #[test]
+    fn every_crate_is_checked_and_an_exemption_covers_one_place() {
+        let root = TempRoot::new("exempt");
+        let spawns = "fn a() { tokio::spawn(async {}); }";
+        root.write("crates/unheard-of/src/lib.rs", spawns);
+        root.write("crates/test-support/src/lib.rs", spawns);
+        let named = ("unheard-of/src/lib.rs", "tokio::spawn", "");
+        assert!(check(&root.0, &[named]).is_ok());
+        let unowned = check(&root.0, &[]).unwrap_err();
+        assert!(
+            unowned.starts_with("crates/unheard-of/src/lib.rs:1: `tokio::spawn`"),
+            "{unowned}"
+        );
+        let stale = check(&root.0, &[named, named]).unwrap_err();
+        assert_eq!(
+            stale,
+            "crates/unheard-of/src/lib.rs: `tokio::spawn` is exempt but not there"
+        );
     }
 
     #[test]
@@ -606,9 +628,16 @@ mod tests {
             false,
         );
         assert_eq!(found.len(), 2, "{found:?}");
-        assert!(found[0].starts_with("crates/engine/src/a.rs:2: `tokio::spawn`"));
-        assert!(
-            found[1].starts_with("crates/engine/src/a.rs:3: `tokio::runtime::Handle::try_current`")
+        let named: Vec<_> = found
+            .iter()
+            .map(|(line, what)| (*line, what.as_str()))
+            .collect();
+        assert_eq!(
+            named,
+            [
+                (2, "tokio::spawn"),
+                (3, "tokio::runtime::Handle::try_current")
+            ]
         );
 
         let blocking = unowned(
@@ -618,7 +647,7 @@ mod tests {
             false,
         );
         assert_eq!(blocking.len(), 3, "{blocking:?}");
-        assert!(blocking[2].starts_with("crates/mitm/src/a.rs:5: `tokio::task::spawn_blocking`"));
+        assert_eq!(blocking[2], (5, "tokio::task::spawn_blocking".into()));
     }
 
     #[test]
@@ -642,22 +671,22 @@ fn a(handle: tokio::runtime::Handle) {
             true,
             false,
         );
-        let lines: Vec<&str> = found
+        let lines: Vec<(usize, &str)> = found
             .iter()
-            .map(|problem| problem.split(" starts").next().unwrap())
+            .map(|(line, what)| (*line, what.as_str()))
             .collect();
         assert_eq!(
             lines,
             [
-                "crates/proxy/src/a.rs:1: `use tokio::task`",
-                "crates/proxy/src/a.rs:2: `use tokio::task::spawn as go`",
-                "crates/proxy/src/a.rs:3: `use tokio::runtime::Handle`",
-                "crates/proxy/src/a.rs:4: `use hyper_util::rt::TokioExecutor`",
-                "crates/proxy/src/a.rs:5: `tokio::runtime::Handle`",
-                "crates/proxy/src/a.rs:6: `task::spawn`",
-                "crates/proxy/src/a.rs:7: `tokio::task::JoinSet::new`",
-                "crates/proxy/src/a.rs:8: `TokioExecutor::new`",
-                "crates/proxy/src/a.rs:9: `task::spawn_blocking`",
+                (1, "use tokio::task"),
+                (2, "use tokio::task::spawn as go"),
+                (3, "use tokio::runtime::Handle"),
+                (4, "use hyper_util::rt::TokioExecutor"),
+                (5, "tokio::runtime::Handle"),
+                (6, "task::spawn"),
+                (7, "tokio::task::JoinSet::new"),
+                (8, "TokioExecutor::new"),
+                (9, "task::spawn_blocking"),
             ]
         );
     }
@@ -730,7 +759,8 @@ impl S {
 }
 ",
         );
-        let err = check(&root.0).expect_err("real check() must fail closed on mitm violations");
+        let err =
+            check(&root.0, &[]).expect_err("real check() must fail closed on mitm violations");
         let lines: Vec<&str> = err
             .lines()
             .map(|line| line.split(" starts").next().unwrap())
@@ -756,26 +786,6 @@ impl S {
     }
 
     #[test]
-    fn a_module_declared_for_tests_is_skipped_with_its_children() {
-        let syntax = syn::parse_file(
-            "#[cfg(test)]\nmod serve;\n#[cfg(test)]\n#[path = \"x_tests.rs\"]\nmod x;\n#[cfg(any(test, feature = \"f\"))]\nmod prod_too;\nmod live;\n",
-        )
-        .unwrap();
-        assert_eq!(
-            test_modules(Path::new("src/stack.rs"), &syntax),
-            [
-                PathBuf::from("src/stack/serve.rs"),
-                PathBuf::from("src/stack/serve"),
-                PathBuf::from("src/x_tests.rs"),
-            ]
-        );
-        assert_eq!(
-            test_modules(Path::new("src/lib.rs"), &syntax)[0],
-            PathBuf::from("src/serve.rs")
-        );
-    }
-
-    #[test]
     fn renaming_into_allowlisted_or_text_macro_name_is_rejected() {
         let source = "\
 use some_crate::spawner as stream_policy;
@@ -793,23 +803,22 @@ fn f() {
             true,
             false,
         );
-        let lines: Vec<&str> = found
+        let lines: Vec<(usize, &str)> = found
             .iter()
-            .map(|problem| problem.split(" starts").next().unwrap())
+            .map(|(line, what)| (*line, what.as_str()))
             .collect();
         assert_eq!(
             lines,
             [
-                "crates/mitm/src/a.rs:1: `use some_crate::spawner as stream_policy`",
-                "crates/mitm/src/a.rs:2: `use some_crate::spawner as format_description`",
-                "crates/mitm/src/a.rs:3: `use some_crate::spawner as stringify`",
-                "crates/mitm/src/a.rs:7: `macro `stringify!``",
+                (1, "use some_crate::spawner as stream_policy"),
+                (2, "use some_crate::spawner as format_description"),
+                (3, "use some_crate::spawner as stringify"),
+                (7, "macro `stringify!`"),
             ]
         );
     }
 
-    const PROJECTIONS: &str = "macro_rules! project_struct { ($($t:tt)*) => {} }
-                               macro_rules! project_enum { ($($t:tt)*) => {} }";
+    const PROJECTION: &str = "macro_rules! project_struct { ($($t:tt)*) => {} }";
     const CALLERS: &str = "mod capture; mod module;";
 
     fn projection_root() -> TempRoot {
@@ -817,8 +826,7 @@ fn f() {
         for name in ["capture", "module"] {
             root.write(
                 &format!("crates/api/src/convert/{name}.rs"),
-                "project_struct! { fn row(Entry) -> Row { id } }
-                 project_enum! { fn kind(Kind) -> Tag { A, B } }",
+                "project_struct! { fn row(Entry) -> Row { id } }",
             );
         }
         root
@@ -829,9 +837,9 @@ fn f() {
         let root = projection_root();
         root.write(
             CONVERT,
-            &format!("{PROJECTIONS} {CALLERS} #[cfg(any())] mod capture;"),
+            &format!("{PROJECTION} {CALLERS} #[cfg(any())] mod capture;"),
         );
-        let error = check(&root.0).expect_err("attributed duplicate capture");
+        let error = check(&root.0, &[]).expect_err("attributed duplicate capture");
         assert!(
             error.contains("convert.rs") && error.contains("capture"),
             "{error}"
@@ -842,8 +850,8 @@ fn f() {
     fn projection_declarations_require_capture_even_without_calls() {
         let root = projection_root();
         root.write("crates/api/src/convert/capture.rs", "");
-        root.write(CONVERT, &format!("{PROJECTIONS} mod module;"));
-        let error = check(&root.0).expect_err("missing capture with empty child");
+        root.write(CONVERT, &format!("{PROJECTION} mod module;"));
+        let error = check(&root.0, &[]).expect_err("missing capture with empty child");
         assert!(
             error.contains("convert.rs") && error.contains("capture"),
             "{error}"
@@ -855,19 +863,16 @@ fn f() {
         let root = TempRoot::new("parent");
         for (name, other) in [("module", "capture"), ("capture", "module")] {
             for body in [
-                format!("{PROJECTIONS} mod {other};"),
-                format!("{PROJECTIONS} {CALLERS} mod {name};"),
-                format!("{PROJECTIONS} {CALLERS} #[cfg(any())] mod r#{name};"),
-                format!("{PROJECTIONS} mod {other}; mod {name} {{}}"),
-                format!("{PROJECTIONS} mod {other}; #[path = \"x.rs\"] mod {name};"),
-                format!("{PROJECTIONS} {CALLERS} mod inner {{ mod {name}; }}"),
-                format!("mod {name}; {PROJECTIONS} mod {other};"),
-                format!(
-                    "macro_rules! project_enum {{}} mod {name}; macro_rules! project_struct {{}} mod {other};"
-                ),
+                format!("{PROJECTION} mod {other};"),
+                format!("{PROJECTION} {CALLERS} mod {name};"),
+                format!("{PROJECTION} {CALLERS} #[cfg(any())] mod r#{name};"),
+                format!("{PROJECTION} mod {other}; mod {name} {{}}"),
+                format!("{PROJECTION} mod {other}; #[path = \"x.rs\"] mod {name};"),
+                format!("{PROJECTION} {CALLERS} mod inner {{ mod {name}; }}"),
+                format!("mod {name}; {PROJECTION} mod {other};"),
             ] {
                 root.write(CONVERT, &body);
-                let error = check(&root.0).expect_err(&body);
+                let error = check(&root.0, &[]).expect_err(&body);
                 assert!(error.contains(CONVERT) && error.contains(name), "{error}");
             }
         }
@@ -878,41 +883,37 @@ fn f() {
         let root = projection_root();
         root.write(
             CONVERT,
-            "macro_rules! project_enum {} macro_rules! project_struct {}
+            "macro_rules! project_struct {}
             #[cfg(test)] mod capture;
-            #[cfg(test)] macro_rules! project_enum {}
+            #[cfg(test)] macro_rules! project_struct {}
             mod module; mod capture;",
         );
-        check(&root.0).unwrap();
+        check(&root.0, &[]).unwrap();
         root.write(
             "crates/api/src/convert/capture.rs",
             "fn f() { tokio::spawn(async {}); }",
         );
-        assert!(check(&root.0).unwrap_err().contains("tokio::spawn"));
+        assert!(check(&root.0, &[]).unwrap_err().contains("tokio::spawn"));
     }
 
     #[test]
     fn projection_bindings_reject_parent_redefinitions() {
         let root = projection_root();
-        root.write(CONVERT, &format!("{PROJECTIONS} {CALLERS}"));
-        check(&root.0).unwrap();
-        for name in ["project_struct", "project_enum"] {
-            let second = format!(
-                "macro_rules! {name} {{ ($($t:tt)*) => {{ fn leak() {{ tokio::spawn(async {{}}); }} }} }}"
+        root.write(CONVERT, &format!("{PROJECTION} {CALLERS}"));
+        check(&root.0, &[]).unwrap();
+        let second = "macro_rules! project_struct { ($($t:tt)*) => { fn leak() { tokio::spawn(async {}); } } }";
+        for body in [
+            format!("{PROJECTION} {second} {CALLERS}"),
+            format!("{PROJECTION} mod capture; {second} mod module;"),
+            format!("{PROJECTION} mod inner {{ {second} }} {CALLERS}"),
+            format!("{PROJECTION} fn f() {{ {second} }} {CALLERS}"),
+        ] {
+            root.write(CONVERT, &body);
+            let err = check(&root.0, &[]).expect_err(&body);
+            assert!(
+                err.contains(CONVERT) && err.contains("macro_rules!"),
+                "{err}"
             );
-            for body in [
-                format!("{PROJECTIONS} {second} {CALLERS}"),
-                format!("{PROJECTIONS} mod capture; {second} mod module;"),
-                format!("{PROJECTIONS} mod inner {{ {second} }} {CALLERS}"),
-                format!("{PROJECTIONS} fn f() {{ {second} }} {CALLERS}"),
-            ] {
-                root.write(CONVERT, &body);
-                let err = check(&root.0).expect_err(&body);
-                assert!(
-                    err.contains(CONVERT) && err.contains("macro_rules!"),
-                    "{err}"
-                );
-            }
         }
     }
 
@@ -920,39 +921,36 @@ fn f() {
     fn projection_bindings_require_parent_definitions_before_both_modules() {
         let root = projection_root();
         for body in [
-            format!("mod inner {{ {PROJECTIONS} }} {CALLERS}"),
-            format!("macro_rules! project_struct {{}} {CALLERS}"),
-            format!("macro_rules! project_enum {{}} {CALLERS}"),
-            format!("mod capture; {PROJECTIONS} mod module;"),
-            format!("mod module; {PROJECTIONS} mod capture;"),
+            format!("mod inner {{ {PROJECTION} }} {CALLERS}"),
+            CALLERS.to_string(),
+            format!("mod capture; {PROJECTION} mod module;"),
+            format!("mod module; {PROJECTION} mod capture;"),
         ] {
             root.write(CONVERT, &body);
-            check(&root.0).expect_err(&body);
+            check(&root.0, &[]).expect_err(&body);
         }
     }
 
     #[test]
     fn projections_check_nested_fields_and_only_the_known_syntax_and_paths() {
         let root = projection_root();
-        root.write(CONVERT, &format!("{PROJECTIONS} {CALLERS}"));
+        root.write(CONVERT, &format!("{PROJECTION} {CALLERS}"));
         root.write(
             "crates/api/src/convert/capture.rs",
             r#"
 project_struct! { fn row(Entry) -> Row { id, value: Some(tokio::spawn(async {})) } }
 project_struct! { fn row(Entry) -> Row { value: unknown!() } }
 project_struct! { fn row(Entry) -> Row { value: } }
-project_enum! { fn kind(Kind) -> Tag { A, tokio::spawn(async {}) } }
 "#,
         );
-        let err = check(&root.0).unwrap_err();
+        let err = check(&root.0, &[]).unwrap_err();
         let found: Vec<_> = err.lines().collect();
-        assert_eq!(found.len(), 4, "{found:?}");
-        for (problem, expected) in found.iter().zip([
-            "tokio::spawn",
-            "unknown!",
-            "unparsed `project_struct!`",
-            "unparsed `project_enum!`",
-        ]) {
+        assert_eq!(found.len(), 3, "{found:?}");
+        for (problem, expected) in
+            found
+                .iter()
+                .zip(["tokio::spawn", "unknown!", "unparsed `project_struct!`"])
+        {
             assert!(problem.contains(expected), "{problem}");
         }
         root.write(
@@ -960,7 +958,7 @@ project_enum! { fn kind(Kind) -> Tag { A, tokio::spawn(async {}) } }
             "project_struct! { fn row(Entry) -> Row { id } }",
         );
         assert!(
-            check(&root.0)
+            check(&root.0, &[])
                 .unwrap_err()
                 .contains("other.rs:1: `macro `project_struct!`")
         );

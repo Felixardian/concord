@@ -2,7 +2,8 @@
 
 use super::*;
 
-const JOINED: &str = "mesh:\n  tailscale:\n    enable: true\n    ephemeral: true\n";
+const JOINED: &str = "mesh:\n  tailscale:\n    enable: true\n    ephemeral: true\n    \
+                      control-url: http://127.0.0.1:9\n";
 
 fn listing(port: u16) -> String {
     format!("{JOINED}    inbound: {{tcp: [{port}]}}\n")

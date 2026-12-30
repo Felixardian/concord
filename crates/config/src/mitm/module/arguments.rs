@@ -10,8 +10,9 @@ use serde::Serialize;
 use serde_json::Value;
 
 use super::rule::Refusal;
-use super::source::{split_commas, unquote};
+use super::source::split_commas;
 use super::{IgnoreReason, ModuleLimit, Unreadable};
+use crate::mitm::text::unquote;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 #[serde(tag = "type", rename_all = "camelCase")]

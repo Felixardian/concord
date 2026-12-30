@@ -1,18 +1,19 @@
 use std::time::Duration;
 
-use super::tests::{A, B, base, cands, names, settings};
+use super::tests::{A, B, SALT, base, cands, dial_failed, held, key, names, settings, tcp};
 use super::*;
 
 fn state_with(tolerance_ms: u16) -> Arc<SmartState> {
-    SmartState::new(Settings {
+    let settings = Settings {
         tolerance_ms,
         ..settings()
-    })
+    };
+    SmartState::new(settings, SALT)
 }
 
 fn fail(state: &SmartState, now: Stamp, node: &str, times: usize, elapsed: Duration) {
     for _ in 0..times {
-        state.dial_failed(now, node, None, FailKind::Timeout, elapsed, true);
+        dial_failed(state, now, node, None, FailKind::Timeout, elapsed, true);
     }
 }
 
@@ -65,7 +66,7 @@ fn a_kept_member_returns_once_its_penalty_is_back_within_tolerance() {
     let t0 = base();
     let cands = cands(&names(&["a", "b"]), &[100, 120]);
     ok_round(&state, t0, &["a", "b"]);
-    assert_eq!(state.pick(t0, None, &cands.view(), None, true).0, A);
+    assert_eq!(state.pick(t0, tcp(None), &cands.view(), None, true).0, A);
     fail(&state, t0, "a", 3, Duration::from_secs(1));
     assert_eq!(state.default_index(t0, &cands.view()), B);
     let due = state.next_change(t0, &cands.view(), None);
@@ -80,7 +81,7 @@ fn a_kept_member_gives_way_once_another_decays_beyond_tolerance_below_it() {
     let cands = cands(&names(&["a", "b"]), &[100, 40]);
     ok_round(&state, t0, &["a", "b"]);
     fail(&state, t0, "b", 3, Duration::from_secs(1));
-    assert_eq!(state.pick(t0, None, &cands.view(), None, true).0, A);
+    assert_eq!(state.pick(t0, tcp(None), &cands.view(), None, true).0, A);
     let due = state.next_change(t0, &cands.view(), None);
     close(due, decay_to(3.0, 1000.0, 1.0, 10.0));
     assert_eq!(around(&state, t0, due.unwrap(), &cands), (A, B));
@@ -138,7 +139,8 @@ fn evidence_asks_for_a_refresh_only_when_it_can_move_a_score() {
         state.probe_round(t0, &results).refresh
     };
     assert!(!round(&["a", "b"]));
-    let failed = state.dial_failed(
+    let failed = dial_failed(
+        &state,
         t0,
         "a",
         None,
@@ -148,7 +150,10 @@ fn evidence_asks_for_a_refresh_only_when_it_can_move_a_score() {
     );
     assert!(failed.refresh);
     assert!(!round(&["b"]));
-    let flow = |node: &str| state.flow(Arc::from(node), Arc::from("x.org"), false);
+    let flow = |node: &str| {
+        let node = held(&state, node);
+        state.flow(node, key("x.org"), Network::Tcp, false)
+    };
     let (on_a, on_b) = (flow("a"), flow("b"));
     assert_eq!(
         on_b.on_download().map(|actions| actions.refresh),

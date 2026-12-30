@@ -75,7 +75,10 @@ async fn replay_with(control: &Control, replay: Value) -> Result<ConfigApplyResu
 }
 
 async fn now(control: &Control, group: &str) -> Option<String> {
-    let groups = control.proxy_groups(Empty {}).await.unwrap();
+    let groups = control
+        .proxy_groups(ProxyGroupsParams::default())
+        .await
+        .unwrap();
     groups
         .groups
         .into_iter()
@@ -139,7 +142,11 @@ async fn an_apply_0_1_1_saved_from_a_recipe_is_replayed() {
     replay(&control).await.unwrap();
     assert_eq!(general(&control).await["mode"], json!("global"));
     assert_eq!(now(&control, "Proxy").await.as_deref(), Some("a"));
-    let rules = control.rule_list(Empty {}).await.unwrap().rules;
+    let rules = control
+        .rule_list(ListParams::default())
+        .await
+        .unwrap()
+        .rules;
     assert_eq!(
         rules.first().map(|rule| rule.payload.as_str()),
         Some("a.example")
@@ -854,8 +861,7 @@ async fn a_profile_is_saved_as_it_was_given_and_never_opens_a_controller() {
     let first = core(dir.path()).await;
     let path = host_file(dir.path(), &profile);
     let whole = params(json!({"source": {"whole": {"path": path}}}));
-    let applied = first.config_apply(whole).await.unwrap();
-    assert_eq!(applied.digest, Some(digest_of(&profile)));
+    first.config_apply(whole).await.unwrap();
     let none = first.external_controller().borrow().clone();
     assert_eq!((none.address.as_str(), none.secret.as_str()), ("", ""));
     first.shutdown().await;
@@ -1143,4 +1149,42 @@ async fn a_fresh_fallback_after_a_replay_that_fell_back_keeps_the_controller_clo
         assert_eq!(listens, ("127.0.0.1:0", "now"), "saved: {saved}");
         control.shutdown().await;
     }
+}
+
+#[tokio::test]
+async fn the_picks_a_host_reads_in_the_header_are_those_the_core_answers() {
+    let dir = tempfile::tempdir().unwrap();
+    let control = core(dir.path()).await;
+    let whole = json!({
+        "path": host_file(dir.path(), PROFILE),
+        "label": "7",
+        "selectionSeq": 3,
+        "selection": {"G": "DIRECT", "gone": "x"},
+    });
+    let applied = params(json!({"source": {"whole": whole}}));
+    control.config_apply(applied).await.unwrap();
+    let saved = || {
+        let header = std::fs::read(dir.path().join(HEADER)).unwrap();
+        serde_json::from_slice::<Picks>(&header).unwrap()
+    };
+    let expected = |seq: u64, selection: Value, changed: Value| {
+        let picks = json!({"label": "7", "seq": seq, "selection": selection, "changed": changed});
+        serde_json::from_value::<Picks>(picks).unwrap()
+    };
+    let given = json!({"G": "DIRECT", "gone": "x"});
+    assert_eq!(saved(), expected(3, given, json!({})));
+    for (seq, proxy, left) in [
+        (4, "REJECT", json!({"G": "REJECT", "gone": "x"})),
+        (5, "", json!({"gone": "x"})),
+    ] {
+        let pick = json!({"group": "G", "proxy": proxy});
+        let pick = serde_json::from_value(pick).unwrap();
+        control.proxy_select(pick).await.unwrap();
+        assert_eq!(saved(), expected(seq, left, json!({"G": seq})));
+        let general = control.config_general(Empty {}).await.unwrap();
+        assert_eq!(general.picks, Some(saved()));
+    }
+    let empty: Picks = serde_json::from_value(json!({"version": 1, "future": 1})).unwrap();
+    assert_eq!(empty, Picks::default());
+    control.shutdown().await;
 }

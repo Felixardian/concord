@@ -12,23 +12,22 @@ mod faults;
 mod host;
 mod inbounds;
 mod lan;
-#[cfg_attr(
-    not(test),
-    allow(dead_code, reason = "the engine hands it to the network it starts")
-)]
 mod mesh_state;
 pub mod mitm_types;
 mod network;
 mod ntp;
 mod oom;
 pub mod ops;
-pub mod probe;
+mod probe;
 mod probe_env;
 mod proxy_tasks;
+mod references;
 mod resources;
 mod route;
+mod smart_store;
 mod trust;
 mod tun;
+mod tunnels;
 mod usage;
 mod views;
 
@@ -43,6 +42,8 @@ pub use concord_group::{
 };
 pub use concord_net::file_server::ServedDir;
 pub use concord_platform::{CallerScope, HomeDir};
+pub use concord_rules::Need;
+pub use concord_tunnel::{MatchedRule, RouteMatch};
 pub use engine::ListedProxyProvider;
 pub use engine::{
     ControllerPatch, Engine, EngineConfig, GeneralPatch, GeoPatch, Installed, Legacy, LifeTicket,

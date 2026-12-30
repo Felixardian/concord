@@ -110,7 +110,6 @@ impl ControlService for Mock {
                 mitm: self.mitm,
                 ech: false,
                 system_stack: false,
-                checks_profile_sha256: false,
             },
             engine: EngineStatus {
                 state: EngineState::Created,
@@ -158,7 +157,7 @@ impl ControlService for Mock {
         self.note(format!("end {name}"));
         Ok(ConfigApplyResult {
             warnings: vec![],
-            digest: None,
+            replaced: None,
         })
     }
 
@@ -233,6 +232,7 @@ impl ControlService for Mock {
         Ok(Subscription::new(
             Some(ConnectionSnapshot {
                 connections: vec![],
+                more: None,
             }),
             self.subscription(&self.deltas),
         ))

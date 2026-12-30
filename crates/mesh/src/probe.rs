@@ -9,19 +9,8 @@ pub(crate) use silent::*;
 pub enum Point {
     /// An admitted call holds the node gate and has not reached the node.
     AdmittedCall,
-    DrainWaits,
-    /// The calls admitted under the old view are over and the new one is not visible yet.
-    Drained,
     NameWaits,
     BeforeHandOut,
-    /// Inline RX borrowed the stack and has not entered it.
-    InlineBorrowed,
-    DetachWaits,
-    DetachTimedOut,
-    /// Tells the send task's `AbortHandle`.
-    SendSpawned,
-    SendBlocked,
-    SendEnded,
     Supervise,
     /// Tells the `TaskTracker` of the stopping node that is waited for.
     StopWaits,
@@ -39,7 +28,7 @@ mod silent {
     use super::Point;
 
     #[derive(Clone, Default)]
-    pub(crate) struct Probes;
+    pub(crate) struct Probes {}
 
     const _: () = assert!(size_of::<Probes>() == 0);
 
@@ -90,8 +79,6 @@ mod scripted {
     impl Default for Probes {
         fn default() -> Self {
             let scripts = Mutex::new(std::array::from_fn(|_| Script::default()));
-            // The first lock allocates on macOS, which inline RX is tested not to do.
-            drop(lock(&scripts));
             Self(Arc::new(Shared {
                 scripts,
                 hit: Notify::new(),

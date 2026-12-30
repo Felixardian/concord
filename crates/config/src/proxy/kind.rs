@@ -21,6 +21,7 @@ pub enum ProxyKind {
     Http(HttpProxyOpts),
     WireGuard(Box<WireGuardOpts>),
     Masque(Box<MasqueOpts>),
+    ConnectIp(Box<ConnectIpOpts>),
     OpenVpn(Box<OpenVpnOpts>),
     Hysteria(Box<HysteriaOpts>),
     Ssr(SsrOpts),
@@ -53,7 +54,7 @@ impl ProxyKind {
             ProxyKind::GostRelay(_) => OutboundKind::GostRelay,
             ProxyKind::Http(_) => OutboundKind::Http,
             ProxyKind::WireGuard(_) => OutboundKind::WireGuard,
-            ProxyKind::Masque(_) => OutboundKind::Masque,
+            ProxyKind::Masque(_) | ProxyKind::ConnectIp(_) => OutboundKind::Masque,
             ProxyKind::OpenVpn(_) => OutboundKind::OpenVpn,
             ProxyKind::Hysteria(_) => OutboundKind::Hysteria,
             ProxyKind::Ssr(_) => OutboundKind::ShadowsocksR,
@@ -85,7 +86,7 @@ impl ProxyKind {
             ProxyKind::GostRelay(_) => "gost-relay",
             ProxyKind::Http(_) => "http",
             ProxyKind::WireGuard(_) => "wireguard",
-            ProxyKind::Masque(_) => "masque",
+            ProxyKind::Masque(_) | ProxyKind::ConnectIp(_) => "masque",
             ProxyKind::OpenVpn(_) => "openvpn",
             ProxyKind::Hysteria(_) => "hysteria",
             ProxyKind::Ssr(_) => "ssr",
@@ -109,6 +110,7 @@ impl ProxyKind {
             | ProxyKind::WireGuard(_)
             | ProxyKind::EasyTier(_) => None,
             ProxyKind::Masque(o) => Some((&o.server, o.port)),
+            ProxyKind::ConnectIp(o) => Some((&o.server, o.port)),
             ProxyKind::OpenVpn(o) => Some((&o.server, o.port)),
 
             ProxyKind::Ss(o) => Some((&o.server, o.port)),

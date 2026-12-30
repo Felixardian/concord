@@ -13,7 +13,9 @@ use async_trait::async_trait;
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use concord_common::session_slot::SessionSlot;
-use concord_common::{Address, BoxStream, DialCx, Outbound, OutboundInfo, PacketSession};
+use concord_common::{
+    Address, BoxStream, DialCx, IdleConnections, Outbound, OutboundInfo, PacketSession,
+};
 use concord_config::proxy::{HysteriaOpts, ProxyDef};
 use concord_quic::{
     Brutal, CONN_WINDOW, Hop, MAX_IDLE, ObfsSpec, QuicConn, QuicStream, STREAM_WINDOW, SharedConn,
@@ -189,13 +191,17 @@ impl Outbound for Hysteria {
             stream,
             conn,
             &self.link.tasks,
-        )))
+        )?))
     }
 
     fn reset_sessions(&self) {
         if let Some(conn) = self.current.reset() {
             conn.close();
         }
+    }
+
+    fn idle(&self) -> Option<&dyn IdleConnections> {
+        Some(&self.current)
     }
 }
 

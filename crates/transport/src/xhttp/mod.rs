@@ -8,23 +8,29 @@ mod request;
 pub(crate) mod server;
 mod transport;
 
+use std::any::Any;
 use std::io;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::task::{Context, Poll, ready};
 
-use concord_common::{BoxStream, Stream, Tasks};
+use concord_common::idle::hold_all;
+use concord_common::resets::Resets;
+use concord_common::stream_buffer::{self, BufferRequirements, StreamBuffer};
+use concord_common::{BoxStream, Guarded, IdleConnections, Stream, Tasks};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, ReadBuf};
 use tokio_util::task::AbortOnDropHandle;
 
 use config::{Draw, Mode, SessionIds, Settings, effective_mode, session_id_generator};
-pub use config::{XhttpOptions, XhttpReuse, XhttpSide};
-use packet_up::PacketUp;
+pub use config::{XhttpClientOptions, XhttpOptions, XhttpReuse, XhttpSide};
+use h1::Chunked;
+use packet_up::{Launcher, PacketUp};
 use request::RequestFactory;
 pub use server::XhttpServer;
 use transport::{Lease, Maker, Pending, ReuseManager, Transport};
 
 use crate::DialFn;
+use crate::h2io::H2Writer;
 use crate::http1::invalid;
 pub use h3::QuicDialFn;
 
@@ -32,12 +38,6 @@ pub use h3::QuicDialFn;
 pub enum XhttpDial {
     Tcp(DialFn),
     Quic(QuicDialFn),
-}
-
-impl From<DialFn> for XhttpDial {
-    fn from(dial: DialFn) -> Self {
-        Self::Tcp(dial)
-    }
 }
 
 pub(crate) type BoxRead = Box<dyn AsyncRead + Send + Unpin>;
@@ -92,6 +92,7 @@ pub struct XhttpClient {
     ids: SessionIds,
     up: Side,
     down: Option<Side>,
+    resets: Arc<Resets>,
     tasks: Tasks,
 }
 
@@ -102,18 +103,27 @@ fn side(
     dial: XhttpDial,
     tasks: &Tasks,
     windows: Option<concord_common::H2WindowLimit>,
+    resets: &Arc<Resets>,
 ) -> io::Result<Side> {
     let XhttpSide {
         http1,
-        keep_alive_period: period,
         stream_window,
         ..
     } = opts.side;
-    let tasks = tasks.clone();
+    let keep_alive = transport::keep_alive(opts.side.reuse.as_ref());
+    let (tasks, resets) = (tasks.clone(), resets.clone());
     let make: Maker = match dial {
         XhttpDial::Tcp(dial) => Arc::new(move || {
-            let (dial, tasks) = (dial.clone(), tasks.clone());
-            Transport::within(http1, dial, period, tasks, windows, stream_window)
+            let (dial, tasks, resets) = (dial.clone(), tasks.clone(), resets.clone());
+            Transport::within(
+                http1,
+                dial,
+                keep_alive,
+                tasks,
+                windows,
+                stream_window,
+                resets,
+            )
         }),
         XhttpDial::Quic(dial) => Arc::new(move || Transport::h3(dial.clone(), tasks.clone())),
     };
@@ -133,7 +143,7 @@ fn side(
 impl XhttpClient {
     pub fn with_windows(
         opts: XhttpOptions,
-        dial: impl Into<XhttpDial>,
+        dial: XhttpDial,
         download: Option<XhttpDownload>,
         tasks: Tasks,
         windows: Option<concord_common::H2WindowLimit>,
@@ -147,7 +157,18 @@ impl XhttpClient {
         let settings = Settings::resolve(&opts)?;
         let ids = session_id_generator(&opts)?;
         let browser = browser::Browser::new();
-        let build = |opts, dial| side(opts, settings.clone(), &browser, dial, &tasks, windows);
+        let resets = Arc::default();
+        let build = |opts, dial| {
+            side(
+                opts,
+                settings.clone(),
+                &browser,
+                dial,
+                &tasks,
+                windows,
+                &resets,
+            )
+        };
         let down = download
             .map(|download| {
                 let opts = XhttpOptions {
@@ -157,13 +178,14 @@ impl XhttpClient {
                 build(opts, download.dial)
             })
             .transpose()?;
-        let up = build(opts, dial.into())?;
+        let up = build(opts, dial)?;
         Ok(Arc::new(XhttpClient {
             mode,
             settings,
             ids,
             up,
             down,
+            resets,
             tasks,
         }))
     }
@@ -177,12 +199,18 @@ impl XhttpClient {
     }
 
     pub fn reset_sessions(&self) {
+        self.resets.bump();
         if let Some(manager) = &self.up.manager {
             manager.reset();
         }
         if let Some(manager) = self.down.as_ref().and_then(|d| d.manager.as_ref()) {
             manager.reset();
         }
+    }
+
+    fn pools(&self) -> impl Iterator<Item = &dyn IdleConnections> {
+        let sides = std::iter::once(&self.up).chain(&self.down);
+        sides.filter_map(|side| Some(side.manager.as_ref()?.idle()))
     }
 
     async fn dial_stream_one(&self, scope: &crate::DialScope) -> io::Result<BoxStream> {
@@ -250,18 +278,16 @@ impl XhttpClient {
                 let _ = watch.set(Arc::new(err));
             }
         });
-        let writer: BoxWrite = Box::new(Guarded {
-            inner: writer,
-            failure,
-        });
         let mut keep: Vec<Box<dyn Send>> =
             vec![Box::new(AbortOnDropHandle::new(task)), Box::new(down_lease)];
         keep.extend(up_lease.map(|lease| Box::new(lease) as Box<dyn Send>));
-        Ok(Box::new(XhttpConn::new(
+        let mut conn = XhttpConn::new(
             writer,
             checked(download, "stream-up download", |status| status == 200),
             keep,
-        )))
+        );
+        conn.write.failure = Some(failure);
+        Ok(Box::new(conn))
     }
 
     async fn dial_packet_up(&self, scope: &crate::DialScope) -> io::Result<BoxStream> {
@@ -271,20 +297,31 @@ impl XhttpClient {
         if let Some(env) = &mut upload.env {
             Arc::make_mut(env).resolver = env.session_resolver().clone();
         }
-        let writer = PacketUp::start(
-            self.up.factory.clone(),
-            up_lease.unwrap_or_else(|| Lease::owned(down_lease.shared())),
-            upload,
+        let launcher = Launcher {
+            factory: self.up.factory.clone(),
+            transport: up_lease.unwrap_or_else(|| down_lease.companion()),
+            scope: upload,
             session,
-            self.settings.sc_max_each_post_bytes.rand(),
-            self.settings.sc_min_posts_interval_ms,
-            &self.tasks,
-        );
+            interval: self.settings.sc_min_posts_interval_ms,
+            resets: self.resets.clone(),
+            tasks: self.tasks.clone(),
+        };
+        let writer = PacketUp::start(launcher, self.settings.sc_max_each_post_bytes.rand());
         Ok(Box::new(XhttpConn::new(
-            Box::new(writer),
+            Upload::Other(Box::new(writer)),
             checked(download, "packet-up download", |status| status == 200),
             vec![Box::new(down_lease)],
         )))
+    }
+}
+
+impl IdleConnections for XhttpClient {
+    fn keep(&self, keep: bool) {
+        self.pools().for_each(|pool| pool.keep(keep));
+    }
+
+    fn hold(&self) -> Option<Arc<dyn Any + Send + Sync>> {
+        hold_all(self.pools())
     }
 }
 
@@ -300,37 +337,39 @@ fn checked(pending: Pending, what: &'static str, ok: fn(u16) -> bool) -> Pending
     })
 }
 
-struct Guarded {
-    inner: BoxWrite,
-    failure: Arc<OnceLock<Arc<io::Error>>>,
+/// The body of an upload request.
+pub(crate) enum Upload {
+    H1(Chunked<concord_common::BoxWrite>),
+    H2(H2Writer),
+    Other(BoxWrite),
 }
 
-impl Guarded {
-    fn check(&self) -> io::Result<()> {
-        match self.failure.get() {
-            Some(failure) => Err(concord_common::shared(failure)),
-            None => Ok(()),
-        }
+impl Upload {
+    fn writer(&mut self) -> Pin<&mut (dyn AsyncWrite + Send + Unpin)> {
+        let writer: &mut (dyn AsyncWrite + Send + Unpin) = match self {
+            Upload::H1(writer) => writer,
+            Upload::H2(writer) => writer,
+            Upload::Other(writer) => writer,
+        };
+        Pin::new(writer)
     }
 }
 
-impl AsyncWrite for Guarded {
+impl AsyncWrite for Upload {
     fn poll_write(
         self: Pin<&mut Self>,
         cx: &mut Context<'_>,
         data: &[u8],
     ) -> Poll<io::Result<usize>> {
-        let this = self.get_mut();
-        this.check()?;
-        Pin::new(&mut this.inner).poll_write(cx, data)
+        self.get_mut().writer().poll_write(cx, data)
     }
 
     fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.get_mut().inner).poll_flush(cx)
+        self.get_mut().writer().poll_flush(cx)
     }
 
     fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.get_mut().inner).poll_shutdown(cx)
+        self.get_mut().writer().poll_shutdown(cx)
     }
 }
 
@@ -340,17 +379,23 @@ enum Incoming {
     Failed(Arc<io::Error>),
 }
 
-/// Keeps the connection leases alive until both halves are gone; never locked.
-type Keep = Arc<Mutex<Vec<Box<dyn Send>>>>;
-
 struct XhttpWrite {
-    writer: BoxWrite,
-    _keep: Keep,
+    writer: Upload,
+    /// Why a stream-up upload was refused, which its next write reports.
+    failure: Option<Arc<OnceLock<Arc<io::Error>>>>,
+}
+
+impl XhttpWrite {
+    fn check(&self) -> io::Result<()> {
+        match self.failure.as_ref().and_then(|failure| failure.get()) {
+            Some(failure) => Err(concord_common::shared(failure)),
+            None => Ok(()),
+        }
+    }
 }
 
 struct XhttpRead {
     incoming: Incoming,
-    _keep: Keep,
 }
 
 /// One xhttp connection: writes go to the uplink requests, reads wait for the
@@ -358,20 +403,21 @@ struct XhttpRead {
 struct XhttpConn {
     write: XhttpWrite,
     read: XhttpRead,
+    /// The connection leases, which last until both halves are gone.
+    keep: Vec<Box<dyn Send>>,
 }
 
 impl XhttpConn {
-    fn new(writer: BoxWrite, pending: Pending, keep: Vec<Box<dyn Send>>) -> XhttpConn {
-        let keep = Arc::new(Mutex::new(keep));
+    fn new(writer: Upload, pending: Pending, keep: Vec<Box<dyn Send>>) -> XhttpConn {
         XhttpConn {
             write: XhttpWrite {
                 writer,
-                _keep: keep.clone(),
+                failure: None,
             },
             read: XhttpRead {
                 incoming: Incoming::Waiting(pending),
-                _keep: keep,
             },
+            keep,
         }
     }
 }
@@ -404,6 +450,7 @@ impl AsyncWrite for XhttpWrite {
         cx: &mut Context<'_>,
         data: &[u8],
     ) -> Poll<io::Result<usize>> {
+        self.check()?;
         Pin::new(&mut self.get_mut().writer).poll_write(cx, data)
     }
 
@@ -445,22 +492,48 @@ impl AsyncWrite for XhttpConn {
 }
 
 impl Stream for XhttpConn {
-    concord_common::stream_policy!(own: into_split;
-        default: read_requirements, write_requirements, poll_read_buffer, poll_write_buffer, tcp, peer_addr, needs_handshake, direct, into_tcp);
+    concord_common::stream_policy!(own: into_split, write_requirements, poll_write_buffer;
+        default: read_requirements, poll_read_buffer, tcp, peer_addr, needs_handshake, direct, into_tcp, write_closed);
+
+    fn write_requirements(&self) -> BufferRequirements {
+        match &self.write.writer {
+            Upload::H1(_) => Chunked::<concord_common::BoxWrite>::requirements(),
+            Upload::H2(_) | Upload::Other(_) => BufferRequirements::default(),
+        }
+    }
+
+    fn poll_write_buffer(
+        &mut self,
+        cx: &mut Context<'_>,
+        buffer: &mut StreamBuffer,
+    ) -> Poll<io::Result<usize>> {
+        self.write.check()?;
+        match &mut self.write.writer {
+            Upload::H1(writer) => writer.poll_write_owned(cx, buffer),
+            Upload::H2(writer) => writer.poll_owned_data(cx, buffer),
+            Upload::Other(writer) => stream_buffer::poll_write_buffer(writer, cx, buffer),
+        }
+    }
 
     fn into_split(self: Box<Self>) -> (concord_common::BoxRead, concord_common::BoxWrite) {
-        let XhttpConn { write, read } = *self;
-        (Box::new(read), Box::new(write))
+        let XhttpConn { write, read, keep } = *self;
+        let keep = Arc::new(Mutex::new(keep));
+        (
+            Box::new(Guarded::new(read, Some(keep.clone()))),
+            Box::new(Guarded::new(write, Some(keep))),
+        )
     }
 }
 
 #[cfg(test)]
 mod tests {
     use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::Duration;
 
     use tokio::io::{AsyncWriteExt, duplex};
 
     use super::*;
+    use crate::h2io::tests::{Tracked, TrackedIo, filled};
 
     struct Flag(Arc<AtomicBool>);
 
@@ -477,7 +550,7 @@ mod tests {
         let released = Arc::new(AtomicBool::new(false));
         let pending: Pending = Box::pin(async move { Ok((200, Box::new(down_near) as BoxRead)) });
         let conn: BoxStream = Box::new(XhttpConn::new(
-            Box::new(up_near),
+            Upload::Other(Box::new(up_near)),
             pending,
             vec![Box::new(Flag(released.clone()))],
         ));
@@ -504,7 +577,6 @@ mod tests {
     #[tokio::test]
     async fn packet_up_reuse_opens_another_connection_so_uploads_never_stall() {
         use std::sync::atomic::AtomicUsize;
-        use std::time::Duration;
 
         use bytes::Bytes;
 
@@ -565,12 +637,15 @@ mod tests {
                 reuse: Some(XhttpReuse::default()),
                 ..XhttpSide::default()
             },
-            mode: "packet-up".into(),
+            request: XhttpClientOptions {
+                mode: "packet-up".into(),
+                ..XhttpClientOptions::default()
+            },
             ..XhttpOptions::default()
         };
         let client = XhttpClient::with_windows(
             opts,
-            dial,
+            XhttpDial::Tcp(dial),
             None,
             Tasks::current(Default::default(), Default::default()),
             None,
@@ -596,5 +671,114 @@ mod tests {
         .expect("packet-up upload stalled behind another lease's GET");
 
         drop((conn1, conn2));
+    }
+
+    /// A client over HTTP/2 whose peer answers an upload with `status` and hands on its body.
+    fn upload_client(
+        mode: &str,
+        status: u16,
+    ) -> (
+        Arc<XhttpClient>,
+        Arc<Tracked>,
+        tokio::sync::mpsc::UnboundedReceiver<Vec<u8>>,
+    ) {
+        let tracked = Arc::new(Tracked::default());
+        let (posted_tx, posted_rx) = tokio::sync::mpsc::unbounded_channel();
+        let io = tracked.clone();
+        let dial: DialFn = Arc::new(move || {
+            let (near, far) = duplex(1 << 16);
+            let near = TrackedIo::new(near, io.clone());
+            let posted_tx = posted_tx.clone();
+            tokio::spawn(async move {
+                let mut conn = h2::server::handshake(far).await.unwrap();
+                while let Some(Ok((request, mut respond))) = conn.accept().await {
+                    let posted_tx = posted_tx.clone();
+                    tokio::spawn(async move {
+                        let upload = request.method() == http::Method::POST;
+                        let answer = http::Response::builder()
+                            .status(if upload { status } else { 200 })
+                            .body(())
+                            .unwrap();
+                        let _send = respond.send_response(answer, false).unwrap();
+                        let mut body = request.into_body();
+                        let mut got = Vec::new();
+                        while let Some(Ok(data)) = body.data().await {
+                            got.extend_from_slice(&data);
+                            let _ = body.flow_control().release_capacity(data.len());
+                        }
+                        if upload {
+                            let _ = posted_tx.send(got);
+                        }
+                        std::future::pending::<()>().await;
+                    });
+                }
+            });
+            Box::pin(async move { Ok(Box::new(near) as BoxStream) })
+        });
+        let opts = XhttpOptions {
+            side: XhttpSide {
+                host: "example.com".into(),
+                path: "/xh".into(),
+                ..XhttpSide::default()
+            },
+            request: XhttpClientOptions {
+                mode: mode.into(),
+                ..XhttpClientOptions::default()
+            },
+            ..XhttpOptions::default()
+        };
+        let tasks = Tasks::current(Default::default(), Default::default());
+        let client =
+            XhttpClient::with_windows(opts, XhttpDial::Tcp(dial), None, tasks, None).unwrap();
+        (client, tracked, posted_rx)
+    }
+
+    #[tokio::test]
+    async fn an_upload_over_http2_sends_an_owned_buffer_without_copying_it() {
+        for mode in ["stream-one", "stream-up"] {
+            let (client, tracked, mut posted) = upload_client(mode, 200);
+            let mut conn = client.dial(&Default::default()).await.unwrap();
+            let payload: Vec<u8> = (0..8192).map(|n| (n % 251) as u8).collect();
+            let mut buffer = filled(&payload);
+            tracked.watch(buffer.as_slice());
+            let upload = async {
+                while !buffer.is_empty() {
+                    std::future::poll_fn(|cx| conn.poll_write_buffer(cx, &mut buffer))
+                        .await
+                        .unwrap();
+                }
+                conn.shutdown().await.unwrap();
+                posted.recv().await.unwrap()
+            };
+            let got = tokio::time::timeout(Duration::from_secs(10), upload)
+                .await
+                .expect("the upload did not arrive");
+            assert_eq!(got, payload, "{mode}");
+            // The codec may put the first KiB in the frame head's buffer.
+            let direct = tracked.direct_bytes();
+            assert!(direct >= payload.len() - 1024, "{mode} copied: {direct}");
+        }
+    }
+
+    #[tokio::test]
+    async fn an_owned_write_reports_why_a_stream_up_upload_was_refused() {
+        let (client, _, _posted) = upload_client("stream-up", 403);
+        let mut conn = client.dial(&Default::default()).await.unwrap();
+        let mut buffer = StreamBuffer::default();
+        let refused = async {
+            loop {
+                buffer = filled(b"data");
+                let write = std::future::poll_fn(|cx| conn.poll_write_buffer(cx, &mut buffer));
+                if let Err(err) = write.await {
+                    break err;
+                }
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        };
+        let err = tokio::time::timeout(Duration::from_secs(10), refused)
+            .await
+            .expect("the refused upload took every write");
+        assert!(err.to_string().contains("bad status: 403"), "{err}");
+        assert_eq!(buffer.as_slice(), b"data");
     }
 }

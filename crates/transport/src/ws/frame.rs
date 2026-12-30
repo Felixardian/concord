@@ -4,6 +4,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll, Wake, Waker, ready};
 
+use concord_common::stream_buffer::{self, BufferRequirements, OwnedDrain, StreamBuffer};
 use concord_common::sync::lock;
 use concord_common::{BoxRead, BoxWrite, Stream};
 use futures_util::task::AtomicWaker;
@@ -17,6 +18,8 @@ const OP_CLOSE: u8 = 0x8;
 const OP_PING: u8 = 0x9;
 const OP_PONG: u8 = 0xA;
 const MAX_CONTROL: usize = 125;
+/// Two bytes, a 64-bit length and a mask.
+const MAX_HEAD: usize = 2 + 8 + 4;
 
 pub(super) fn apply_mask(key: [u8; 4], phase: u8, data: &mut [u8]) {
     let mut rotated = key;
@@ -34,29 +37,36 @@ pub(super) fn apply_mask(key: [u8; 4], phase: u8, data: &mut [u8]) {
     }
 }
 
-pub(super) fn encode_frame(out: &mut Vec<u8>, opcode: u8, payload: &[u8], client: bool) {
-    out.push(0x80 | opcode);
-    let mask_bit = if client { 0x80 } else { 0 };
-    let len = payload.len();
-    if len < 126 {
-        out.push(mask_bit | len as u8);
-    } else if len < 65536 {
-        out.push(mask_bit | 126);
-        out.extend_from_slice(&(len as u16).to_be_bytes());
-    } else {
-        out.push(mask_bit | 127);
-        out.extend_from_slice(&(len as u64).to_be_bytes());
+/// The head of a `len`-byte frame, which fills the first bytes of the array it returns.
+fn frame_head(opcode: u8, len: usize, mask: Option<[u8; 4]>) -> ([u8; MAX_HEAD], usize) {
+    let mask_bit = if mask.is_some() { 0x80 } else { 0 };
+    let (code, wide) = match len {
+        0..126 => (len as u8, 0),
+        126..65536 => (126, 2),
+        _ => (127, 8),
+    };
+    let length = (len as u64).to_be_bytes();
+    let bytes = [0x80 | opcode, mask_bit | code]
+        .into_iter()
+        .chain(length.into_iter().skip(length.len() - wide))
+        .chain(mask.into_iter().flatten());
+    let mut head = [0; MAX_HEAD];
+    let mut used = 0;
+    for (slot, byte) in head.iter_mut().zip(bytes) {
+        *slot = byte;
+        used += 1;
     }
-    if client {
-        let key: [u8; 4] = rand::random();
-        out.extend_from_slice(&key);
-        let start = out.len();
-        out.extend_from_slice(payload);
-        if let Some(body) = out.get_mut(start..) {
-            apply_mask(key, 0, body);
-        }
-    } else {
-        out.extend_from_slice(payload);
+    (head, used)
+}
+
+pub(super) fn encode_frame(out: &mut Vec<u8>, opcode: u8, payload: &[u8], client: bool) {
+    let mask = client.then(rand::random);
+    let (head, used) = frame_head(opcode, payload.len(), mask);
+    out.extend(head.into_iter().take(used));
+    let start = out.len();
+    out.extend_from_slice(payload);
+    if let (Some(key), Some(body)) = (mask, out.get_mut(start..)) {
+        apply_mask(key, 0, body);
     }
 }
 
@@ -287,6 +297,8 @@ fn is_peer_gone(err: &io::Error) -> bool {
 /// only between data frames; the read side backpressures until its reply drains.
 struct WriteSide {
     out: Outgoing,
+    /// A data frame built in the caller's buffer. Never waits together with one in `out`.
+    owned: OwnedDrain,
     ctrl: Outgoing,
     ctrl_phase: CtrlPhase,
     client: bool,
@@ -328,6 +340,26 @@ impl WriteSide {
         }
     }
 
+    fn has_data(&self) -> bool {
+        self.owned.is_pending() || !self.out.is_empty()
+    }
+
+    fn poll_data<W: AsyncWrite + Unpin + ?Sized>(
+        &mut self,
+        io: &mut W,
+        cx: &mut Context<'_>,
+    ) -> Poll<io::Result<()>> {
+        self.out.check_state()?;
+        let sent = self
+            .owned
+            .poll_drain(|buffer| stream_buffer::poll_write_buffer(io, cx, buffer));
+        if let Err(err) = ready!(sent) {
+            self.owned = OwnedDrain::default();
+            return Poll::Ready(Err(self.out.fail(err)));
+        }
+        self.out.poll_drain(io, cx)
+    }
+
     /// Drains any in-flight data frame and then the control frames, flushing them on `io`.
     /// The read half calls it only while [`Self::has_read_reply`], leaving a close this end
     /// started to the writer.
@@ -342,7 +374,7 @@ impl WriteSide {
             CtrlPhase::Close { echo } => (CtrlPhase::Closed, echo),
         };
         self.ctrl.check_state()?;
-        if let Err(err) = ready!(self.out.poll_drain(io, cx)) {
+        if let Err(err) = ready!(self.poll_data(io, cx)) {
             return Poll::Ready(Err(self.ctrl.fail(err)));
         }
         let sent = match ready!(self.ctrl.poll_drain(io, cx)) {
@@ -374,11 +406,44 @@ impl WriteSide {
             return Poll::Ready(Ok(0));
         }
         ready!(self.poll_ctrl(io, cx))?;
+        ready!(self.poll_data(io, cx))?;
         let client = self.client;
         self.out
             .poll_write_record(io, cx, data, usize::MAX, |out, chunk| {
                 encode_frame(out, OP_BINARY, chunk, client);
             })
+    }
+
+    fn poll_write_buffer<W: AsyncWrite + Unpin + ?Sized>(
+        &mut self,
+        io: &mut W,
+        cx: &mut Context<'_>,
+        buffer: &mut StreamBuffer,
+    ) -> Poll<io::Result<usize>> {
+        let length = buffer.len();
+        if length == 0 || buffer.headroom() < MAX_HEAD {
+            let written = ready!(self.poll_write(io, cx, buffer.as_slice()))?;
+            buffer.consume(written)?;
+            return Poll::Ready(Ok(written));
+        }
+        if self.is_closed() {
+            return Poll::Ready(Err(io::ErrorKind::BrokenPipe.into()));
+        }
+        ready!(self.poll_ctrl(io, cx))?;
+        ready!(self.poll_data(io, cx))?;
+        let mask = self.client.then(rand::random);
+        if let Some(key) = mask {
+            apply_mask(key, 0, buffer.as_mut_slice());
+        }
+        let (head, used) = frame_head(OP_BINARY, length, mask);
+        for (slot, byte) in buffer.prepend(used)?.iter_mut().zip(head) {
+            *slot = byte;
+        }
+        self.owned.start(buffer);
+        if let Poll::Ready(Err(err)) = self.poll_data(io, cx) {
+            self.out.defer_error(err);
+        }
+        Poll::Ready(Ok(length))
     }
 
     fn poll_flush<W: AsyncWrite + Unpin + ?Sized>(
@@ -387,8 +452,8 @@ impl WriteSide {
         cx: &mut Context<'_>,
     ) -> Poll<io::Result<()>> {
         ready!(self.poll_ctrl(io, cx))?;
-        ready!(self.out.poll_drain(io, cx))?;
-        Pin::new(io).poll_flush(cx)
+        ready!(self.poll_data(io, cx))?;
+        self.out.poll_flush(io, cx)
     }
 
     fn poll_shutdown<W: AsyncWrite + Unpin + ?Sized>(
@@ -396,7 +461,7 @@ impl WriteSide {
         io: &mut W,
         cx: &mut Context<'_>,
     ) -> Poll<io::Result<()>> {
-        ready!(self.out.poll_drain(io, cx))?;
+        ready!(self.poll_data(io, cx))?;
         // An owed pong stays the read half's to finish should this call be abandoned.
         ready!(self.poll_ctrl(io, cx))?;
         self.queue_close(false, &1000u16.to_be_bytes());
@@ -418,6 +483,7 @@ impl<S> WsStream<S> {
             read: Read::head(),
             write: WriteSide {
                 out: Outgoing::new(),
+                owned: OwnedDrain::default(),
                 ctrl: Outgoing::new(),
                 ctrl_phase: CtrlPhase::Idle,
                 client,
@@ -547,7 +613,7 @@ impl WsRead {
         let mut both = Context::from_waker(&waker);
         let mut locked = lock(&self.shared.locked);
         let Locked { io, side } = &mut *locked;
-        let had_out = !side.out.is_empty();
+        let had_data = side.has_data();
         // The writer may have sent the reply and queued its own close since the flag was read.
         let res = if side.has_read_reply() {
             side.poll_ctrl(io, &mut both)
@@ -555,7 +621,7 @@ impl WsRead {
             Poll::Ready(Ok(()))
         };
         self.shared.sync_read_reply(side);
-        let wake_writer = had_out && (side.out.is_empty() || res.is_ready());
+        let wake_writer = had_data && (!side.has_data() || res.is_ready());
         drop(locked);
         if wake_writer {
             self.shared.write.wake();
@@ -641,8 +707,20 @@ impl AsyncWrite for WsWrite {
 }
 
 impl<S: Stream> Stream for WsStream<S> {
-    concord_common::stream_policy!(own: into_split;
-        default: read_requirements, write_requirements, poll_read_buffer, poll_write_buffer, tcp, peer_addr, needs_handshake, direct, into_tcp);
+    concord_common::stream_policy!(own: into_split, write_requirements, poll_write_buffer;
+        default: read_requirements, poll_read_buffer, tcp, peer_addr, needs_handshake, direct, into_tcp, write_closed);
+
+    fn write_requirements(&self) -> BufferRequirements {
+        BufferRequirements::frame_head(MAX_HEAD)
+    }
+
+    fn poll_write_buffer(
+        &mut self,
+        cx: &mut Context<'_>,
+        buffer: &mut StreamBuffer,
+    ) -> Poll<io::Result<usize>> {
+        self.write.poll_write_buffer(&mut self.inner, cx, buffer)
+    }
 
     fn into_split(self: Box<Self>) -> (BoxRead, BoxWrite) {
         let WsStream { inner, read, write } = *self;
@@ -674,6 +752,7 @@ mod tests {
     use tokio::io::{AsyncReadExt, AsyncWriteExt, DuplexStream, duplex};
 
     use super::*;
+    use crate::wire_gate::{WireGate, flush, payload, relay_buffer, shutdown, write, write_buffer};
 
     #[test]
     fn mask_is_an_involution_for_every_offset() {
@@ -1160,7 +1239,7 @@ mod tests {
 
     impl Stream for SharedGate {
         concord_common::stream_policy!(own: into_split;
-            default: read_requirements, write_requirements, poll_read_buffer, poll_write_buffer, tcp, peer_addr, needs_handshake, direct, into_tcp);
+            default: read_requirements, write_requirements, poll_read_buffer, poll_write_buffer, tcp, peer_addr, needs_handshake, direct, into_tcp, write_closed);
 
         fn into_split(self: Box<Self>) -> (BoxRead, BoxWrite) {
             let state = self.state;
@@ -1545,5 +1624,140 @@ mod tests {
             );
             assert_eq!(ws.inner.flushes, 1);
         }
+    }
+
+    fn data_head(len: usize, client: bool) -> usize {
+        frame_head(OP_BINARY, len, client.then_some([0; 4])).1
+    }
+
+    #[test]
+    fn an_owned_frame_is_masked_once_and_sent_from_the_buffer_the_relay_read() {
+        for client in [true, false] {
+            for len in [1, 125, 126, 32 * 1024] {
+                let gate = WireGate::default();
+                let mut ws = WsStream::new(gate.clone(), client);
+                let data = payload(len);
+                let (mut buffer, at) = relay_buffer(&ws, &data);
+                let head = data_head(len, client);
+                gate.turns(&[1, 0, 1, 0]);
+                let sent = write_buffer(&mut ws, &mut buffer);
+                assert!(matches!(sent, Poll::Ready(Ok(n)) if n == len), "{sent:?}");
+                assert!(buffer.is_empty());
+                assert!(flush(&mut ws).is_pending());
+                assert!(matches!(flush(&mut ws), Poll::Ready(Ok(()))));
+
+                let wire = gate.lock();
+                let mut from = at - head;
+                for write in &wire.writes {
+                    assert_eq!(write.at, from);
+                    from += write.taken;
+                }
+                assert_eq!(wire.writes[0].offered, head + len);
+                assert_eq!(from, at + len);
+                assert_eq!(decode_ws_frames(&wire.written), [(OP_BINARY, data)]);
+            }
+        }
+    }
+
+    #[test]
+    fn an_owned_write_waiting_behind_a_copied_frame_leaves_the_payload_alone() {
+        let gate = WireGate::default();
+        let mut ws = WsStream::new(gate.clone(), true);
+        gate.turns(&[2, 0, 0, 0]);
+        assert!(matches!(write(&mut ws, b"FIRST"), Poll::Ready(Ok(5))));
+        let data = payload(300);
+        let (mut buffer, _) = relay_buffer(&ws, &data);
+        for _ in 0..2 {
+            assert!(write_buffer(&mut ws, &mut buffer).is_pending());
+            assert_eq!(buffer.as_slice(), data);
+        }
+        assert!(matches!(
+            write_buffer(&mut ws, &mut buffer),
+            Poll::Ready(Ok(300))
+        ));
+        assert!(matches!(write(&mut ws, b"LAST"), Poll::Ready(Ok(4))));
+        assert_eq!(
+            decode_ws_frames(&gate.lock().written),
+            [
+                (OP_BINARY, b"FIRST".to_vec()),
+                (OP_BINARY, data),
+                (OP_BINARY, b"LAST".to_vec()),
+            ]
+        );
+    }
+
+    #[test]
+    fn control_frames_wait_for_the_owned_frame_being_sent() {
+        for split in [false, true] {
+            let gate = WireGate::default();
+            let mut ping = Vec::new();
+            encode_frame(&mut ping, OP_PING, b"hi", false);
+            gate.lock().input = ping.into();
+            let mut ws = WsStream::new(gate.clone(), true);
+            let data = payload(300);
+            let (mut buffer, _) = relay_buffer(&ws, &data);
+            gate.turns(&[100, 0, 100, 0]);
+            assert!(matches!(
+                write_buffer(&mut ws, &mut buffer),
+                Poll::Ready(Ok(300))
+            ));
+            let mut cx = Context::from_waker(Waker::noop());
+            let mut dst = [0u8; 4];
+            let mut rb = ReadBuf::new(&mut dst);
+            if split {
+                let (mut read, mut half) = (Box::new(ws) as BoxStream).into_split();
+                assert!(Pin::new(&mut read).poll_read(&mut cx, &mut rb).is_pending());
+                assert!(matches!(shutdown(&mut half), Poll::Ready(Ok(()))));
+            } else {
+                assert!(Pin::new(&mut ws).poll_read(&mut cx, &mut rb).is_pending());
+                assert!(matches!(shutdown(&mut ws), Poll::Ready(Ok(()))));
+            }
+            assert_eq!(
+                decode_ws_frames(&gate.lock().written),
+                [
+                    (OP_BINARY, data),
+                    (OP_PONG, b"hi".to_vec()),
+                    (OP_CLOSE, 1000u16.to_be_bytes().to_vec()),
+                ]
+            );
+        }
+    }
+
+    #[test]
+    fn an_owned_frame_that_fails_is_reported_once_and_never_sent_again() {
+        let gate = WireGate::default();
+        let mut ws = WsStream::new(gate.clone(), true);
+        let (mut buffer, _) = relay_buffer(&ws, &payload(300));
+        gate.turns(&[6]);
+        gate.lock().write_err = Some(io::ErrorKind::ConnectionReset);
+        assert!(matches!(
+            write_buffer(&mut ws, &mut buffer),
+            Poll::Ready(Ok(300))
+        ));
+        gate.lock().write_err = None;
+        for kind in [io::ErrorKind::ConnectionReset, io::ErrorKind::BrokenPipe] {
+            let failed = write(&mut ws, b"SECOND");
+            assert!(
+                matches!(failed, Poll::Ready(Err(ref err)) if err.kind() == kind),
+                "{failed:?}"
+            );
+        }
+        assert_eq!(gate.lock().written.len(), 6);
+    }
+
+    #[test]
+    fn a_flushed_stream_holds_no_frame() {
+        let wire = WireGate::default();
+        let mut client = WsStream::new(wire.clone(), true);
+        wire.turns(&[10, 0, 0]);
+        assert!(matches!(
+            write(&mut client, &payload(5000)),
+            Poll::Ready(Ok(5000))
+        ));
+        assert!(flush(&mut client).is_pending());
+        assert!(!client.write.out.is_empty());
+        assert!(matches!(flush(&mut client), Poll::Ready(Ok(()))));
+        assert_eq!(client.write.out.capacity(), 0);
+        assert_eq!(wire.lock().written.len(), 8 + 5000);
     }
 }

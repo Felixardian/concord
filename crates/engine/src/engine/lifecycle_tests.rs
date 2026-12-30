@@ -762,10 +762,6 @@ rules:
     assert!(opts_after.mitm_capture);
     assert_eq!(opts_after.mitm_trusted_ca.as_deref(), Some("aa:bb:cc"));
     assert_eq!(opts_after.test_url.as_deref(), Some("https://keep.test"));
-    assert_eq!(
-        engine.mitm().trusted_ca_option().as_deref(),
-        Some("aa:bb:cc")
-    );
     let after_cap = engine
         .mitm()
         .query(&concord_mitm::ExchangeQuery::default())
@@ -978,7 +974,10 @@ rules:
         async move { engine.mitm().run_script("Slow").await }
     });
     tokio::time::sleep(Duration::from_millis(40)).await;
-    engine.mitm().fetch_module(Some("m2".to_string())).unwrap();
+    engine
+        .mitm()
+        .fetch_module(Some("m2".to_string()), None)
+        .unwrap();
     let _ = hold_slot.await.unwrap().unwrap();
     let m2_v2 = timeout(PATIENCE, async {
         loop {
@@ -994,7 +993,10 @@ rules:
     .expect("refetched module installed automatically after busy slot released");
     assert_eq!(m2_v2.result, r#"{"from":"mod-v2"}"#);
 
-    engine.mitm().fetch_module(Some("m2".to_string())).unwrap();
+    engine
+        .mitm()
+        .fetch_module(Some("m2".to_string()), None)
+        .unwrap();
     tokio::time::sleep(Duration::from_millis(40)).await;
     assert_eq!(
         engine.mitm().run_script("M2").await.unwrap().result,
@@ -1209,7 +1211,7 @@ async fn superseded_module_download_cancels_cleanly_and_leaves_no_side_effects()
     // Repeated refetch of identical content reports Unchanged and keeps SharedNew active.
     engine
         .mitm()
-        .fetch_module(Some("mod-new".to_string()))
+        .fetch_module(Some("mod-new".to_string()), None)
         .unwrap();
     timeout(PATIENCE, async {
         while phases_of("mod-new").len() < 4 {
@@ -1337,6 +1339,7 @@ async fn mitm_old_gen_download_finishing_inside_a_setup_never_reaches_the_new_pr
             trust_b,
             Default::default(),
             engine.env.proxy_tasks.tasks(),
+            true,
         )
         .await
         .unwrap();
@@ -1347,7 +1350,7 @@ async fn mitm_old_gen_download_finishing_inside_a_setup_never_reaches_the_new_pr
     wait_for_clone(&gate, held)
         .await
         .expect("Gen A finished its download and queued on the gate");
-    let post = engine.mitm().commit_apply_locked(prep_b, None);
+    let post = prep_b.commit(None);
     engine.mitm().finish_post_commit(post).await;
     // Gen B's own fetch is held at the origin, so the next holder after Gen A, which queued
     // first, is this acquisition: whatever Gen A was let do is done when it returns.
@@ -1470,7 +1473,10 @@ async fn mitm_refresh_installs_new_content_and_refuses_content_that_does_not_com
 
     // 1. A refresh installs its new content.
     *concord_common::sync::lock(&body) = b"$done({ v: 2 });".to_vec();
-    engine.mitm().fetch_module(Some("mod-ver".into())).unwrap();
+    engine
+        .mitm()
+        .fetch_module(Some("mod-ver".into()), None)
+        .unwrap();
     wait_settled(Arc::clone(&engine)).await;
     assert_eq!(
         engine.mitm().run_script("Ver").await.unwrap().result,
@@ -1481,7 +1487,10 @@ async fn mitm_refresh_installs_new_content_and_refuses_content_that_does_not_com
     let index_file = home.path().join(MITM_DIR).join("module-resources.json");
     let index_aside = block_index(&index_file);
     *concord_common::sync::lock(&body) = b"$done({ v: 3 });".to_vec();
-    engine.mitm().fetch_module(Some("mod-ver".into())).unwrap();
+    engine
+        .mitm()
+        .fetch_module(Some("mod-ver".into()), None)
+        .unwrap();
     wait_settled(Arc::clone(&engine)).await;
     assert_eq!(
         engine.mitm().run_script("Ver").await.unwrap().result,
@@ -1511,7 +1520,10 @@ async fn mitm_refresh_installs_new_content_and_refuses_content_that_does_not_com
     for broken in ["$done({ v: ", "const a = 1; const a = 2;"] {
         *concord_common::sync::lock(&body) = broken.into();
         for attempt in 0..2 {
-            engine.mitm().fetch_module(Some("mod-ver".into())).unwrap();
+            engine
+                .mitm()
+                .fetch_module(Some("mod-ver".into()), None)
+                .unwrap();
             wait_settled(Arc::clone(&engine)).await;
             assert_eq!(
                 engine.mitm().run_script("Ver").await.unwrap().result,
@@ -1551,7 +1563,10 @@ async fn mitm_refresh_installs_new_content_and_refuses_content_that_does_not_com
     )
     .unwrap();
     engine.host_setup(empty_setup()).await.unwrap();
-    engine.mitm().fetch_module(Some("mod-ver".into())).unwrap();
+    engine
+        .mitm()
+        .fetch_module(Some("mod-ver".into()), None)
+        .unwrap();
     wait_settled(Arc::clone(&engine)).await;
     std::fs::write(home.path().join("config.yaml"), &cfg).unwrap();
     engine.host_setup(empty_setup()).await.unwrap();
@@ -1947,6 +1962,7 @@ rules:
     std::fs::write(home.path().join("config.yaml"), cfg).unwrap();
     apply(&engine).await;
     engine.select("G", "REJECT").await.unwrap();
+    let picks = engine.general().await.unwrap().picks;
     timeout(PATIENCE, async {
         while concord_common::sync::lock(&sink.0).len() < 2 {
             tokio::time::sleep(Duration::from_millis(10)).await;
@@ -1963,6 +1979,7 @@ rules:
                 Change::Selected {
                     group: "G".into(),
                     proxy: "REJECT".into(),
+                    picks: picks.map(Box::new),
                 }
             ),
         ]
@@ -2116,6 +2133,7 @@ rules:
             engine.mitm().current_mitm().unwrap().current_trust(),
             Default::default(),
             engine.env.proxy_tasks.tasks(),
+            true,
         )
         .await
         .unwrap();
@@ -2193,6 +2211,7 @@ async fn setup_cancelled_before_handover_preserves_old_services_options_and_even
                 let fence = Change::Selected {
                     group: String::new(),
                     proxy: String::new(),
+                    picks: None,
                 };
                 seq.publish(Origin::Host, fence);
             }
@@ -2321,11 +2340,11 @@ rules:
         r#"{"old":1}"#
     );
     assert!(
-        engine.mitm().capture_option(),
+        engine.env.options.current.load().mitm_capture,
         "cancelled setup waiting on gate must not mutate mitm_capture"
     );
     assert_eq!(
-        engine.mitm().trusted_ca_option().as_deref(),
+        engine.env.options.current.load().mitm_trusted_ca.as_deref(),
         Some("aa:bb"),
         "cancelled setup waiting on gate must not mutate mitm_trusted_ca"
     );
@@ -2866,6 +2885,7 @@ async fn dropping_tunnel_assoc_handle_without_close_tears_down_session_and_count
         fn poll_write_back(
             &self,
             _cx: &mut std::task::Context<'_>,
+            _ticket: Option<&mut concord_common::waiters::Ticket>,
             _payload: &[u8],
             _from: &Address,
         ) -> std::task::Poll<std::io::Result<()>> {
@@ -3022,7 +3042,7 @@ async fn home_switch_reads_capture_and_trusted_ca_after_the_setup_in_flight() {
         })
         .await
         .unwrap();
-    assert!(engine.mitm().capture_option());
+    assert!(engine.env.options.current.load().mitm_capture);
     assert!(engine.mitm().current_mitm().unwrap().capture_enabled());
     // A setup on home A that turns capture OFF and updates trusted_ca pauses holding the
     // config guard; init_async(home_b) queues behind it; once the setup is released, B MUST read
@@ -3065,7 +3085,7 @@ async fn home_switch_reads_capture_and_trusted_ca_after_the_setup_in_flight() {
         .expect("init_async to home B succeeded");
 
     assert!(
-        !engine.mitm().capture_option(),
+        !engine.env.options.current.load().mitm_capture,
         "service capture option must reflect setup turning capture off"
     );
     let mitm_b = engine.mitm().current_mitm().unwrap();
@@ -3373,5 +3393,49 @@ async fn a_large_local_map_file_applied_again_is_answered_from_the_last_apply() 
             "apply {applied} answered {head:?}: {present} {warnings:?} {status}"
         );
     }
+    engine.shutdown().await;
+}
+
+/// As an idle DNS session over QUIC is: closed, and still held by what opened it.
+#[tokio::test]
+async fn a_closed_connection_whose_owner_still_holds_it_is_not_listed() {
+    let engine = super::tests::bare_engine();
+    let record = crate::usage::tests::record("dns.example", "node");
+    let held = engine.table.register(record.clone(), 0);
+    assert_eq!(engine.connections().len(), 1);
+    engine.close_connections_by_seq(&[record.seq]);
+    assert!(engine.connections().is_empty());
+    drop(held);
+}
+
+/// The first backoff outlasts the wait for the retries, so only the change can bring a retry.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_network_change_retries_every_first_download_that_failed() {
+    let (nodes, asked_nodes) = counting_origin("not a provider").await;
+    let (rules, asked_rules) = counting_origin("not a rule set").await;
+    let (asn, asked_asn) = counting_origin("not a database").await;
+    let config = format!(
+        "geox-url:\n  asn: http://{asn}/a\n\
+         proxy-providers:\n  p: {{type: http, url: 'http://{nodes}/p', path: ./p.yaml, interval: 3600}}\n\
+         rule-providers:\n  r: {{type: http, behavior: domain, format: mrs, url: 'http://{rules}/r', \
+         path: ./r.mrs, interval: 3600}}\n\
+         proxy-groups:\n  - {{name: G, type: select, use: [p]}}\n\
+         rules:\n  - RULE-SET,r,G\n  - IP-ASN,13335,G\n  - MATCH,DIRECT\n"
+    );
+    let (engine, _, _home) = super::tests::running(&config).await;
+    let asked = [asked_nodes, asked_rules, asked_asn];
+    let each = |times: usize| {
+        asked
+            .iter()
+            .all(|asked| asked.load(Ordering::SeqCst) >= times)
+    };
+    super::mesh_tests::until("a first download never started", || each(1)).await;
+    let retried = tokio::time::timeout(Duration::from_secs(5), async {
+        while !each(2) {
+            engine.network_changed();
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    });
+    assert!(retried.await.is_ok(), "{asked:?}");
     engine.shutdown().await;
 }

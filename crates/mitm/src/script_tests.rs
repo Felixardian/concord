@@ -9,6 +9,7 @@ use serde_json::json;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 
+use crate::capture::BodyPart;
 use crate::limits::{PRESSURE_NO_BODIES, PRESSURE_NO_SCRIPTS, PRESSURE_NONE, PRESSURE_RELAY};
 use crate::script::testkit::{FakeRuntime, granted_program, sync_program};
 use crate::script::{
@@ -398,7 +399,11 @@ async fn captures_file_exchanges_under_their_connection() {
     assert_eq!(chains, ["REJECT", "MAP-LOCAL"]);
     let exchange = rig.mitm.exchange(listed.exchanges[0].id).unwrap();
     assert_eq!(exchange.connection, "conn-1");
-    let body = rig.mitm.body(exchange.summary.id, true).unwrap();
+    let body = rig
+        .mitm
+        .body(exchange.summary.id, true, BodyPart::WHOLE)
+        .unwrap()
+        .unwrap();
     assert_eq!(body.data, b"example.test|/p?x=1||");
     rig.mitm.set_capture(false);
     client.get("/q").await;
@@ -525,7 +530,7 @@ async fn a_request_script_sees_the_request_and_rewrites_its_url_and_body() {
             let request = invocation.request.as_ref().unwrap();
             *lock(&seen) = format!(
                 "{} {} {} {} {} {}",
-                invocation.kind,
+                invocation.kind.name(),
                 request.method,
                 request.url,
                 header_value(&request.header, "host"),
@@ -1707,7 +1712,7 @@ fn recording(runs: Arc<std::sync::Mutex<Vec<Run>>>) -> Arc<dyn ScriptProgram> {
     sync_program(move |invocation| {
         lock(&runs).push(Run {
             name: invocation.name.clone(),
-            kind: invocation.kind.clone(),
+            kind: invocation.kind.name().into(),
             cronexp: invocation.cronexp.clone(),
             event: invocation
                 .event
@@ -3132,7 +3137,6 @@ async fn quickjs_runtime_enforces_per_slot_memory_share() {
 async fn mitm_starts_on_its_default_limits_and_rejects_invalid_ones() {
     use concord_config::mitm::MitmDef;
     use concord_platform::HomeDir;
-    use concord_tls::TrustStore;
 
     use crate::config::RawConfig;
     use crate::cron::UtcClock;
@@ -3159,7 +3163,6 @@ async fn mitm_starts_on_its_default_limits_and_rejects_invalid_ones() {
             ceilings: None,
             memory: None,
             home: Arc::new(HomeDir::new(home.path())),
-            trust: TrustStore::new(&[], Vec::new()),
             dialer: TestDialer::new(server.addr),
             clock: Arc::new(UtcClock),
             events: Arc::new(Notices::default()),
@@ -3194,7 +3197,7 @@ async fn mitm_starts_on_its_default_limits_and_rejects_invalid_ones() {
         )
         .await
         .unwrap();
-    let errors = mitm.commit(prepared, tasks.clone()).errors;
+    let errors = mitm.commit(prepared, tasks.clone());
     assert!(errors.is_empty(), "{errors:?}");
 
     let expected = Limits {
@@ -3352,7 +3355,6 @@ async fn shrink_reload_caps_delayed_old_gen_and_blocks_new_until_old_exits() {
 async fn committed_background_compile_queues_behind_busy_slot_and_installs_after_release() {
     use concord_config::mitm::MitmDef;
     use concord_platform::HomeDir;
-    use concord_tls::TrustStore;
 
     use crate::config::RawConfig;
     use crate::cron::UtcClock;
@@ -3370,7 +3372,6 @@ async fn committed_background_compile_queues_behind_busy_slot_and_installs_after
         ceilings: None,
         memory: None,
         home,
-        trust: TrustStore::new(&[], Vec::new()),
         dialer: TestDialer::new(server.addr),
         clock: Arc::new(UtcClock),
         events: Arc::new(Notices::default()),
@@ -3409,7 +3410,7 @@ async fn committed_background_compile_queues_behind_busy_slot_and_installs_after
         )
         .await
         .unwrap();
-    assert!(mitm.commit(prepared, tasks.clone()).errors.is_empty());
+    assert!(mitm.commit(prepared, tasks.clone()).is_empty());
 
     // Cold `big.js` under tight 16 KiB candidate slot must fail identically in BOTH validate and
     // prepare/apply (verifying validate respects candidate single-slot memory limit).
@@ -3441,7 +3442,7 @@ async fn committed_background_compile_queues_behind_busy_slot_and_installs_after
         .await
         .unwrap();
     assert!(
-        !mitm.commit(tiny_big_prep, tasks.clone()).errors.is_empty(),
+        !mitm.commit(tiny_big_prep, tasks.clone()).is_empty(),
         "apply must likewise fail cold big.js under tight 16 KiB candidate slot"
     );
 
@@ -3466,7 +3467,7 @@ async fn committed_background_compile_queues_behind_busy_slot_and_installs_after
         )
         .await
         .unwrap();
-    assert!(mitm.commit(prepared, tasks.clone()).errors.is_empty());
+    assert!(mitm.commit(prepared, tasks.clone()).is_empty());
     let out = mitm.run_script("Big").await.unwrap();
     assert!(out.error.is_empty(), "{}", out.error);
     assert_eq!(out.result, r#"{"ok":true}"#);
@@ -3502,7 +3503,7 @@ async fn committed_background_compile_queues_behind_busy_slot_and_installs_after
     .await
     .expect("compile outside ScriptPool must not block on held script slot")
     .unwrap();
-    assert!(mitm.commit(prepared, tasks.clone()).errors.is_empty());
+    assert!(mitm.commit(prepared, tasks.clone()).is_empty());
     assert_eq!(
         mitm.engine().unwrap().core.config.script_names(),
         vec!["Small"],
@@ -3565,7 +3566,6 @@ async fn cancelled_compile_does_not_pollute_program_cache_or_overwrite_newer_gen
     let entered = Arc::new((std::sync::Mutex::new(false), std::sync::Condvar::new()));
     let release = Arc::new((std::sync::Mutex::new(false), std::sync::Condvar::new()));
     let finished = Arc::new(tokio::sync::Notify::new());
-    let initial_trust = TrustStore::new(&[], Vec::new());
     let runtime = BlockingRuntime {
         entered: entered.clone(),
         release: release.clone(),
@@ -3575,7 +3575,6 @@ async fn cancelled_compile_does_not_pollute_program_cache_or_overwrite_newer_gen
         ceilings: None,
         memory: None,
         home,
-        trust: initial_trust.clone(),
         dialer: TestDialer::new(server.addr),
         clock: Arc::new(UtcClock),
         events: Arc::new(Notices::default()),
@@ -3638,7 +3637,7 @@ async fn cancelled_compile_does_not_pollute_program_cache_or_overwrite_newer_gen
     .await
     .expect("gen 2 prepared")
     .unwrap();
-    assert!(mitm.commit(prepared2, tasks.clone()).errors.is_empty());
+    assert!(mitm.commit(prepared2, tasks.clone()).is_empty());
     assert_eq!(
         mitm.engine().unwrap().core.config.script_names(),
         vec!["Fresh"]
@@ -3778,7 +3777,6 @@ async fn wire_overflow_bypasses_noop_scripts_and_preserves_h1_h2_framing_trailer
     use concord_common::intercept::Offer;
     use concord_config::mitm::MitmDef;
     use concord_platform::HomeDir;
-    use concord_tls::TrustStore;
     use flate2::Compression;
     use flate2::write::GzEncoder;
     use http::{HeaderMap, HeaderName, HeaderValue, Request, Response, StatusCode};
@@ -3950,7 +3948,6 @@ async fn wire_overflow_bypasses_noop_scripts_and_preserves_h1_h2_framing_trailer
             ceilings: None,
             memory: None,
             home,
-            trust: TrustStore::new(&[], Vec::new()),
             dialer,
             clock: Arc::new(UtcClock),
             events: Arc::new(Notices::default()),
@@ -3992,7 +3989,7 @@ async fn wire_overflow_bypasses_noop_scripts_and_preserves_h1_h2_framing_trailer
         )
         .await
         .unwrap();
-    assert!(mitm.commit(prepared, tasks).errors.is_empty());
+    assert!(mitm.commit(prepared, tasks).is_empty());
 
     // (1) H1 response with UNDECLARED trailer + overflow + no-op requires-body script.
     {
@@ -5074,8 +5071,8 @@ mod returned_bodies {
         let rig = rig_for(&server, None);
         returning(&rig, "http-response", "$done({body: 'y'})").await;
         let core = rig.mitm.engine().unwrap().core.clone();
-        let kind = crate::script::ScriptKind::HttpResponse;
-        let script = core.config.rules.script_by_name(kind, "S").unwrap();
+        let mut scripts = core.config.rules.scripts.iter();
+        let script = scripts.find(|script| script.name == "S").unwrap();
         let dial = Arc::new(crate::quickjs::tests::Loopback(None));
         let mut invocation = crate::script::ScriptInvocation::base(dial);
         invocation.request = Some(crate::script::ScriptRequest {

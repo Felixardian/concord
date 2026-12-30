@@ -4,6 +4,7 @@ use aes::cipher::{BlockCipherEncrypt, KeyInit};
 use aws_lc_rs::aead::{AES_256_GCM, Aad, CHACHA20_POLY1305, LessSafeKey, Nonce, Tag, UnboundKey};
 
 use super::{invalid, kdf};
+use crate::util::{open_into, seal_append};
 
 pub(super) struct Aead {
     key: LessSafeKey,
@@ -57,6 +58,26 @@ impl Aead {
         self.key
             .seal_in_place_separate_tag(Nonce::assume_unique_for_key(nonce), Aad::from(aad), data)
             .map_err(invalid)
+    }
+
+    pub(super) fn seal_append(
+        &mut self,
+        plain: &[u8],
+        out: &mut Vec<u8>,
+        aad: &[u8],
+    ) -> io::Result<()> {
+        let nonce = Nonce::assume_unique_for_key(self.next());
+        seal_append(&self.key, nonce, aad, plain, out).map_err(invalid)
+    }
+
+    pub(super) fn open_into(
+        &mut self,
+        sealed: &[u8],
+        plain: &mut [u8],
+        aad: &[u8],
+    ) -> io::Result<()> {
+        let nonce = Nonce::assume_unique_for_key(self.next());
+        open_into(&self.key, nonce, aad, sealed, plain).map_err(invalid)
     }
 
     pub(super) fn open(&mut self, data: &mut Vec<u8>, aad: &[u8]) -> io::Result<()> {
@@ -199,3 +220,7 @@ mod tests {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "rekey_tests.rs"]
+mod rekey_tests;

@@ -5,14 +5,14 @@
 //! skews throughput or interval steadiness.
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use tokio::io::AsyncReadExt;
 use tokio::sync::Notify;
 
 use crate::load::{Ctx, Io, Metrics, Windows, costs, io};
-use crate::origin::{self, CHUNK, REPORT_BYTES, REPORT_EVERY, SINK_MAGIC};
+use crate::origin::{self, CHUNK, REPORT_BYTES, REPORT_EVERY, Received, SINK_MAGIC, uploaded};
 use crate::sockets;
 use crate::socks::{self, Entry};
 use crate::stats;
@@ -24,7 +24,7 @@ pub(crate) enum Direction {
     Up,
 }
 
-type OriginSamples = Arc<Mutex<Vec<(u64, u64)>>>;
+type OriginSamples = Arc<Mutex<Vec<Received>>>;
 
 struct WindowEdges {
     tcp_before: Option<sockets::Snapshot>,
@@ -68,7 +68,7 @@ impl Flows {
         let first_byte_ns: Arc<Vec<AtomicU64>> =
             Arc::new((0..flows).map(|_| AtomicU64::new(0)).collect());
         let ready = Arc::new(Notify::new());
-        let origin_samples: OriginSamples = Arc::new(Mutex::new(Vec::new()));
+        let origin_samples = OriginSamples::default();
         let stop = Arc::new(AtomicBool::new(false));
         let failed = Arc::new(Mutex::new(None::<String>));
         let target = ctx.at(match direction {
@@ -132,20 +132,10 @@ impl Flows {
             .sum()
     }
 
-    fn sample_len(&self) -> usize {
+    fn samples(&self) -> MutexGuard<'_, Vec<Received>> {
         self.origin_samples
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .len()
-    }
-
-    fn samples_from(&self, start: usize) -> Vec<(u64, u64)> {
-        self.origin_samples
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .get(start..)
-            .unwrap_or_default()
-            .to_vec()
     }
 
     fn ready_count(&self) -> usize {
@@ -232,13 +222,23 @@ pub(crate) async fn run(ctx: &Ctx, direction: Direction, flows: usize) -> Io<Met
         .iter()
         .map(|c| c.load(Ordering::Relaxed))
         .collect();
-    let sample_start = active.sample_len();
+    let reported = active.samples().last().copied().unwrap_or_default();
+    active.samples().clear();
     let windows = Windows::open(ctx.pids);
     let started = Instant::now();
     let start_bytes = active.total();
     let mut intervals = sample_window(&active, direction, started, start_bytes, ctx.duration).await;
-    let elapsed = started.elapsed().as_secs_f64();
-    let bytes = active.total() - start_bytes;
+    let window = started.elapsed();
+    let elapsed = window.as_secs_f64();
+    let samples = active.samples().clone();
+    let bytes = match direction {
+        Direction::Down => active.total() - start_bytes,
+        Direction::Up => uploaded(
+            reported,
+            samples.last().copied().unwrap_or(reported),
+            window,
+        ),
+    };
     let per_flow: Vec<f64> = active
         .counters
         .iter()
@@ -246,7 +246,6 @@ pub(crate) async fn run(ctx: &Ctx, direction: Direction, flows: usize) -> Io<Met
         .map(|(c, s)| (c.load(Ordering::Relaxed) - s) as f64 * 8.0 / 1e9 / elapsed)
         .collect();
     let closed = windows.close();
-    let up_samples = (direction == Direction::Up).then(|| active.samples_from(sample_start));
     let first_byte_ms = active.first_byte_ms();
     let edges = WindowEdges {
         tcp_before,
@@ -265,7 +264,7 @@ pub(crate) async fn run(ctx: &Ctx, direction: Direction, flows: usize) -> Io<Met
             elapsed * 1e3,
         ));
     }
-    if let Some(samples) = up_samples {
+    if direction == Direction::Up {
         intervals = origin_intervals(&samples);
         if intervals.is_empty() && ctx.duration >= REPORT_EVERY * 2 {
             return Err(format!(
@@ -338,20 +337,19 @@ fn record_intervals(m: &mut Metrics, intervals: &[f64]) {
     m.insert("interval_p10_gbps".into(), stats::quantile(&sorted, 0.1));
 }
 
-/// Converts origin-stamped `(elapsed_ns, total_bytes)` samples into Gbit/s rates per interval,
+/// Converts origin-stamped samples into Gbit/s rates per interval,
 /// skipping any interval shorter than half a report period (such as catch-up ticks after a stall
 /// or a trailing EOF report).
-fn origin_intervals(samples: &[(u64, u64)]) -> Vec<f64> {
-    let min_dt_ns = (REPORT_EVERY / 2).as_nanos() as u64;
+fn origin_intervals(samples: &[Received]) -> Vec<f64> {
     samples
         .windows(2)
         .filter_map(|pair| {
-            let dt_ns = pair[1].0.checked_sub(pair[0].0)?;
-            if dt_ns < min_dt_ns {
+            let dt = pair[1].at.checked_sub(pair[0].at)?;
+            if dt < REPORT_EVERY / 2 {
                 return None;
             }
-            let db = pair[1].1.saturating_sub(pair[0].1);
-            Some(db as f64 * 8.0 / dt_ns as f64)
+            let db = pair[1].total.saturating_sub(pair[0].total);
+            Some(db as f64 * 8.0 / dt.as_nanos() as f64)
         })
         .collect()
 }
@@ -367,7 +365,7 @@ fn record_socket_metrics(
         let (received, sent) = sockets::metrics(before, after, m);
         if let Some(counts) = closed.core.syscall_counts.filter(|c| c.get("splice") == 0) {
             let per_call =
-                |bytes: u64, calls: u64| (calls > 0).then(|| bytes as f64 / calls as f64);
+                |bytes: u64, calls: u64| (calls > 0).then_some(bytes as f64 / calls as f64);
             if let Some(v) = per_call(received, counts.sum(&syscalls::RECV)) {
                 m.insert("socket_bytes_per_recv_call".into(), v);
             }
@@ -433,7 +431,7 @@ async fn fill(
     rate_mbit: Option<f64>,
     counter: &AtomicU64,
     first: &FirstByte<'_>,
-    samples: Option<&Mutex<Vec<(u64, u64)>>>,
+    samples: Option<&Mutex<Vec<Received>>>,
     stop: &AtomicBool,
 ) -> std::io::Result<()> {
     let (mut read, mut write) = stream.into_split();
@@ -450,15 +448,15 @@ async fn fill(
         let mut saw_first = false;
         while !stop.load(Ordering::Relaxed) {
             read.read_exact(&mut report).await?;
-            let (origin_ns, total) = origin::decode_report(report);
-            counter.store(total, Ordering::Relaxed);
+            let received = origin::decode_report(report);
+            counter.store(received.total, Ordering::Relaxed);
             if let Some(samples) = samples {
                 samples
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
-                    .push((origin_ns, total));
+                    .push(received);
             }
-            if !saw_first && total > 0 {
+            if !saw_first && received.total > 0 {
                 saw_first = true;
                 first.record();
             }
@@ -518,6 +516,13 @@ mod tests {
         }
     }
 
+    fn reported((nanos, total): (u64, u64)) -> Received {
+        Received {
+            at: Duration::from_nanos(nanos),
+            total,
+        }
+    }
+
     #[test]
     fn origin_intervals_ignore_delivery_coalescing_and_short_intervals() {
         // 1 Gbit/s = 12_500_000 bytes per 100 ms.
@@ -530,7 +535,8 @@ mod tests {
             (305_000_000, 37_500_000),
             // Trailing 10 ms EOF stub must also be skipped.
             (315_000_000, 37_500_000),
-        ];
+        ]
+        .map(reported);
         let rates = origin_intervals(&samples);
         assert_eq!(rates.len(), 3);
         assert!(rates.iter().all(|&r| (r - 1.0).abs() < 1e-9));
@@ -545,7 +551,8 @@ mod tests {
             (300_000_000, 25_000_000),
             (400_000_000, 25_000_000),
             (500_000_000, 37_500_000),
-        ];
+        ]
+        .map(reported);
         let rates = origin_intervals(&samples);
         assert_eq!(rates, vec![1.0, 0.0, 0.0, 1.0]);
         let mut sorted = rates.clone();
@@ -592,7 +599,7 @@ mod tests {
             "expected >=3 origin reports, got {recorded:?}"
         );
         assert!(
-            recorded.windows(2).all(|w| w[1].0 > w[0].0),
+            recorded.windows(2).all(|w| w[1].at > w[0].at),
             "origin timestamps must be strictly increasing: {recorded:?}"
         );
         assert!(first_slot.load(Ordering::Relaxed) > 0);

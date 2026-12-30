@@ -589,7 +589,7 @@ mod tests {
             let (reply, data, from) = (reply.clone(), payload.as_slice().to_vec(), flow.dst);
             lock(&self.datagrams).push(data.clone());
             tokio::spawn(async move {
-                let _ = poll_fn(|cx| reply.poll_write_back(cx, &data, &from)).await;
+                let _ = poll_fn(|cx| reply.poll_write_back(cx, None, &data, &from)).await;
             });
         }
     }
@@ -1249,10 +1249,7 @@ mod tests {
                     max_connections: 1,
                     ..SingMuxOptions::default()
                 };
-                opts.brutal = Some(concord_transport::Brutal {
-                    send_bps: 1000,
-                    receive_bps: 1000,
-                });
+                opts.brutal = Some(1000);
                 let brutal_client = SingMuxClient::with_windows(
                     opts,
                     make_dial(

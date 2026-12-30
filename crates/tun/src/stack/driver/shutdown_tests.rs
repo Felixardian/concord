@@ -74,7 +74,13 @@ struct Idle;
 
 impl FlowSink for Idle {
     fn tcp(&self, _: concord_common::FlowKey, _: concord_common::BoxStream) {}
-    fn udp(&self, _: concord_common::FlowKey, _: &[u8], _: &Arc<dyn concord_common::UdpReply>) {}
+    fn udp(
+        &self,
+        _: concord_common::FlowKey,
+        _: concord_common::UdpPayload<'_>,
+        _: &Arc<dyn concord_common::UdpReply>,
+    ) {
+    }
 }
 
 #[derive(Default)]

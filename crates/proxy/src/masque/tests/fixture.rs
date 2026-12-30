@@ -84,6 +84,16 @@ pub(super) struct Server {
     task: tokio::task::JoinHandle<()>,
 }
 
+impl Server {
+    /// Returns once no HTTP/3 connection is open.
+    pub(super) async fn drained(&self) {
+        let endpoint = self.endpoint.as_ref().unwrap();
+        tokio::time::timeout(Duration::from_secs(5), endpoint.wait_idle())
+            .await
+            .expect("the idle connection stayed open");
+    }
+}
+
 impl Drop for Server {
     fn drop(&mut self) {
         self.task.abort();

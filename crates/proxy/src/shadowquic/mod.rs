@@ -11,7 +11,10 @@ use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use concord_common::session_slot::SessionSlot;
-use concord_common::{Address, BoxStream, DialCx, Outbound, OutboundInfo, PacketSession};
+use concord_common::{
+    Address, BoxStream, DialCx, IdleConnections, Outbound, OutboundInfo, PacketSession,
+};
+use concord_config::protocol::admits_quic_v1;
 use concord_config::proxy::{ProxyDef, ShadowQuicOpts};
 use concord_quic::{
     BbrProfile, Brutal, CONN_WINDOW, MAX_IDLE, ObfsSpec, QuicStream, STREAM_WINDOW, SharedConn,
@@ -228,6 +231,10 @@ impl Outbound for ShadowQuic {
                 .close(VarInt::from_u32(0), b"client closed");
         }
     }
+
+    fn idle(&self) -> Option<&dyn IdleConnections> {
+        Some(&self.current)
+    }
 }
 
 fn datagram_frame(opts: &ShadowQuicOpts) -> u64 {
@@ -250,33 +257,17 @@ fn transport(opts: &ShadowQuicOpts, limit: Option<concord_common::QuicWindowLimi
     }
 }
 
-/// `Ok(true)` when QUIC version 1 is among the requested ones.
-fn offers_version_one(versions: &[String]) -> Result<bool, BuildError> {
-    if versions.is_empty() {
-        return Ok(true);
-    }
-    let mut one = false;
-    for name in versions {
-        let normalized = name.trim().to_lowercase().replace('_', "-");
-        match normalized.as_str() {
-            "v1" | "1" | "rfc9000" | "rfc-9000" => one = true,
-            "v2" | "2" | "rfc9369" | "rfc-9369" => {}
-            _ => {
-                return Err(BuildError::invalid(format!(
-                    "unsupported QUIC version {name:?} (supported: v1, v2)"
-                )));
-            }
-        }
-    }
-    Ok(one)
-}
-
 pub(crate) fn build(
     def: &ProxyDef,
     opts: &ShadowQuicOpts,
     ctx: &BuildCtx,
 ) -> Result<Arc<dyn Outbound>, BuildError> {
-    if !offers_version_one(&opts.quic_versions)? {
+    let admitted = admits_quic_v1(&opts.quic_versions).map_err(|name| {
+        BuildError::invalid(format!(
+            "unsupported QUIC version {name:?} (supported: v1, v2)"
+        ))
+    })?;
+    if !admitted {
         return Err(BuildError::unsupported(
             "shadowquic: QUIC version 2 is not supported by this QUIC stack",
         ));
@@ -293,7 +284,7 @@ pub(crate) fn build(
     let jls = JlsClient::new(user, &alpn)
         .map_err(|err| BuildError::invalid(format!("shadowquic tls: {err}")))?;
     let window = bbr_window(opts.cwnd);
-    let initial = controller(&opts.congestion_controller, &opts.bbr_profile, opts.cwnd);
+    let initial = controller(opts.congestion_controller, opts.bbr_profile, opts.cwnd);
     let link = QuicLink {
         egress: Egress::new(&def.name, &def.common),
         server: Address::new(&opts.server, opts.port),
@@ -321,7 +312,7 @@ pub(crate) fn build(
             up: parse_bps(&opts.up),
             down: parse_bps(&opts.down),
             bbr_window: window,
-            profile: bbr_profile(&opts.bbr_profile),
+            profile: bbr_profile(opts.bbr_profile),
         },
         current: SessionSlot::default(),
     }))

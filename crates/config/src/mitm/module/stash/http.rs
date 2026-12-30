@@ -4,18 +4,18 @@ use std::collections::HashMap;
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
-use http::header::CONTENT_TYPE;
-use http::{HeaderMap, HeaderName, HeaderValue, StatusCode};
+use http::{HeaderMap, StatusCode};
 use serde_json::{Map, Value};
 
 use super::{child, item_line, line_of, text_of};
-use crate::mitm::module::loon::{Out, jq_path, unreadable};
+use crate::mitm::module::loon::{Out, jq_path, refused, unreadable};
 use crate::mitm::module::resource::InlineFile;
 use crate::mitm::module::rule::Refusal;
 use crate::mitm::module::surge::Reader;
 use crate::mitm::module::{HostLine, IgnoreReason, ModuleLine};
 use crate::mitm::modules::stored_name;
-use crate::mitm::rules::{mock_status, rewritable_header};
+use crate::mitm::rules::{header_name, header_value, mock_status, rewritable_header};
+use crate::mitm::script::{max_size, timeout};
 use crate::mitm::text::quote;
 use crate::mitm::{
     BodyActionDef, BodyRewriteDef, HeadConditionsDef, HeaderEditDef, HeaderRewriteDef,
@@ -145,24 +145,16 @@ fn url_rewrite(line: &str) -> Result<Option<Out>, Refusal> {
         _ => return Err(unreadable("expected pattern, replacement and type")),
     };
     let action = match kind.as_str() {
-        "reject" => UrlAction::Reject,
-        "reject-200" => UrlAction::Reject200,
-        "reject-img" => UrlAction::RejectImg,
-        "reject-dict" => UrlAction::RejectDict,
-        "reject-array" => UrlAction::RejectArray,
-        "302" if !replacement.is_empty() => UrlAction::Redirect302,
-        "307" if !replacement.is_empty() => UrlAction::Redirect307,
-        "transparent" | "header" if !replacement.is_empty() => UrlAction::Header,
-        other => return Err(unreadable(format!("unknown type {other}"))),
-    };
-    let rejects = !matches!(
-        action,
-        UrlAction::Redirect302 | UrlAction::Redirect307 | UrlAction::Header
-    );
+        "reject-tinygif" => None,
+        "transparent" => Some(UrlAction::Header),
+        name => UrlAction::named(name),
+    }
+    .filter(|action| action.rejects() || !replacement.is_empty())
+    .ok_or_else(|| unreadable(format!("unknown type {kind}")))?;
     Ok(Some(Out::Url(Ok(UrlRewriteDef {
         pattern: pattern.to_string(),
         head: None,
-        replacement: if rejects {
+        replacement: if action.rejects() {
             String::new()
         } else {
             replacement.to_string()
@@ -181,11 +173,8 @@ fn header_rewrite(line: &str) -> Result<Option<Out>, Refusal> {
     };
     let rest = fields.next().unwrap_or_default().trim();
     let (response, edit) = phase(action)?;
-    let name = rewritable_header(name).map_err(|err| unreadable(err.to_string()))?;
-    let value = || {
-        HeaderValue::from_str(rest)
-            .map_err(|_| unreadable(format!("invalid header value {}", quote(rest))))
-    };
+    let name = rewritable_header(name).map_err(refused)?;
+    let value = || header_value(rest).map_err(refused);
     let edit = match edit {
         "add" => HeaderEditDef::Add(name, value()?),
         "del" => HeaderEditDef::Del(name),
@@ -299,12 +288,13 @@ fn mock(item: &Value) -> Result<Option<Out>, Refusal> {
     };
     let (body, data, content_type) = match (item.get("base64"), item.get("text")) {
         (Some(encoded), _) => {
+            let data = text_of(encoded);
             let bytes = STANDARD
-                .decode(text_of(encoded).trim())
+                .decode(data.trim())
                 .map_err(|err| unreadable(format!("invalid base64: {err}")))?;
             (
                 MapLocalBody::Base64(bytes),
-                String::new(),
+                data,
                 "application/octet-stream",
             )
         }
@@ -316,25 +306,19 @@ fn mock(item: &Value) -> Result<Option<Out>, Refusal> {
     };
     let status = match item.get("status-code") {
         None => StatusCode::OK,
-        Some(code) => {
-            mock_status(text_of(code).trim()).map_err(|err| unreadable(err.to_string()))?
-        }
+        Some(code) => mock_status(text_of(code).trim()).map_err(refused)?,
     };
     let mut header = HeaderMap::new();
-    header.insert(CONTENT_TYPE, HeaderValue::from_static(content_type));
     if let Some(Value::Object(headers)) = item.get("headers") {
         for (name, value) in headers {
-            let name = HeaderName::from_bytes(name.as_bytes())
-                .map_err(|_| unreadable(format!("invalid header name {}", quote(name))))?;
+            let name = header_name(name).map_err(refused)?;
             header.remove(&name);
             let values = match value {
                 Value::Array(values) => values.iter().map(text_of).collect(),
                 other => vec![text_of(other)],
             };
             for value in values {
-                let value = HeaderValue::from_str(&value)
-                    .map_err(|_| unreadable(format!("invalid header value {}", quote(&value))))?;
-                header.append(name.clone(), value);
+                header.append(name.clone(), header_value(&value).map_err(refused)?);
             }
         }
     }
@@ -387,22 +371,11 @@ fn script<'p>(
         .ok_or_else(|| unreadable(format!("no script provider {name}")))?;
     let invalid = |key: &str, text: &str| unreadable(format!("invalid {key} {}", quote(text)));
     let max_size = match field("max-size") {
-        Some(text) => text
-            .trim()
-            .parse::<i64>()
-            .ok()
-            .filter(|size| *size >= -1)
-            .ok_or_else(|| invalid("max-size", &text))?,
+        Some(text) => max_size(text.trim()).ok_or_else(|| invalid("max-size", &text))?,
         None => 0,
     };
     let timeout = match field("timeout") {
-        Some(text) => text
-            .trim()
-            .parse::<f64>()
-            .ok()
-            .filter(|seconds| seconds.is_finite() && *seconds > 0.0)
-            .map(Some)
-            .ok_or_else(|| invalid("timeout", &text))?,
+        Some(text) => Some(timeout(text.trim()).ok_or_else(|| invalid("timeout", &text))?),
         None => None,
     };
     Ok((

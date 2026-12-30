@@ -196,7 +196,7 @@ fn millis(now: SystemTime) -> u64 {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::sync::OnceLock;
     use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -223,7 +223,7 @@ mod tests {
         store.take(table, tasks, ROOM, &Names).unwrap()
     }
 
-    fn record(host: &str, node: &str) -> Arc<ConnRecord> {
+    pub(crate) fn record(host: &str, node: &str) -> Arc<ConnRecord> {
         let meta = ConnMeta {
             network: Network::Tcp,
             inbound: InboundInfo::new(InboundKind::Socks5),
@@ -244,6 +244,7 @@ mod tests {
             rematch_name: String::new(),
             special_rules: String::new(),
             special_proxy: String::new(),
+            dscp: 0,
         };
         Arc::new(ConnRecord::new(
             meta,

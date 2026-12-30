@@ -7,8 +7,12 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::task::{Context, Poll, ready};
 use std::time::Duration;
 
-use bytes::Bytes;
+use concord_common::linger::DRAIN_TIMEOUT;
 use concord_common::quota::{OwnedQuotaGuard, Quota};
+use concord_common::resets::Ticket;
+use concord_common::stream_buffer::{
+    BufferRequirements, ReadBufferOptions, ReadRoom, StreamBuffer,
+};
 use concord_common::sync::lock;
 use concord_common::{BoxRead, BoxStream, BoxWrite, Stream, Tasks};
 use futures_util::future::BoxFuture;
@@ -19,14 +23,16 @@ use tokio::time::{MissedTickBehavior, interval_at};
 
 mod writer;
 
-use self::writer::{FrameWriter, Port, put_frame};
+use self::writer::{FrameWriter, Port, frame_head, put_frame};
 use super::MuxSession;
+use super::frame::from_buffer;
 use super::inbox::Inbox;
 use crate::h2io::{StreamGuard, reserve_stream};
 use crate::http1::invalid;
 use crate::session_pool::Pooled;
 
 const VERSION: u8 = 1;
+const HEADER: usize = 8;
 const FIRST_STREAM_ID: u32 = 3;
 /// sagernet/smux numbers a server's own streams from 2; a sing-mux server never opens one.
 const FIRST_SERVER_STREAM_ID: u32 = 2;
@@ -40,13 +46,12 @@ const CMD_NOP: u8 = 3;
 const CMD_UPD: u8 = 4;
 const MAX_FRAME: usize = 32768;
 const MAX_RECEIVE_BUFFER: i64 = 4 * 1024 * 1024;
-const DRAIN_TIMEOUT: Duration = Duration::from_secs(30);
 const KEEP_ALIVE_INTERVAL: Duration = Duration::from_secs(10);
 const KEEP_ALIVE_TIMEOUT: Duration = Duration::from_secs(30);
 
 enum Mode {
-    /// Each stream sends its own FIN, and a dropped session closes the connection at once.
-    Shared,
+    /// Each stream sends its own FIN. With a ticket, a drop writes the queue out unless a reset ends it.
+    Shared(Option<Ticket>),
     /// A dropped session writes out every frame it accepted and ends the one stream with a
     /// FIN unless it already sent one.
     Single {
@@ -73,6 +78,7 @@ struct Core {
     /// The id of the stream opened last, as sagernet/smux keeps it (`session.go:169-185`).
     last_id: AtomicU32,
     writer: Arc<FrameWriter>,
+    reads: ReadRoom,
     bucket: AtomicI64,
     bucket_notify: Notify,
     mode: Mode,
@@ -93,7 +99,7 @@ impl Core {
         };
         drop(guard);
         for inbox in live.streams.values() {
-            inbox.fail(io::ErrorKind::BrokenPipe, "smux session closed");
+            inbox.abandon("smux session closed");
         }
         self.bucket_notify.notify_one();
         true
@@ -151,8 +157,14 @@ pub(super) struct SmuxSession {
 }
 
 impl SmuxSession {
-    pub fn client(io: BoxStream, tasks: &Tasks, reserved: Arc<AtomicUsize>) -> Self {
-        Self::start(io, Mode::Shared, FIRST_STREAM_ID, None, tasks, reserved)
+    pub fn client(
+        io: BoxStream,
+        tasks: &Tasks,
+        reserved: Arc<AtomicUsize>,
+        resets: Option<Ticket>,
+    ) -> Self {
+        let mode = Mode::Shared(resets);
+        Self::start(io, mode, FIRST_STREAM_ID, None, tasks, reserved)
     }
 
     /// A session that takes the streams its peer opens, as `smux.Server`, holding at most
@@ -164,7 +176,8 @@ impl SmuxSession {
             unclaimed: Arc::new(Quota::new(ACCEPT_BACKLOG as u64)),
         });
         let first_id = FIRST_SERVER_STREAM_ID;
-        let session = Self::start(io, Mode::Shared, first_id, accept, tasks, Arc::default());
+        let mode = Mode::Shared(None);
+        let session = Self::start(io, mode, first_id, accept, tasks, Arc::default());
         (session, accepted)
     }
 
@@ -193,6 +206,7 @@ impl SmuxSession {
             })),
             last_id: AtomicU32::new(first_id - 2),
             writer: FrameWriter::new(write),
+            reads: ReadRoom::default(),
             bucket: AtomicI64::new(MAX_RECEIVE_BUFFER),
             bucket_notify: Notify::new(),
             mode,
@@ -276,15 +290,16 @@ async fn read_loop(core: &Arc<Core>, mut io: BoxRead) -> io::Result<()> {
                 if len == 0 {
                     continue;
                 }
-                let mut payload = vec![0u8; len];
-                io.read_exact(&mut payload).await?;
+                let mut payload = core.reads.take(len)?;
+                io.read_exact(payload.spare_mut()).await?;
+                payload.advance(len)?;
                 // Held through the push: a close takes this lock before it fails the inboxes,
                 // so a frame whose stream was found is queued ahead of the close's error.
                 let live = lock(&core.live);
                 if let Some(inbox) = live.as_ref().and_then(|l| l.streams.get(&sid)) {
                     core.bucket
                         .fetch_sub(i64::try_from(len).unwrap_or(i64::MAX), Ordering::Relaxed);
-                    if !inbox.push(Bytes::from(payload)) {
+                    if !inbox.push(payload) {
                         core.return_tokens(len);
                     }
                 }
@@ -330,24 +345,23 @@ fn accept(core: &Arc<Core>, sid: u32) {
 
 impl Drop for SmuxSession {
     fn drop(&mut self) {
-        if matches!(self.core.mode, Mode::Shared) {
+        if matches!(self.core.mode, Mode::Shared(None)) {
             self.core.close();
         }
         let ended = self.core.end();
         let task = self.task.take();
         task.iter().for_each(JoinHandle::abort);
-        let Mode::Single { fin_sent, .. } = &self.core.mode else {
-            return;
-        };
         if !ended {
             return;
         }
-        let fin = !fin_sent.load(Ordering::Relaxed);
+        let fin = matches!(&self.core.mode,
+            Mode::Single { fin_sent, .. } if !fin_sent.load(Ordering::Relaxed));
         let id = FIRST_STREAM_ID;
         let deadline = tokio::time::Instant::now() + DRAIN_TIMEOUT;
         let writer = scopeguard::guard(self.core.writer.clone(), |writer| writer.close());
+        let core = self.core.clone();
         self.core.tasks.spawn(async move {
-            let _ = tokio::time::timeout_at(deadline, async {
+            let drained = async {
                 if let Some(task) = task {
                     let _ = task.await;
                 }
@@ -355,8 +369,17 @@ impl Drop for SmuxSession {
                     writer.send_control(|out| put_frame(out, CMD_FIN, id, &[]))?;
                 }
                 poll_fn(|cx| writer.poll_shutdown(cx)).await
-            })
-            .await;
+            };
+            let reset = async {
+                match &core.mode {
+                    Mode::Shared(Some(resets)) => resets.reset().await,
+                    _ => std::future::pending().await,
+                }
+            };
+            tokio::select! {
+                () = reset => {}
+                _ = tokio::time::timeout_at(deadline, drained) => {}
+            }
         });
     }
 }
@@ -492,14 +515,29 @@ impl SmuxStream {
         }
     }
 
-    /// Frees the stream's place in the unclaimed bound once its request has been read;
-    /// None if the session closed first.
-    pub(super) fn claim(mut self) -> Option<BoxStream> {
-        if self.write.shared.core.is_closed() {
-            return None;
-        }
+    /// Frees the stream's place in the unclaimed bound once its request has been read.
+    pub(super) fn claim(mut self) -> BoxStream {
         self.write.unclaimed = None;
-        Some(Box::new(self))
+        Box::new(self)
+    }
+}
+
+impl SmuxRead {
+    fn poll_take(
+        &mut self,
+        cx: &mut Context<'_>,
+        options: ReadBufferOptions,
+    ) -> Poll<io::Result<StreamBuffer>> {
+        let shared = &*self.shared;
+        if shared.closed.load(Ordering::Relaxed) {
+            return Poll::Ready(Ok(StreamBuffer::default()));
+        }
+        shared.core.reads.note(options);
+        let buffer = ready!(shared.inbox.poll_take(cx, options))?;
+        if !buffer.is_empty() {
+            shared.core.return_tokens(buffer.len());
+        }
+        Poll::Ready(Ok(buffer))
     }
 }
 
@@ -527,6 +565,33 @@ impl Drop for SmuxRead {
     }
 }
 
+impl SmuxWrite {
+    /// Refuses a write once either end has closed the stream.
+    fn check_open(&mut self) -> io::Result<()> {
+        if self.shared.closed.load(Ordering::Relaxed) || self.shared.inbox.finned() {
+            self.port.retire();
+            return Err(io::ErrorKind::BrokenPipe.into());
+        }
+        Ok(())
+    }
+
+    fn poll_send_buffer(
+        &mut self,
+        cx: &mut Context<'_>,
+        buffer: &mut StreamBuffer,
+    ) -> Poll<io::Result<usize>> {
+        self.check_open()?;
+        let take = buffer.len().min(MAX_FRAME);
+        if take == 0 {
+            return Poll::Ready(Ok(0));
+        }
+        let head = frame_head(CMD_PSH, self.shared.id, take);
+        self.port
+            .poll_send_frame(cx, || from_buffer(buffer, &head, take))
+            .map_ok(|()| take)
+    }
+}
+
 impl AsyncWrite for SmuxWrite {
     fn poll_write(
         self: Pin<&mut Self>,
@@ -534,16 +599,12 @@ impl AsyncWrite for SmuxWrite {
         data: &[u8],
     ) -> Poll<io::Result<usize>> {
         let this = self.get_mut();
-        let shared = &*this.shared;
-        if shared.closed.load(Ordering::Relaxed) || shared.inbox.finned() {
-            this.port.retire();
-            return Poll::Ready(Err(io::ErrorKind::BrokenPipe.into()));
-        }
+        this.check_open()?;
         let take = data.len().min(MAX_FRAME);
         let Some(chunk) = data.get(..take).filter(|chunk| !chunk.is_empty()) else {
             return Poll::Ready(Ok(0));
         };
-        let id = shared.id;
+        let id = this.shared.id;
         this.port
             .poll_send(cx, |out| put_frame(out, CMD_PSH, id, chunk))
             .map_ok(|()| take)
@@ -580,7 +641,7 @@ impl Drop for SmuxWrite {
         if shared.closed.swap(true, Ordering::Relaxed) {
             return;
         }
-        if !matches!(shared.core.mode, Mode::Shared) || shared.core.is_closed() {
+        if !matches!(shared.core.mode, Mode::Shared(_)) || shared.core.is_closed() {
             shared.release();
             return;
         }
@@ -619,8 +680,28 @@ impl AsyncWrite for SmuxStream {
 }
 
 impl Stream for SmuxStream {
-    concord_common::stream_policy!(own: into_split;
-        default: read_requirements, write_requirements, poll_read_buffer, poll_write_buffer, tcp, peer_addr, needs_handshake, direct, into_tcp);
+    concord_common::stream_policy!(own: into_split, write_requirements, poll_read_buffer, poll_write_buffer;
+        default: read_requirements, tcp, peer_addr, needs_handshake, direct, into_tcp, write_closed);
+
+    fn write_requirements(&self) -> BufferRequirements {
+        BufferRequirements::frame_head(HEADER)
+    }
+
+    fn poll_read_buffer(
+        &mut self,
+        cx: &mut Context<'_>,
+        options: ReadBufferOptions,
+    ) -> Poll<io::Result<StreamBuffer>> {
+        self.read.poll_take(cx, options)
+    }
+
+    fn poll_write_buffer(
+        &mut self,
+        cx: &mut Context<'_>,
+        buffer: &mut StreamBuffer,
+    ) -> Poll<io::Result<usize>> {
+        self.write.poll_send_buffer(cx, buffer)
+    }
 
     fn into_split(self: Box<Self>) -> (BoxRead, BoxWrite) {
         let SmuxStream { write, read } = *self;
@@ -633,6 +714,7 @@ mod tests {
     use std::task::{Wake, Waker};
     use std::time::Duration;
 
+    use bytes::Bytes;
     use tokio::io::{AsyncReadExt, AsyncWriteExt, duplex};
 
     use super::writer::{DEPTH, MAX_CONTROL};
@@ -640,7 +722,7 @@ mod tests {
 
     impl SmuxSession {
         fn new(io: BoxStream, tasks: &Tasks) -> Self {
-            Self::client(io, tasks, Arc::default())
+            Self::client(io, tasks, Arc::default(), None)
         }
     }
 
@@ -1035,7 +1117,7 @@ mod tests {
             &Tasks::current(Default::default(), Default::default()),
         );
         far.write_all(&frame(CMD_SYN, 3, &[])).await.unwrap();
-        let mut stream = accepted.recv().await.unwrap().claim().unwrap();
+        let mut stream = accepted.recv().await.unwrap().claim();
         for wire in [
             frame(CMD_PSH, 3, b"a"),
             frame(CMD_FIN, 3, &[]),
@@ -1081,7 +1163,7 @@ mod tests {
             &Tasks::current(Default::default(), Default::default()),
         );
         far.write_all(&frame(CMD_SYN, 3, &[])).await.unwrap();
-        let mut stream = accepted.recv().await.unwrap().claim().unwrap();
+        let mut stream = accepted.recv().await.unwrap().claim();
         let inbox = lock(&session.core.live).as_ref().unwrap().streams[&3].clone();
 
         let (entered_tx, entered) = std::sync::mpsc::channel();
@@ -1132,11 +1214,10 @@ mod tests {
         far_write.write_all(&frame(CMD_SYN, 3, &[])).await.unwrap();
         far_write.write_all(&frame(CMD_SYN, 5, &[])).await.unwrap();
         let unclaimed = accepted.recv().await.unwrap();
-        let claimed = accepted.recv().await.unwrap().claim().unwrap();
+        let claimed = accepted.recv().await.unwrap().claim();
         far_write.shutdown().await.unwrap();
         assert!(accepted.recv().await.is_none());
-        assert!(unclaimed.claim().is_none());
-        drop((claimed, session));
+        drop((unclaimed.claim(), claimed, session));
         tracker.close();
         tracker.wait().await;
         let mut stray = Vec::new();
@@ -1243,7 +1324,7 @@ mod tests {
             }
         }
         impl Stream for FailDropWrite {
-            concord_common::stream_policy!(default: read_requirements, write_requirements, poll_read_buffer, poll_write_buffer, tcp, peer_addr, needs_handshake, direct, into_tcp, into_split);
+            concord_common::stream_policy!(default: read_requirements, write_requirements, poll_read_buffer, poll_write_buffer, tcp, peer_addr, needs_handshake, direct, into_tcp, into_split, write_closed);
         }
 
         // Case 1: synchronous SmuxWrite::drop hits ConnectionReset directly in poll_send.
@@ -1271,7 +1352,7 @@ mod tests {
                 &tasks,
             );
             far_write.write_all(&frame(CMD_SYN, 3, &[])).await.unwrap();
-            let mut claimed = accepted.recv().await.unwrap().claim().unwrap();
+            let mut claimed = accepted.recv().await.unwrap().claim();
             if async_fallback {
                 // Park a half-written frame in FrameWriter so Drop takes the async fallback path.
                 let mut write_fut = std::pin::pin!(claimed.write_all(b"x"));
@@ -1583,7 +1664,7 @@ mod tests {
                 .write_all(&frame(CMD_SYN, sid, &[]))
                 .await
                 .unwrap();
-            drop(accepted.recv().await.unwrap().claim().unwrap());
+            drop(accepted.recv().await.unwrap().claim());
         }
         assert!(session.is_closed());
         assert!(connection_released(far_write).await);
@@ -2385,7 +2466,7 @@ mod tests {
             }
         }
         impl Stream for Refusing {
-            concord_common::stream_policy!(default: read_requirements, write_requirements, poll_read_buffer, poll_write_buffer, tcp, peer_addr, needs_handshake, direct, into_tcp, into_split);
+            concord_common::stream_policy!(default: read_requirements, write_requirements, poll_read_buffer, poll_write_buffer, tcp, peer_addr, needs_handshake, direct, into_tcp, into_split, write_closed);
         }
 
         let (near, far) = duplex(64);
@@ -2590,7 +2671,7 @@ mod tests {
 
     impl Stream for Stalling {
         concord_common::stream_policy!(own: into_split;
-            default: read_requirements, write_requirements, poll_read_buffer, poll_write_buffer, tcp, peer_addr, needs_handshake, direct, into_tcp);
+            default: read_requirements, write_requirements, poll_read_buffer, poll_write_buffer, tcp, peer_addr, needs_handshake, direct, into_tcp, write_closed);
 
         fn into_split(self: Box<Self>) -> (BoxRead, BoxWrite) {
             let Stalling {

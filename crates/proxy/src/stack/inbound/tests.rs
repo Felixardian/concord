@@ -126,7 +126,6 @@ impl Rig {
             &StackConfig {
                 addrs: vec![NODE_V4, NODE_V6],
                 mtu: 1280,
-                gso: false,
             },
             None,
             &tasks,
@@ -469,7 +468,6 @@ async fn a_dropped_write_back_withdraws_its_waiter() {
         &StackConfig {
             addrs: vec!["10.9.0.1".parse().unwrap()],
             mtu: 1400,
-            gso: false,
         },
         None,
         &crate::testing::test_tasks(),
@@ -481,7 +479,11 @@ async fn a_dropped_write_back_withdraws_its_waiter() {
     };
     let from = Address::new("10.9.0.1", 53);
     let noop = &mut Context::from_waker(std::task::Waker::noop());
-    let full = (0..4096).any(|_| reply.poll_write_back(noop, &[0; 1024], &from).is_pending());
+    let full = (0..4096).any(|_| {
+        reply
+            .poll_write_back(noop, None, &[0; 1024], &from)
+            .is_pending()
+    });
     assert!(full);
     let waiter = Arc::new(Unwoken);
     let waker = std::task::Waker::from(waiter.clone());

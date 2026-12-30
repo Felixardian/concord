@@ -179,9 +179,13 @@ struct EngineFixture {
 
 impl EngineFixture {
     async fn new_async() -> Self {
+        Self::on(crate::HostProfile::native()).await
+    }
+
+    async fn on(host: crate::HostProfile) -> Self {
         let dir = tempfile::tempdir().unwrap();
         let engine = Engine::new(EngineConfig {
-            host: crate::HostProfile::native(),
+            host,
             platform: Arc::new(concord_platform::NativePlatform::default()) as Arc<dyn Platform>,
             sink: Arc::new(QuietSink) as Arc<dyn EventSink>,
         });
@@ -255,6 +259,7 @@ impl EngineFixture {
                 rematch_name: String::new(),
                 special_rules: String::new(),
                 special_proxy: String::new(),
+                dscp: 0,
             },
             Box::new([Arc::from("DIRECT")]),
             Box::new([]),
@@ -274,6 +279,7 @@ impl EngineFixture {
         let base_env = runtime.outbounds.env();
         let deps = GroupDeps {
             selections: Arc::default(),
+            memory: Arc::default(),
             env: Arc::new(move |_| (*base_env).clone()),
             fetcher: self.engine.resources.fetcher().clone(),
             events: self.engine.env.events.clone(),
@@ -303,6 +309,7 @@ impl EngineFixture {
             upstreams: self.engine.env.tunnel.dns_upstreams(),
             live: concord_tunnel::LiveOptions::default(),
             refuse_all: false,
+            pinned: Box::default(),
         });
         self.engine.env.tunnel.install(spy_runtime);
         resets

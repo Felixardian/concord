@@ -23,6 +23,7 @@ pub struct RouteCounters {
     watched: RouteWatch,
     sink: Arc<dyn EventSink>,
     rule_sets: watch::Sender<()>,
+    changes: watch::Sender<()>,
 }
 
 impl RouteCounters {
@@ -33,6 +34,7 @@ impl RouteCounters {
             watched: RouteWatch::default(),
             sink,
             rule_sets: watch::Sender::new(()),
+            changes: watch::Sender::new(()),
         }
     }
 
@@ -43,6 +45,11 @@ impl RouteCounters {
 
     pub(crate) fn rule_sets(&self) -> watch::Receiver<()> {
         self.rule_sets.subscribe()
+    }
+
+    /// Wakes for every move of the route; those not yet seen count as one.
+    pub(crate) fn changes(&self) -> watch::Receiver<()> {
+        self.changes.subscribe()
     }
 
     pub fn stamp(&self) -> RouteStamp {
@@ -69,6 +76,7 @@ impl RouteCounters {
             view.running = self.life.is_running();
         }
         view.stamp.version += 1;
+        self.changes.send_replace(());
         if self.watched.0.load(Ordering::SeqCst) {
             let notify = self.sink.enqueue_route(*view);
             drop(view);

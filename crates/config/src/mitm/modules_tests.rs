@@ -562,3 +562,28 @@ fn logs_name_a_module_by_the_start_of_a_long_name() {
     module.def.meta.name = Some("名".repeat(1000));
     assert_eq!(*module.origin(), format!("{}… (7)", "名".repeat(200)));
 }
+
+#[test]
+fn a_modules_rule_sets_are_fetched_as_the_user_agent_it_names() {
+    let text = "[Rule]\nRULE-SET,https://rules.test/ads.list,REJECT\n";
+    let named = "      user-agent: Mine/1\n      text:";
+    let module = inline("a", text).replace("      text:", named);
+    let loaded = profile(&module, BTreeMap::new());
+    assert_eq!(
+        loaded.rule_providers[0].raw["header"],
+        json!({"User-Agent": ["Mine/1"]})
+    );
+}
+
+#[test]
+fn only_the_rule_sets_a_module_brought_are_marked_as_its_own() {
+    let module = inline("a", "[Rule]\nRULE-SET,https://rules.test/ads.list,REJECT\n");
+    let brought = profile(&module, BTreeMap::new()).rule_providers.remove(0);
+    assert!(brought.from_module);
+    let own = format!(
+        "{module}rule-providers:\n  {}: {{type: file, behavior: domain, path: own.txt}}\n",
+        brought.name
+    );
+    let kept = profile(&own, BTreeMap::new()).rule_providers.remove(0);
+    assert!(!kept.from_module, "{kept:?}");
+}

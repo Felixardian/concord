@@ -44,6 +44,10 @@ pub trait Attached: Send {
     /// Bytes moved so far: from the stack to the socket, and from the socket to the stack.
     fn moved(&self) -> (u64, u64);
 
+    /// Bytes that move after this wake the task last given to `poll_done`, once. Bytes that moved
+    /// just before may not, so read `moved` again after it.
+    fn wake_on_move(&self);
+
     /// Ready once both directions closed, or with the error that ended the connection.
     /// Dropping it before then aborts the connection.
     fn poll_done(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>>;
@@ -139,6 +143,13 @@ impl<T: Stream> IntoBoxStream for T {
     }
 }
 
+/// The direction a caller wants to move bytes in past a stream's own I/O.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum IoSide {
+    Read,
+    Write,
+}
+
 /// A bidirectional byte stream. Framed or buffered `Stream` layers follow Tokio's
 /// `AsyncWrite` contract: `poll_write` may return `Ready(Ok(n))` once a record is accepted
 /// into its internal buffer while still draining to the inner transport, so callers
@@ -173,8 +184,9 @@ pub trait Stream: AsyncRead + AsyncWrite + IntoBoxStream + Send + Unpin + 'stati
         poll_write_buffer(self, cx, buffer)
     }
 
-    /// Some only on a bare TCP socket, which `relay` may move bytes between with splice.
-    fn tcp(&self) -> Option<&tokio::net::TcpStream> {
+    /// Some only while `side` is a bare TCP socket, which `relay` may move bytes through with splice.
+    /// A layer that is done in one direction exposes that one before the other.
+    fn tcp(&self, _side: IoSide) -> Option<&tokio::net::TcpStream> {
         None
     }
 
@@ -191,6 +203,12 @@ pub trait Stream: AsyncRead + AsyncWrite + IntoBoxStream + Send + Unpin + 'stati
 
     /// True while a lazy protocol header still waits for the first write.
     fn needs_handshake(&self) -> bool {
+        false
+    }
+
+    /// True once nothing written can reach the peer, though reads may still have its bytes. A relay
+    /// then has nothing to wait for past the end of those reads.
+    fn write_closed(&self) -> bool {
         false
     }
 
@@ -219,7 +237,7 @@ pub type BoxStream = Box<dyn Stream>;
 /// ```ignore
 /// impl<S: Stream> Stream for Wrapper<S> {
 ///     stream_policy!(inner;
-///         forward: read_requirements, poll_read_buffer, peer_addr;
+///         forward: read_requirements, poll_read_buffer, peer_addr, write_closed;
 ///         own: write_requirements, poll_write_buffer;
 ///         default: tcp, needs_handshake, direct, into_split, into_tcp);
 /// }
@@ -244,6 +262,7 @@ macro_rules! stream_policy {
         $crate::stream_policy!(@forward [$($pre)*] [$($post)*] into_tcp);
         $crate::stream_policy!(@forward [$($pre)*] [$($post)*] peer_addr);
         $crate::stream_policy!(@forward [$($pre)*] [$($post)*] needs_handshake);
+        $crate::stream_policy!(@forward [$($pre)*] [$($post)*] write_closed);
         $crate::stream_policy!(@forward [$($pre)*] [$($post)*] direct);
         $crate::stream_policy!(@forward [$($pre)*] [$($post)*] into_split);
     };
@@ -255,6 +274,7 @@ macro_rules! stream_policy {
     (@known into_tcp) => {};
     (@known peer_addr) => {};
     (@known needs_handshake) => {};
+    (@known write_closed) => {};
     (@known direct) => {};
     (@known into_split) => {};
     (@forward [$($pre:tt)*] [$($post:tt)*] into_split) => {
@@ -297,8 +317,8 @@ macro_rules! stream_policy {
         }
     };
     (@forward [$($pre:tt)*] [$($post:tt)*] tcp) => {
-        fn tcp(&self) -> ::std::option::Option<&::tokio::net::TcpStream> {
-            $crate::Stream::tcp(&$($pre)* self $($post)*)
+        fn tcp(&self, side: $crate::IoSide) -> ::std::option::Option<&::tokio::net::TcpStream> {
+            $crate::Stream::tcp(&$($pre)* self $($post)*, side)
         }
     };
     (@forward [* *] [] into_tcp) => {
@@ -319,6 +339,11 @@ macro_rules! stream_policy {
     (@forward [$($pre:tt)*] [$($post:tt)*] needs_handshake) => {
         fn needs_handshake(&self) -> bool {
             $crate::Stream::needs_handshake(&$($pre)* self $($post)*)
+        }
+    };
+    (@forward [$($pre:tt)*] [$($post:tt)*] write_closed) => {
+        fn write_closed(&self) -> bool {
+            $crate::Stream::write_closed(&$($pre)* self $($post)*)
         }
     };
     (@forward [$($pre:tt)*] [$($post:tt)*] direct) => {
@@ -343,7 +368,7 @@ macro_rules! stream_policy {
 
 impl Stream for tokio::net::TcpStream {
     stream_policy!(own: poll_read_buffer, tcp, peer_addr, into_split, into_tcp;
-        default: read_requirements, write_requirements, poll_write_buffer, needs_handshake, direct);
+        default: read_requirements, write_requirements, poll_write_buffer, needs_handshake, direct, write_closed);
 
     fn poll_read_buffer(
         &mut self,
@@ -365,7 +390,7 @@ impl Stream for tokio::net::TcpStream {
         }
     }
 
-    fn tcp(&self) -> Option<&tokio::net::TcpStream> {
+    fn tcp(&self, _: IoSide) -> Option<&tokio::net::TcpStream> {
         Some(self)
     }
 
@@ -493,28 +518,9 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for PeekedStream<S> {
     }
 }
 
-struct PeekedRead {
-    replay: Replay,
-    inner: BoxRead,
-}
-
-impl AsyncRead for PeekedRead {
-    fn poll_read(
-        self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-        buf: &mut ReadBuf<'_>,
-    ) -> Poll<io::Result<()>> {
-        let this = self.get_mut();
-        if this.replay.fill(buf) {
-            return Poll::Ready(Ok(()));
-        }
-        Pin::new(&mut this.inner).poll_read(cx, buf)
-    }
-}
-
 impl<S: Stream> Stream for PeekedStream<S> {
     stream_policy!(inner;
-        forward: read_requirements, write_requirements, poll_write_buffer;
+        forward: read_requirements, write_requirements, poll_write_buffer, write_closed;
         own: into_split, poll_read_buffer, tcp, direct, into_tcp;
         default: peer_addr, needs_handshake);
 
@@ -541,13 +547,13 @@ impl<S: Stream> Stream for PeekedStream<S> {
     fn into_split(self: Box<Self>) -> (BoxRead, BoxWrite) {
         let PeekedStream { replay, inner } = *self;
         let (inner, write) = Box::new(inner).into_split();
-        (Box::new(PeekedRead { replay, inner }), write)
+        (Box::new(PeekedStream { replay, inner }), write)
     }
 
     /// Once the head is replayed nothing is left above the socket, so `relay` may splice.
-    fn tcp(&self) -> Option<&tokio::net::TcpStream> {
+    fn tcp(&self, side: IoSide) -> Option<&tokio::net::TcpStream> {
         if self.buffered().is_empty() {
-            self.inner.tcp()
+            self.inner.tcp(side)
         } else {
             None
         }
@@ -618,6 +624,7 @@ mod tests {
                 mtu: 3,
                 front: 5,
                 rear: 7,
+                ..BufferRequirements::default()
             },
         )
         .unwrap();
@@ -776,10 +783,10 @@ mod tests {
     async fn the_socket_shows_through_once_the_head_is_replayed() {
         let (client, mut accepted) = concord_test_support::tcp_pair().await;
         let mut stream = PeekedStream::new(b"head".to_vec(), client);
-        assert!(stream.tcp().is_none());
+        assert!(stream.tcp(IoSide::Read).is_none());
         let mut head = [0u8; 4];
         stream.read_exact(&mut head).await.unwrap();
-        assert!(stream.tcp().is_some());
+        assert!(stream.tcp(IoSide::Read).is_some());
         accepted.write_all(b"tail").await.unwrap();
         accepted.shutdown().await.unwrap();
         let options = ReadBufferOptions::for_copy(Default::default(), Default::default()).unwrap();

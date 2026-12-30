@@ -163,7 +163,7 @@ mod tests {
 
     fn collect_rs_sources(dir: &Path, out: &mut Vec<String>) {
         let mut files = Vec::new();
-        crate::stream_policy::rust_files(dir, &mut files).expect("list rs sources");
+        crate::sources::rust_files(dir, &mut files).expect("list rs sources");
         out.extend(
             files
                 .iter()

@@ -9,6 +9,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use aws_lc_rs::constant_time::verify_slices_are_equal;
+use concord_common::addr::join_host_port;
 use concord_common::serve::HANDSHAKE_TIMEOUT;
 use concord_common::sync::lock;
 use concord_common::{BoxStream, PeekedStream};
@@ -308,11 +309,7 @@ impl ShadowTlsServer {
         if !literal
             && (wildcard == WildcardSni::All || (authenticated && wildcard == WildcardSni::Authed))
         {
-            target.server = if name.contains(':') {
-                format!("[{name}]:443")
-            } else {
-                format!("{name}:443")
-            };
+            target.server = join_host_port(name, 443);
         }
         target
     }

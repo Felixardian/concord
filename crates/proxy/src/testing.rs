@@ -15,16 +15,28 @@ use concord_common::PacketSessionExt as _;
 use concord_common::sync::lock;
 use concord_common::{
     Address, BoxStream, CoreError, DialCx, DialEnv, HostResolver, Initiator, IpVersion, LookupIps,
-    NodeDialer, NullSink, PacketBuf, PacketSession, SockOpts,
+    NodeDialer, NullSink, PacketBuf, PacketSession, SockOpts, SocketFactory, UdpPayload,
 };
 use concord_net::Sockets;
 use concord_platform::NativePlatform;
 use futures_util::task::AtomicWaker;
 
+#[path = "tests/alloc.rs"]
+pub(crate) mod alloc;
+mod gate;
+mod handover;
+mod idle;
 mod link;
+mod open;
 mod relay;
 
+pub(crate) use gate::{
+    Gate, assert_flush_frees, assert_shutdown_resumes, poll_flush, poll_write, wait_for_read,
+};
+pub(crate) use handover::assert_reads_are_handed_over;
+pub(crate) use idle::{echo_once, lets_go_when_idle, lets_go_when_idle_at};
 pub(crate) use link::link;
+pub(crate) use open::{pattern, read_with, refused, trickle};
 pub(crate) use relay::{outbound, send_round};
 
 pub(crate) struct IpOnly;
@@ -433,6 +445,49 @@ pub(crate) fn test_env_with(nodes: Arc<dyn NodeDialer>) -> DialEnv {
     }
 }
 
+/// The machine's sockets, with a second handle on every UDP one and a network that can go away.
+pub(crate) struct WatchedSockets {
+    inner: Arc<dyn SocketFactory>,
+    pub(crate) offline: AtomicBool,
+    pub(crate) binds: AtomicUsize,
+    pub(crate) udp: Mutex<Vec<std::net::UdpSocket>>,
+}
+
+impl WatchedSockets {
+    pub(crate) fn env() -> (Arc<Self>, DialEnv) {
+        let env = test_env();
+        let watched = Arc::new(WatchedSockets {
+            inner: env.sockets.clone(),
+            offline: AtomicBool::new(false),
+            binds: AtomicUsize::new(0),
+            udp: Mutex::default(),
+        });
+        let sockets = watched.clone();
+        (watched, DialEnv { sockets, ..env })
+    }
+}
+
+#[async_trait]
+impl SocketFactory for WatchedSockets {
+    async fn connect_tcp(
+        &self,
+        target: SocketAddr,
+        opts: &SockOpts,
+    ) -> io::Result<tokio::net::TcpStream> {
+        self.inner.connect_tcp(target, opts).await
+    }
+
+    fn bind_udp(&self, peer: IpAddr, opts: &SockOpts) -> io::Result<tokio::net::UdpSocket> {
+        self.binds.fetch_add(1, Ordering::SeqCst);
+        if self.offline.load(Ordering::SeqCst) {
+            return Err(io::ErrorKind::NetworkUnreachable.into());
+        }
+        let socket = self.inner.bind_udp(peer, opts)?.into_std()?;
+        lock(&self.udp).push(socket.try_clone()?);
+        tokio::net::UdpSocket::from_std(socket)
+    }
+}
+
 /// A QUIC server on a loopback port with a throwaway certificate; `wrap` can put
 /// something between the UDP socket and quinn.
 pub(crate) fn quic_server(
@@ -730,6 +785,30 @@ pub(crate) async fn gun_window4_client(
     assert_eq!(ack, [0xAA]);
     drop(warmup);
     gun
+}
+
+/// `session` must lend the same buffer again to a client that refuses it at first.
+pub(crate) async fn recv_in_place(session: &dyn PacketSession) -> (Vec<u8>, Address) {
+    let mut lent = Vec::new();
+    std::future::poll_fn(|cx| {
+        session.poll_lend(cx, &mut |cx, payload, from| {
+            let UdpPayload::Borrowed(data) = payload else {
+                panic!("the session copied a datagram out of its buffer");
+            };
+            lent.push((data.as_ptr().addr(), data.to_vec(), from.clone()));
+            if lent.len() == 1 {
+                cx.waker().wake_by_ref();
+                return Err(from);
+            }
+            Ok(())
+        })
+    })
+    .await
+    .unwrap();
+    assert_eq!(lent.len(), 2);
+    assert_eq!(lent[0], lent[1], "another datagram, or a copy");
+    let (_, data, from) = lent.remove(0);
+    (data, from)
 }
 
 /// Fills `session` until it takes no more, then drops a send that waits and checks that

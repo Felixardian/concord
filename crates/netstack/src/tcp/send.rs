@@ -117,35 +117,37 @@ impl Tcb {
             window: window.min(65_535) as u16,
         };
         let offset = seq.since(self.send_base) as usize;
-        let checksum = egress.checksum();
         let segment = u16::try_from(segment)
             .ok()
             .filter(|&segment| segment > 0 && payload > usize::from(segment));
+        let checksum = match segment {
+            Some(_) => egress.gso_checksum(),
+            None => egress.checksum(),
+        };
         let mut head = [0u8; MAX_HEAD];
         let mut slices = [IoSlice::new(&[]); PAYLOAD_SLICES];
         let mut encoded = false;
         let direct = if payload > 0
-            && checksum == L4Checksum::Pseudo
+            && (checksum == L4Checksum::Pseudo
+                || egress.sums_in_place(
+                    ip_header_len(self.remote.ip()) + TCP_HEADER + options_len(&options) + payload,
+                ))
             && let Some(count) = state.send.slices_at(offset, payload, &mut slices)
-            && let Some(head_len) = emit_tcp_head(&mut head, &header, &options, payload)
+            && let Some(parts) = slices.get(..count)
+            && let Some(head_len) = emit_tcp_head(&mut head, &header, &options, parts, checksum)
         {
             encoded = true;
             egress.send_in_place(
                 segment.unwrap_or(0),
                 head.get(..head_len).unwrap_or_default(),
-                slices.get(..count).unwrap_or_default(),
+                parts,
             )
         } else {
             false
         };
         let sent = direct || {
-            let emit_checksum = if segment.is_some() {
-                egress.gso_checksum()
-            } else {
-                checksum
-            };
             let mut build = |buf: &mut [u8]| {
-                let result = emit_tcp(buf, &header, &options, payload, emit_checksum, |body| {
+                let result = emit_tcp(buf, &header, &options, payload, checksum, |body| {
                     if payload == 0 {
                         return Some(());
                     }

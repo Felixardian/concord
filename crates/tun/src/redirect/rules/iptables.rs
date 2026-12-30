@@ -90,14 +90,10 @@ impl Table {
 }
 
 fn prefixes(set: &IpCidrSet, family: Family) -> Vec<(IpAddr, u8)> {
-    let mut out = Vec::new();
-    let _ = set.try_prefixes(|prefix| {
-        if prefix.0.is_ipv4() == (family == Family::V4) {
-            out.push(prefix);
-        }
-        Ok::<_, std::convert::Infallible>(())
-    });
-    out
+    set.prefixes()
+        .filter(|net| net.is_ipv4() == (family == Family::V4))
+        .map(|net| (net.addr, net.prefix))
+        .collect()
 }
 
 fn source_mac([a, b, c, d, e, f]: [u8; 6]) -> String {
@@ -194,7 +190,7 @@ impl Inputs<'_> {
         } else {
             nat.rule(ROUTED, format!("-g {TAKE}"));
         }
-        if self.resolver(family).is_some() {
+        if self.options.resolver(family).is_some() {
             for to in self.hijacked(family) {
                 let to = to.map(|ip| format!("-d {ip} ")).unwrap_or_default();
                 for protocol in ["udp", "tcp"] {
@@ -224,7 +220,7 @@ impl Inputs<'_> {
         nat.chain(DNS);
         nat.chain(LOCAL);
         let local = prefixes(self.local, family);
-        if let Some(resolver) = self.resolver(family) {
+        if let Some(resolver) = self.options.resolver(family) {
             for (address, bits) in &local {
                 nat.rule(
                     DNS,

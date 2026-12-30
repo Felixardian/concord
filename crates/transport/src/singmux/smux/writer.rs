@@ -5,7 +5,9 @@ use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll, Waker, ready};
 
+use bytes::Bytes;
 use concord_common::BoxWrite;
+use concord_common::stream_buffer::StreamBuffer;
 use concord_common::sync::lock;
 use tokio::io::AsyncWrite;
 use tokio::sync::oneshot;
@@ -13,7 +15,7 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tokio::task::coop;
 use tokio_util::sync::PollSemaphore;
 
-use super::VERSION;
+use super::{HEADER, VERSION};
 
 /// Data frames waiting for the connection, as many as a stream may leave behind its own
 /// write; the frame being written comes on top.
@@ -22,13 +24,15 @@ pub(super) const DEPTH: usize = 64;
 pub(super) const MAX_CONTROL: usize = 3072;
 
 pub(super) fn put_frame(out: &mut Vec<u8>, cmd: u8, sid: u32, payload: &[u8]) {
-    let len = u16::try_from(payload.len())
-        .unwrap_or(u16::MAX)
-        .to_le_bytes();
-    let [s0, s1, s2, s3] = sid.to_le_bytes();
-    out.reserve(8 + payload.len());
-    out.extend_from_slice(&[VERSION, cmd, len[0], len[1], s0, s1, s2, s3]);
+    out.reserve(HEADER + payload.len());
+    out.extend_from_slice(&frame_head(cmd, sid, payload.len()));
     out.extend_from_slice(payload);
+}
+
+pub(super) fn frame_head(cmd: u8, sid: u32, len: usize) -> [u8; HEADER] {
+    let [l0, l1] = u16::try_from(len).unwrap_or(u16::MAX).to_le_bytes();
+    let [s0, s1, s2, s3] = sid.to_le_bytes();
+    [VERSION, cmd, l0, l1, s0, s1, s2, s3]
 }
 
 fn broken() -> io::Error {
@@ -37,9 +41,9 @@ fn broken() -> io::Error {
 
 pub(super) enum Item {
     /// Holds its place in the queue until the connection's writer takes it.
-    Data(Vec<u8>, OwnedSemaphorePermit),
+    Data(StreamBuffer, OwnedSemaphorePermit),
     /// A SYN, FIN or NOP, counted by the queue while it waits.
-    Control(Vec<u8>),
+    Control(StreamBuffer),
     /// Answered once everything queued before it has been flushed.
     Flush(oneshot::Sender<()>),
 }
@@ -69,8 +73,7 @@ struct Queue {
 
 struct Out {
     io: Option<BoxWrite>,
-    frame: Vec<u8>,
-    off: usize,
+    frame: StreamBuffer,
     unflushed: bool,
     flush: Option<oneshot::Sender<()>>,
     driver: Option<Waker>,
@@ -115,14 +118,26 @@ impl Port {
         cx: &mut Context<'_>,
         make: impl FnOnce(&mut Vec<u8>),
     ) -> Poll<io::Result<()>> {
+        self.poll_send_frame(cx, || {
+            let mut frame = Vec::new();
+            make(&mut frame);
+            Ok(Bytes::from(frame).into())
+        })
+    }
+
+    /// As [`poll_send`](Self::poll_send), for a frame that may be the caller's own buffer.
+    pub(super) fn poll_send_frame(
+        &mut self,
+        cx: &mut Context<'_>,
+        make: impl FnOnce() -> io::Result<StreamBuffer>,
+    ) -> Poll<io::Result<()>> {
         let Some(room) = self.room.as_mut() else {
             return Poll::Ready(Err(broken()));
         };
         let Some(place) = ready!(room.poll_acquire(cx)) else {
             return Poll::Ready(Err(broken()));
         };
-        let mut frame = Vec::new();
-        make(&mut frame);
+        let frame = make()?;
         self.queued();
         Poll::Ready(self.writer.push(Item::Data(frame, place)))
     }
@@ -156,8 +171,7 @@ impl FrameWriter {
             room: Arc::new(Semaphore::new(DEPTH)),
             out: Mutex::new(Out {
                 io: Some(io),
-                frame: Vec::new(),
-                off: 0,
+                frame: StreamBuffer::default(),
                 unflushed: false,
                 flush: None,
                 driver: None,
@@ -210,7 +224,7 @@ impl FrameWriter {
     pub(super) fn send_control(&self, make: impl FnOnce(&mut Vec<u8>)) -> io::Result<()> {
         let mut frame = Vec::new();
         make(&mut frame);
-        self.push(Item::Control(frame))
+        self.push(Item::Control(Bytes::from(frame).into()))
     }
 
     /// Writes what is queued, ready only once the queue has ended and been flushed. The
@@ -241,7 +255,6 @@ impl FrameWriter {
         let Out {
             io,
             frame,
-            off,
             unflushed,
             flush,
             driver,
@@ -253,13 +266,14 @@ impl FrameWriter {
         let Some(io) = io.as_mut() else {
             return Poll::Ready(Err(broken()));
         };
-        while let Some(rest) = frame.get(*off..).filter(|rest| !rest.is_empty()) {
-            match ready!(Pin::new(&mut *io).poll_write(cx, rest))? {
+        while !frame.is_empty() {
+            match ready!(Pin::new(&mut *io).poll_write(cx, frame.as_slice()))? {
                 0 => return Poll::Ready(Err(io::ErrorKind::WriteZero.into())),
-                n => *off += n,
+                n => frame.consume(n)?,
             }
             *unflushed = true;
         }
+        *frame = StreamBuffer::default();
         if flush.is_some() {
             if *unflushed {
                 ready!(Pin::new(&mut *io).poll_flush(cx))?;
@@ -275,12 +289,10 @@ impl FrameWriter {
         match item {
             Poll::Ready(Some(Item::Data(next, place))) => {
                 *frame = next;
-                *off = 0;
                 *spent = Some(place);
             }
             Poll::Ready(Some(Item::Control(next))) => {
                 *frame = next;
-                *off = 0;
             }
             Poll::Ready(Some(Item::Flush(done))) => *flush = Some(done),
             Poll::Ready(None) | Poll::Pending if *unflushed => {
@@ -328,7 +340,6 @@ impl FrameWriter {
         let parked = lock(&self.queue).driver.take();
         let (io, frame, flush, driver) = {
             let mut out = lock(&self.out);
-            out.off = 0;
             (
                 out.io.take(),
                 std::mem::take(&mut out.frame),
@@ -344,5 +355,37 @@ impl FrameWriter {
 
     pub(super) fn close(&self) {
         self.finish(self.seal());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::wire_gate::WireGate;
+
+    #[test]
+    fn a_frame_stays_while_half_of_it_waits_and_is_freed_once_written() {
+        let wire = WireGate::default();
+        let writer = FrameWriter::new(Box::new(wire.clone()));
+        let mut want = Vec::new();
+        put_frame(&mut want, 2, 3, &[7; 1000]);
+        let queue = || writer.send_control(|frame| frame.extend_from_slice(&want));
+        queue().unwrap();
+        wire.turns(&[10, 0]);
+        wire.lock().flush_waits = true;
+        let mut cx = Context::from_waker(Waker::noop());
+        assert!(writer.drive(&mut cx).is_pending());
+        assert_eq!(lock(&writer.out).frame.as_slice(), &want[10..]);
+        assert!(writer.drive(&mut cx).is_pending());
+        assert!(lock(&writer.out).frame.is_empty());
+        assert!(lock(&writer.out).unflushed);
+        assert_eq!(wire.lock().written, want);
+
+        wire.lock().flush_waits = false;
+        queue().unwrap();
+        wire.turns(&[10, 0]);
+        assert!(writer.poll_shutdown(&mut cx).is_pending());
+        assert!(matches!(writer.poll_shutdown(&mut cx), Poll::Ready(Ok(()))));
+        assert_eq!(wire.lock().written, [&want[..], &want].concat());
     }
 }

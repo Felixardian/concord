@@ -57,7 +57,7 @@ impl H2Conn {
     /// A GOAWAY already read or spent stream ids rule a stream out, as in x/net/http2's
     /// `CanTakeNewRequest`; the peer's stream limit does not.
     pub fn takes_streams(&self) -> bool {
-        if !self.activity.running() {
+        if !self.activity.running() || self.activity.silent() {
             return false;
         }
         let Ok(mut requests) = self.requests() else {
@@ -76,6 +76,17 @@ impl H2Conn {
         requests
             .and_then(|requests| catch_unwind(AssertUnwindSafe(|| requests.clone())).ok())
             .ok_or_else(|| io::ErrorKind::BrokenPipe.into())
+    }
+
+    /// Whether the peer takes extended CONNECT (RFC 8441), which only its SETTINGS tell. Needs a
+    /// connection with a ping interval.
+    pub async fn extended_connect(&self) -> io::Result<bool> {
+        let requests = self.requests()?;
+        if requests.is_extended_connect_protocol_enabled() {
+            return Ok(true);
+        }
+        self.activity.settings().await?;
+        Ok(requests.is_extended_connect_protocol_enabled())
     }
 
     /// A CONNECT left unanswered has the peer pinged.

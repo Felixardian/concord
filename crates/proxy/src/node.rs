@@ -2,33 +2,16 @@ use std::io;
 use std::net::SocketAddr;
 use std::sync::Arc;
 
+use concord_common::addr::join_host_port;
 use concord_common::dial::{POOL_DIALS, refuse_loop};
 use concord_common::{
     Address, BoxStream, ConnStep, DialCx, DialEnv, Initiator, IpVersion, OutboundInfo,
     OutboundKind, PacketSession, SockOpts, Tasks,
 };
-use concord_config::proxy::{CommonOpts, IpVersionPref, ProxyDef};
+use concord_config::proxy::{CommonOpts, ProxyDef};
 use concord_net::{dial_each, dial_stream};
 use concord_tls::{TlsConn, TlsConnector};
 use concord_transport::{DialScope, TransportStack};
-
-pub(crate) fn join_host_port(host: &str, port: u16) -> String {
-    if host.contains(':') && !host.starts_with('[') {
-        format!("[{host}]:{port}")
-    } else {
-        format!("{host}:{port}")
-    }
-}
-
-pub(crate) fn ip_version(pref: IpVersionPref) -> IpVersion {
-    match pref {
-        IpVersionPref::Dual => IpVersion::Dual,
-        IpVersionPref::V4 => IpVersion::Ipv4,
-        IpVersionPref::V6 => IpVersion::Ipv6,
-        IpVersionPref::V4Prefer => IpVersion::Ipv4Prefer,
-        IpVersionPref::V6Prefer => IpVersion::Ipv6Prefer,
-    }
-}
 
 /// How a node reaches its own server: directly, or through another node by name.
 #[derive(Clone)]
@@ -49,7 +32,7 @@ impl Egress {
             via: Some(common.dialer_proxy.as_str())
                 .filter(|via| !via.is_empty())
                 .map(Arc::from),
-            version: ip_version(common.ip_version),
+            version: common.ip_version,
             interface: Some(common.interface_name.as_str())
                 .filter(|name| !name.is_empty())
                 .map(Arc::from),
@@ -71,8 +54,12 @@ impl Egress {
         udp: bool,
     ) -> OutboundInfo {
         OutboundInfo {
+            name: self.name.clone(),
+            kind,
+            addr: Arc::from(join_host_port(server.trim_matches(['[', ']']), port)),
+            udp,
+            provider: None,
             ip_version: self.version,
-            ..info(self.name.clone(), kind, server, port, udp)
         }
     }
 
@@ -81,8 +68,8 @@ impl Egress {
     }
 
     pub(crate) fn underlay(&self) -> concord_common::Underlay<'_> {
-        match self.via {
-            Some(_) => concord_common::Underlay::Dialer,
+        match self.via() {
+            Some(via) => concord_common::Underlay::Dialer(via),
             None => concord_common::Underlay::Own,
         }
     }
@@ -194,23 +181,6 @@ pub(crate) async fn resolve_server(
         }
     };
     Ok(cx.env.sockets.ip4p(resolved))
-}
-
-pub(crate) fn info(
-    name: impl Into<Arc<str>>,
-    kind: OutboundKind,
-    server: &str,
-    port: u16,
-    udp: bool,
-) -> OutboundInfo {
-    OutboundInfo {
-        name: name.into(),
-        kind,
-        addr: Arc::from(join_host_port(server, port)),
-        udp,
-        provider: None,
-        ip_version: IpVersion::Dual,
-    }
 }
 
 /// The server connection of a node: dial, TLS, then the transport layers.

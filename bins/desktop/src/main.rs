@@ -269,7 +269,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn desktop_control_reports_process_elevation_and_enforces_embedded_read_scope() {
         use concord_api::ControlService;
-        use concord_proto::types::{ConfigDecryptParams, ConfigValidateParams, Output, ProfileRef};
+        use concord_proto::types::{ConfigValidateParams, ProfileRef};
 
         let embedded = super::control(false, false);
         assert_eq!(embedded.info().platform.privileged, super::is_privileged());
@@ -302,21 +302,20 @@ mod tests {
                 .is_empty()
         );
 
-        let embedded_decrypt = embedded
-            .config_decrypt(ConfigDecryptParams {
-                profile,
-                key: String::new(),
-                output: Output::Inline { inline: true },
-            })
-            .await;
+        let refused = !embedded
+            .config_validate(ConfigValidateParams { profile })
+            .await
+            .unwrap()
+            .issues
+            .is_empty();
         if super::is_privileged() {
             assert!(
-                embedded_decrypt.is_err(),
+                refused,
                 "elevated desktop embedded Control must fail closed before core.init"
             );
         } else {
             assert!(
-                embedded_decrypt.is_ok(),
+                !refused,
                 "unprivileged desktop embedded Control must allow reads before core.init"
             );
         }

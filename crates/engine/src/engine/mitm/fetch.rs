@@ -11,17 +11,27 @@ use concord_common::sync::lock;
 use concord_common::{ResourceKind, ResourcePhase, ResourceUpdate};
 use concord_config::mitm::modules::stored_name_of;
 use concord_config::mitm::text::shown_start;
-use concord_download::Spilled;
+use concord_download::{Spilled, digest_open_stream, download_spilled};
+use concord_group::{Response, ask_unless, read_response};
 use concord_mitm::{Mitm, SectionError};
 use tokio_util::sync::CancellationToken;
 
 use super::super::disk;
 use super::super::index::{FetchFailure, Index, managed_path, staging_dir};
-use super::{Applied, ModuleRefresh, Profile, Refetch, ResourceStore, StoreState};
-use crate::error::Failure;
-use crate::resources::{digest_open_stream, download_spilled_ok, rule_set_request};
+use super::{Applied, ModuleRefresh, Refetch, ResourceStore, StoreState};
+use crate::error::{Failure, ResourceError};
+use crate::resources::rule_set_request;
 
-type Fetched = Result<Spilled, FetchFailure>;
+/// The file a URL has now.
+struct Answer {
+    name: String,
+    size: u64,
+    etag: Option<String>,
+    /// `None` when it is the one `managed/` held as the request was sent.
+    body: Option<Spilled>,
+}
+
+type Fetched = Result<Answer, FetchFailure>;
 
 /// One URL's answer, numbered as its request was sent.
 struct Download {
@@ -35,6 +45,7 @@ struct RefreshJob {
     mitm: Arc<Mitm>,
     applied: Arc<Applied>,
     module_name: String,
+    user_agent: Option<String>,
     id: u64,
     cancel: CancellationToken,
 }
@@ -103,21 +114,29 @@ impl ResourceStore {
             next_refresh_id,
             ..
         } = &mut *state;
-        let Some(Profile { applied, refreshes }) = profile else {
+        let Some(profile) = profile else {
             return Ok(());
         };
+        let applied = Arc::clone(&profile.applied);
         let named: Vec<_> = applied
             .modules
             .iter()
             .filter(|module| match &which {
-                Refetch::Module(name) => module.spec.name == *name,
+                Refetch::Module(name) | Refetch::File(name, _) => module.spec.name == *name,
                 Refetch::Missing | Refetch::All => true,
             })
             .collect();
-        if let Refetch::Module(name) = &which
+        if let Refetch::Module(name) | Refetch::File(name, _) = &which
             && named.is_empty()
         {
             return Err(Failure::InvalidArguments(format!("no module named {name}")));
+        }
+        if let Refetch::File(name, url) = &which {
+            let mut resources = named.iter().flat_map(|module| &module.def.resources);
+            if !resources.any(|resource| resource.url == *url) {
+                let detail = format!("module {name} reads no file at {url}");
+                return Err(Failure::InvalidArguments(detail));
+            }
         }
         // With MITM off nothing compiles a fetched file, so a refresh could not refuse one.
         if !applied.section.enable {
@@ -131,12 +150,13 @@ impl ResourceStore {
                 .iter()
                 .map(|resource| &resource.url)
                 .filter(|url| seen.insert(url.as_str()))
-                .filter(|url| match which {
+                .filter(|url| match &which {
                     Refetch::Missing => !index
                         .urls
                         .get(*url)
                         .is_some_and(|entry| entry.file.is_some()),
                     Refetch::All | Refetch::Module(_) => true,
+                    Refetch::File(name, one) => *url == one && !profile.is_fetching(name, one),
                 })
                 .cloned()
                 .collect();
@@ -146,19 +166,22 @@ impl ResourceStore {
             *next_refresh_id += 1;
             let job = RefreshJob {
                 mitm: Arc::clone(&mitm),
-                applied: Arc::clone(applied),
+                applied: Arc::clone(&applied),
                 module_name: module.spec.name.clone(),
+                user_agent: module.spec.user_agent.clone(),
                 id: *next_refresh_id,
                 cancel: CancellationToken::new(),
             };
-            refreshes.insert(
-                job.module_name.clone(),
-                ModuleRefresh {
-                    id: job.id,
-                    fetching: urls.iter().cloned().collect(),
-                    _cancel: job.cancel.clone().drop_guard(),
-                },
-            );
+            let refreshes = profile.refreshes.entry(job.module_name.clone());
+            let refreshes = refreshes.or_default();
+            if !matches!(which, Refetch::File(..)) {
+                refreshes.clear();
+            }
+            refreshes.push(ModuleRefresh {
+                id: job.id,
+                fetching: urls.iter().cloned().collect(),
+                _cancel: job.cancel.clone().drop_guard(),
+            });
             self.enqueue_event(&job.module_name, ResourcePhase::Updating);
             let store = Arc::clone(self);
             applied
@@ -172,7 +195,7 @@ impl ResourceStore {
         let downloads = tokio::select! {
             biased;
             () = job.cancel.cancelled() => return,
-            downloads = self.download_all(urls) => downloads,
+            downloads = self.download_all(&job, urls) => downloads,
         };
         let _gate = tokio::select! {
             biased;
@@ -193,8 +216,9 @@ impl ResourceStore {
         let mut state = lock(&self.state);
         if Self::is_current(&state, &job)
             && let Some(profile) = &mut state.profile
+            && let Some(refreshes) = profile.refreshes.get_mut(&job.module_name)
         {
-            profile.refreshes.remove(&job.module_name);
+            refreshes.retain(|refresh| refresh.id != job.id);
             self.enqueue_event(&job.module_name, phase);
         }
     }
@@ -204,25 +228,25 @@ impl ResourceStore {
             .profile
             .as_ref()
             .and_then(|profile| profile.refreshes.get(&job.module_name))
-            .is_some_and(|refresh| refresh.id == job.id)
+            .is_some_and(|refreshes| refreshes.iter().any(|refresh| refresh.id == job.id))
     }
 
     /// Downloads `urls` under one permit. A URL that cannot be fetched or spilled records why,
     /// and the others still install.
-    async fn download_all(&self, urls: Vec<String>) -> Vec<Download> {
+    async fn download_all(&self, job: &RefreshJob, urls: Vec<String>) -> Vec<Download> {
         let _permit = self.downloads.acquire().await;
-        let staging = self.home.join(staging_dir());
         let mut downloads = Vec::with_capacity(urls.len());
         for url in urls {
+            let held = match job.applied.etag_support {
+                true => self.held(&url).await,
+                false => None,
+            };
             let request = {
                 let mut state = lock(&self.state);
                 state.next_request += 1;
                 state.next_request
             };
-            let fetched =
-                download_spilled_ok(&*self.fetcher, rule_set_request(&url), &self.home, &staging)
-                    .await
-                    .map_err(FetchFailure::of);
+            let fetched = self.download(job, &url, held).await;
             downloads.push(Download {
                 url,
                 request,
@@ -230,6 +254,48 @@ impl ResourceStore {
             });
         }
         downloads
+    }
+
+    /// The file of `url` and the ETag to ask with, if that file is as it was downloaded.
+    async fn held(&self, url: &str) -> Option<Answer> {
+        let entry = lock(&self.state).index.urls.get(url).cloned()?;
+        let answer = Answer {
+            name: entry.file?,
+            size: entry.size?,
+            etag: Some(entry.etag?),
+            body: None,
+        };
+        let (home, url) = (Arc::clone(&self.home), url.to_owned());
+        let checked = self.io_tasks.spawn_blocking(move || {
+            let file = home.open_read(home.join(managed_path(&answer.name))).ok()?;
+            let digest = digest_open_stream(file, DEFAULT_RESOURCE_LIMIT).ok()?;
+            (stored_name_of(&url, &digest) == answer.name).then_some(answer)
+        });
+        checked.await.ok().flatten()
+    }
+
+    async fn download(&self, job: &RefreshJob, url: &str, held: Option<Answer>) -> Fetched {
+        let mut request = rule_set_request(url);
+        let agent = job.user_agent.clone();
+        let agent = agent.map(|agent| ("User-Agent".to_owned(), agent));
+        request.headers.extend(agent);
+        if let Some(etag) = held.as_ref().and_then(|held| held.etag.as_deref()) {
+            ask_unless(etag, &mut request.headers);
+        }
+        let staging = self.home.join(staging_dir());
+        let (head, body) = download_spilled(&*self.fetcher, request, &self.home, &staging)
+            .await
+            .map_err(|err| FetchFailure::of(ResourceError::Fetch(err)))?;
+        let status = |code| FetchFailure::of(ResourceError::Status(code));
+        match read_response(held.is_some(), &head, body).map_err(status)? {
+            Response::NotModified => held.ok_or_else(|| status(head.status)),
+            Response::Body { body, etag } => Ok(Answer {
+                name: stored_name_of(url, &body.sha256()),
+                size: body.len(),
+                etag: etag.filter(|_| job.applied.etag_support),
+                body: Some(body),
+            }),
+        }
     }
 
     /// Records the requests among `answered` whose answer the index now holds.
@@ -318,6 +384,8 @@ impl ResourceStore {
                     return Err(FetchFailure::other(first));
                 }
                 failure.get_or_insert_with(|| first.to_string());
+                // Two candidates at once would be more than an iOS extension has room for.
+                drop(checked);
                 checked = job
                     .mitm
                     .prepare(Self::target(&index, &job.applied), &job.applied.tasks)
@@ -365,41 +433,45 @@ impl ResourceStore {
         };
         let now = unix_now();
         for (url, fetched) in downloads {
-            let entry = out.index.urls.entry(url.clone()).or_default();
-            let spilled = match fetched {
-                Ok(spilled) => spilled,
+            let entry = out.index.urls.entry(url).or_default();
+            let checked = fetched.and_then(|mut answer| {
+                let unwritten = match answer.body.take() {
+                    Some(body) => self.unwritten(&answer.name, body)?,
+                    None => None,
+                };
+                Ok((answer, unwritten))
+            });
+            let (answer, unwritten) = match checked {
+                Ok(checked) => checked,
                 Err(error) => {
                     out.failure.get_or_insert_with(|| error.detail.clone());
                     entry.error = Some(error);
                     continue;
                 }
             };
-            let name = stored_name_of(&url, &spilled.sha256());
-            // A file damaged on disk keeps its name, and is written again here.
-            let stale = match self.home.open_read(self.home.join(managed_path(&name))) {
-                Ok(held) => digest_open_stream(held, DEFAULT_RESOURCE_LIMIT)
-                    .map_or(true, |held| held != spilled.sha256()),
-                Err(err) if err.kind() == io::ErrorKind::NotFound => true,
-                Err(err) => {
-                    let error = FetchFailure::local(err);
-                    out.failure.get_or_insert_with(|| error.detail.clone());
-                    entry.error = Some(error);
-                    continue;
-                }
-            };
-            let renamed = entry.file.as_ref() != Some(&name);
+            let renamed = entry.file.as_ref() != Some(&answer.name);
             if renamed || entry.error.is_some() || entry.fetched_at.is_none() {
-                entry.file = Some(name.clone());
-                entry.size = Some(spilled.len());
+                entry.file = Some(answer.name.clone());
                 entry.error = None;
                 entry.fetched_at = Some(now);
             }
-            out.content |= renamed || stale;
-            if stale {
-                out.staged.push((name, spilled));
-            }
+            entry.size = Some(answer.size);
+            entry.etag = answer.etag;
+            out.content |= renamed || unwritten.is_some();
+            out.staged.extend(unwritten.map(|body| (answer.name, body)));
         }
         out
+    }
+
+    /// `body`, unless `managed/` holds it. A file damaged on disk keeps its name, and is written
+    /// again.
+    fn unwritten(&self, name: &str, body: Spilled) -> Result<Option<Spilled>, FetchFailure> {
+        let held = match self.home.open_read(self.home.join(managed_path(name))) {
+            Ok(held) => digest_open_stream(held, DEFAULT_RESOURCE_LIMIT).ok(),
+            Err(err) if err.kind() == io::ErrorKind::NotFound => None,
+            Err(err) => return Err(FetchFailure::local(err)),
+        };
+        Ok((held != Some(body.sha256())).then_some(body))
     }
 
     fn enqueue_event(&self, module_name: &str, phase: ResourcePhase) {

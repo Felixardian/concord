@@ -30,7 +30,7 @@ fn feed_all(sniffer: &mut QuicSniffer, packets: &[Vec<u8>]) {
 
 fn with_stale_keys(sniffer: &mut QuicSniffer, first_packet: &[u8]) {
     let r = reassembler_mut(sniffer);
-    let version = r.version_for(&first_packet[1..5]).unwrap();
+    let version = LongHeader::read(first_packet, None).unwrap().version;
     r.initial_keys
         .push(InitialKey::new(b"stale initial dcid", version).unwrap());
 }

@@ -47,6 +47,8 @@ pub(crate) struct Applied {
     /// The local resource files as the apply first read them; every compile of it reads these.
     pub(super) pins: Arc<concord_mitm::Pins>,
     pub(super) tasks: Tasks,
+    /// The profile's `etag-support`.
+    pub(super) etag_support: bool,
 }
 
 /// The files the modules in force carry in their own text, by name.
@@ -63,10 +65,12 @@ pub(super) enum Refetch {
     Missing,
     All,
     Module(String),
+    /// The file of a module at a URL.
+    File(String, String),
 }
 
-/// The refresh a module is on. Dropping it, as a newer refresh, profile or close does, stops
-/// that refresh unless it has already been admitted to publish.
+/// A refresh a module is on. Dropping it, as a newer refresh of the whole module, a new profile
+/// or a close does, stops it unless it has already been admitted to publish.
 struct ModuleRefresh {
     id: u64,
     fetching: HashSet<String>,
@@ -75,7 +79,15 @@ struct ModuleRefresh {
 
 struct Profile {
     applied: Arc<Applied>,
-    refreshes: HashMap<String, ModuleRefresh>,
+    refreshes: HashMap<String, Vec<ModuleRefresh>>,
+}
+
+impl Profile {
+    fn is_fetching(&self, module_name: &str, url: &str) -> bool {
+        self.refreshes
+            .get(module_name)
+            .is_some_and(|refreshes| refreshes.iter().any(|each| each.fetching.contains(url)))
+    }
 }
 
 struct StoreState {
@@ -172,8 +184,7 @@ impl ResourceStore {
         let fetching = state
             .profile
             .as_ref()
-            .and_then(|profile| profile.refreshes.get(module_name))
-            .is_some_and(|refresh| refresh.fetching.contains(url));
+            .is_some_and(|profile| profile.is_fetching(module_name, url));
         let status = if fetching {
             ResourceState::Fetching
         } else if entry.error.is_some() {
@@ -261,7 +272,7 @@ impl ResourceStore {
 
     /// Puts a compiled engine in force. Caller holds `gate` and `state`.
     fn install(mitm: &Mitm, prepared: PreparedMitm, tasks: &Tasks) {
-        for error in &mitm.commit(prepared, tasks.clone()).errors {
+        for error in mitm.commit(prepared, tasks.clone()) {
             tracing::warn!("[MITM] {error}");
         }
     }
@@ -278,8 +289,9 @@ impl ResourceStore {
 }
 
 impl PreparedApply {
-    /// Installs the profile, with the host's word on the CA it trusts.
-    pub(super) fn commit(self, trusted_ca: Option<String>) -> PostCommitWork {
+    /// Installs the profile in memory alongside the main one, still under its `gate`, with the
+    /// host's word on the CA it trusts.
+    pub(crate) fn commit(self, trusted_ca: Option<String>) -> PostCommitWork {
         let PreparedApply {
             store,
             mitm,

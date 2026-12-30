@@ -123,6 +123,18 @@ impl Outgoing {
         self.poll_drain_chunked(inner, cx, |remaining| remaining)
     }
 
+    /// Drains and flushes `inner`, then frees the storage: a flush ends a burst of writes.
+    pub fn poll_flush<S: AsyncWrite + Unpin + ?Sized>(
+        &mut self,
+        inner: &mut S,
+        cx: &mut Context<'_>,
+    ) -> Poll<io::Result<()>> {
+        ready!(self.poll_drain(inner, cx))?;
+        ready!(Pin::new(inner).poll_flush(cx))?;
+        self.buf = Vec::new();
+        Poll::Ready(Ok(()))
+    }
+
     /// Opportunistically drains a just-committed record, deferring any error to the next poll
     /// so the partial record is never resent.
     pub fn poll_drain_committed_chunked<S: AsyncWrite + Unpin + ?Sized>(
@@ -276,6 +288,12 @@ mod tests {
 
     use super::*;
 
+    impl Outgoing {
+        pub(crate) fn capacity(&self) -> usize {
+            self.buf.capacity()
+        }
+    }
+
     fn encode_len_prefixed(out: &mut Vec<u8>, chunk: &[u8]) {
         out.push(chunk.len() as u8);
         out.extend_from_slice(chunk);
@@ -421,5 +439,34 @@ mod tests {
             "expected BrokenPipe, got {flush:?}"
         );
         assert_eq!(io.written, partial);
+    }
+
+    #[test]
+    fn a_flush_frees_the_storage_only_when_it_ends() {
+        let mut cx = Context::from_waker(Waker::noop());
+        let mut io = GateWriter::new(4);
+        let mut out = Outgoing::new();
+        let first = out.poll_write_record(&mut io, &mut cx, b"FIRST-LONG", 64, encode_len_prefixed);
+        assert!(matches!(first, Poll::Ready(Ok(10))));
+
+        assert!(out.poll_flush(&mut io, &mut cx).is_pending());
+        assert!(!out.is_empty());
+        io.budget = usize::MAX;
+        io.flush_pending = true;
+        assert!(out.poll_flush(&mut io, &mut cx).is_pending());
+        assert!(out.capacity() > 0);
+        io.flush_pending = false;
+        assert!(matches!(
+            out.poll_flush(&mut io, &mut cx),
+            Poll::Ready(Ok(()))
+        ));
+        assert_eq!(out.capacity(), 0);
+
+        let second = out.poll_write_record(&mut io, &mut cx, b"HI", 64, encode_len_prefixed);
+        assert!(matches!(second, Poll::Ready(Ok(2))));
+        assert_eq!(
+            decode_len_prefixed(&io.written),
+            vec![b"FIRST-LONG".to_vec(), b"HI".to_vec()]
+        );
     }
 }

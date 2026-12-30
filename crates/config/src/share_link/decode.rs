@@ -2,9 +2,11 @@ use std::collections::HashMap;
 
 use serde_json::{Value, json};
 
+use concord_common::addr::bracketed;
+
 use super::plain_url;
 use super::shadowsocks::{decode_ss, decode_ssr};
-use super::urlx::{Link, bracketed, decode_base64_std, decode_base64_url, unique_name};
+use super::urlx::{Link, decode_base64_std, decode_base64_url, unique_name};
 use super::v2ray::{decode_trojan, decode_vless, decode_vmess};
 use crate::Map;
 use crate::error::{ConfigError, Result};
@@ -205,7 +207,7 @@ fn decode_hysteria2(
     if realm {
         let realm_id = super::urlx::unescape(link.path.strip_prefix('/').unwrap_or(&link.path));
         let host = if link.port.is_empty() {
-            bracketed(&link.host)
+            bracketed(&link.host).to_string()
         } else {
             format!("{}:{}", bracketed(&link.host), link.port)
         };
@@ -275,21 +277,17 @@ fn decode_socks_http(
     } else {
         link.fragment.clone()
     };
-    let (mut username, mut password) = (String::new(), String::new());
-    if let Some(user) = &link.user {
-        let encoded = match &link.password {
-            Some(pass) => format!("{user}:{pass}"),
-            None => user.clone(),
-        };
-        let decoded = decode_base64_std(&encoded)
-            .and_then(|b| String::from_utf8(b).ok())
-            .unwrap_or(encoded);
-        let parts: Vec<&str> = decoded.split(':').collect();
-        username = parts.first().copied().unwrap_or_default().to_string();
-        if parts.len() == 2 {
-            password = parts.get(1).copied().unwrap_or_default().to_string();
-        }
-    }
+    let encoded = match &link.password {
+        Some(_) => None,
+        None => decode_base64_std(link.username()).and_then(|b| String::from_utf8(b).ok()),
+    };
+    let (username, password) = match &encoded {
+        Some(both) => both.split_once(':').unwrap_or((both, "")),
+        None => (
+            link.username(),
+            link.password.as_deref().unwrap_or_default(),
+        ),
+    };
     let kind = if matches!(scheme, "http" | "https") {
         "http"
     } else {

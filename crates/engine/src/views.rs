@@ -14,7 +14,6 @@ use concord_tun::{Congestion, TunDevice};
 pub struct MemoryStats {
     pub rss: u64,
     pub shared_idle_bytes: Option<u64>,
-    pub tailscale_bytes: Option<u64>,
     pub main_table_bytes: Option<usize>,
     pub program_estimated_bytes: Option<usize>,
     pub mitm: Option<concord_mitm::MemoryUsage>,
@@ -52,11 +51,10 @@ pub struct Features {
     pub mitm: bool,
     pub ech: bool,
     pub system_stack: bool,
-    pub checks_profile_sha256: bool,
 }
 
 /// `seq` is the change this select made, or the last change when it made none.
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Debug, Default)]
 pub struct Selected {
     pub changed: bool,
     pub seq: u64,
@@ -76,6 +74,14 @@ pub struct RuleView {
 }
 
 #[derive(Clone, Debug)]
+pub struct ListedRule {
+    pub index: usize,
+    pub kind: &'static str,
+    pub payload: String,
+    pub target: String,
+}
+
+#[derive(Clone, Debug)]
 pub struct ValidationIssue {
     pub index: usize,
     pub message: String,
@@ -85,6 +91,13 @@ pub struct ValidationIssue {
 pub struct RuleSetInfo {
     pub behavior: &'static str,
     pub format: &'static str,
+}
+
+/// A config may give one name to a provider of each kind.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ProviderKind {
+    Proxy,
+    Rule,
 }
 
 #[derive(Clone, Debug)]
@@ -109,6 +122,9 @@ pub enum ProviderHolds {
     Rules {
         behavior: Option<Behavior>,
         format: Option<Format>,
+        /// Why its last load failed, while none has succeeded.
+        load_error: Option<String>,
+        from_module: bool,
     },
 }
 

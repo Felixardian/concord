@@ -28,6 +28,8 @@ use crate::target::{prepare, stream_target};
 
 #[cfg(test)]
 mod answering_tests;
+#[cfg(test)]
+mod first_bytes_tests;
 mod record;
 pub(crate) use record::{failed_record, new_record, record_of, server_host};
 
@@ -35,6 +37,11 @@ pub(crate) const DIAL_TIMEOUT: Duration = Duration::from_secs(5);
 /// mihomo peeks the client this long after accepting, while it routes and dials.
 const FIRST_BYTES_WINDOW: Duration = Duration::from_millis(200);
 const FIRST_BYTES_MAX: usize = 4 * 1024;
+
+/// The ports sing-box takes for server-first, whose flows do not wait for the client either.
+fn is_mail_port(port: u16) -> bool {
+    matches!(port, 25 | 110 | 143 | 465 | 587 | 993 | 995)
+}
 
 pub(crate) struct TrackedMeter<'a>(pub(crate) &'a Arc<Tracked>);
 
@@ -237,12 +244,13 @@ async fn dial_reading_first_bytes(
     answering: bool,
 ) -> Result<Dialed, FailedDial> {
     let live = runtime.live();
+    let waits = !is_mail_port(flow.port);
     // Pinned before the branch: moved into one arm or the other, it would be held twice.
     let mut dialing = pin!(dial_traced(inner, runtime, flow, &live));
     if answering {
         let dialed = dialing.await?;
         stream.flush().await?;
-        if head.is_empty() && dialed.0.needs_handshake() {
+        if waits && head.is_empty() && dialed.0.needs_handshake() {
             let mut first = Vec::new();
             read_first_bytes(stream, &mut first, until).await;
             *head = first.into();
@@ -263,7 +271,7 @@ async fn dial_reading_first_bytes(
                 () = &mut reading, if !read => read = true,
             }
         };
-        if !read && dialed.0.needs_handshake() {
+        if waits && !read && dialed.0.needs_handshake() {
             reading.await;
         }
         dialed
@@ -287,13 +295,16 @@ pub(crate) struct FailedDial {
 
 impl FailedDial {
     pub(crate) fn logged(flow: &FlowState, decision: Decision, error: io::Error) -> Self {
-        tracing::warn!(
-            "[{}] dial {} {} --> {} error: {error}",
-            flow.network_name(),
-            decision.dial_label(),
-            flow.source_detail(),
-            flow.remote_text()
-        );
+        let line = || {
+            let (network, label) = (flow.network_name(), decision.dial_label());
+            let (from, to) = (flow.source_detail(), flow.remote_text());
+            format!("[{network}] dial {label} {from} --> {to} error: {error}")
+        };
+        if flow.retry {
+            tracing::debug!("{}", line());
+        } else {
+            tracing::warn!("{}", line());
+        }
         FailedDial {
             error,
             decision: Some(Box::new(decision)),
@@ -328,7 +339,11 @@ pub(crate) async fn route_traced(
     route(flow, runtime, live, Touch::Yes)
         .await
         .inspect_err(|err| {
-            tracing::warn!("[Metadata] parse failed: {err}");
+            if flow.retry {
+                tracing::debug!("[Metadata] parse failed: {err}");
+            } else {
+                tracing::warn!("[Metadata] parse failed: {err}");
+            }
         })
 }
 
@@ -384,9 +399,11 @@ async fn dial_plain(
             Ok((remote, decision, None))
         }
         Err(err) => {
-            runtime
-                .outbounds
-                .note_dial_failed(&decision.chain, kind, Network::Tcp, &err);
+            if !flow.retry {
+                runtime
+                    .outbounds
+                    .note_dial_failed(&decision.chain, kind, Network::Tcp, &err);
+            }
             Err(FailedDial::logged(flow, decision, err))
         }
     }

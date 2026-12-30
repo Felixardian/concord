@@ -11,14 +11,12 @@ use concord_common::serve::{InboundCx, OnUdp, Peer, Protocol, ServeFuture, Strea
 use concord_common::{Address, BoxStream, InboundKind, basic};
 use concord_config::listener::{NaiveServer, TcpTls};
 use concord_quic::MAX_IDLE;
-use concord_tls::server::TlsServer;
 use concord_transport::connect::{ConnectLimits, Opening, Responder, open, serve_h2};
 use http::header::PROXY_AUTHORIZATION;
 use http::{HeaderMap, Method, Request, StatusCode};
 use tokio::net::TcpStream;
 
-use super::certs::CertificateWatches;
-use super::connect::{ConnectServer, Quic, Session};
+use super::connect::{ConnectServer, Quic, Session, TcpFront};
 use super::mux::Mux;
 use super::{ServerEnv, ServerError, TlsSetup, flows, quic};
 use crate::naive::{Agreed, negotiate};
@@ -29,6 +27,7 @@ const MAX_HEAD: u32 = 64 << 10;
 const LIMITS: ConnectLimits = ConnectLimits {
     idle: IDLE,
     max_head: MAX_HEAD,
+    protocol: None,
 };
 /// cronet-go names the target here when `:authority` cannot carry it.
 const CONNECT_AUTHORITY: &str = "-connect-authority";
@@ -61,6 +60,7 @@ impl ConnectServer for Users {
     const LIMITS: ConnectLimits = LIMITS;
     const QUIC_IDLE: Duration = MAX_IDLE;
     const AUTH_LIMIT: Option<Duration> = None;
+    type Shared = ();
 
     async fn answer(session: Session<Self>, request: Request<()>, responder: Responder) {
         let tunnel = match session.judge(&request) {
@@ -125,7 +125,11 @@ pub(super) fn build(
 ) -> Result<Protocol, ServerError> {
     let users = Arc::new(Users::new(&server.users));
     let stream = if server.networks.tcp {
-        let tcp: Arc<dyn StreamService> = Arc::new(Tcp::new(server, users.clone(), env)?);
+        let alpn = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
+        let tcp: Arc<dyn StreamService> = Arc::new(Tcp {
+            users: users.clone(),
+            front: TcpFront::new(server.tls.as_ref(), alpn, env)?,
+        });
         Some(tcp)
     } else {
         None
@@ -136,7 +140,7 @@ pub(super) fn build(
         };
         let kept = env.kept();
         let tls = TlsSetup::new(tls, &kept.self_signed, env)?;
-        let controller = controller(&server.congestion, &server.bbr_profile, server.cwnd);
+        let controller = controller(server.congestion, server.bbr_profile, server.cwnd);
         let service = Quic::new(users, tls, controller)?;
         Some(OnUdp::Endpoint(quic::endpoint(service)))
     } else {
@@ -151,38 +155,16 @@ pub(super) fn build(
 
 struct Tcp {
     users: Arc<Users>,
-    tls: Option<(TlsServer, CertificateWatches)>,
-}
-
-impl Tcp {
-    fn new(
-        server: &NaiveServer,
-        users: Arc<Users>,
-        env: &ServerEnv<'_>,
-    ) -> Result<Self, ServerError> {
-        let tls = match &server.tls {
-            Some(tls) => {
-                let setup = TlsSetup::new_tcp(tls, env)?;
-                let alpn = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
-                Some((TlsServer::new(&setup.options(alpn))?, setup.watches))
-            }
-            None => None,
-        };
-        Ok(Tcp { users, tls })
-    }
+    front: TcpFront,
 }
 
 impl StreamService for Tcp {
     fn serve(self: Arc<Self>, stream: TcpStream, peer: Peer, cx: Arc<InboundCx>) -> ServeFuture {
         Box::pin(async move {
-            let stream: BoxStream = match &self.tls {
-                Some((tls, _)) => match tls.accept(stream).await {
-                    Ok(stream) => Box::new(stream),
-                    Err(_) => return,
-                },
-                None => Box::new(stream),
+            let Some(stream) = self.front.accept(stream).await else {
+                return;
             };
-            let Ok(opening) = open(stream, MAX_HEAD).await else {
+            let Ok(opening) = open(stream, LIMITS).await else {
                 return;
             };
             let session = Session::new(&self.users, peer, &cx);

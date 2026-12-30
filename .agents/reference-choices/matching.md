@@ -12,9 +12,30 @@ Concord already takes these from the references; keep them unless the reference 
   `golang.org/x/net v0.35.0` (`http2/transport.go:2221-2230`, `:916-929`). A h2mux stream whose response misses the
   open timeout is reset with a PING, as x/net does for a request it cancels (`:1670-1699`, `:3008-3010`); that PING
   has no deadline of its own, and until it is answered the session takes no new stream ("Deliberate Differences").
+  A gun connection without `ping-interval` sends no PING, as in mihomo (`transport/gun/gun.go:310`) and sing-box
+  (`transport/v2raygrpclite/client.go:56-57`), because grpc-go answers frequent ones with GOAWAY
+  (`internal/transport/http2_server.go:863-920`, grpc `v1.79.1`). To notice that such a connection went silent,
+  Concord gives it no new stream once one ends with nothing read since it opened nor for `HUNG`.
   `h2io::tests::a_ping_waits_a_full_interval_after_the_last_frame_read`,
   `singmux::pool::tests::a_session_that_answers_neither_an_open_nor_a_ping_is_not_picked_again` and
   `singmux::pool::tests::a_session_that_answers_the_ping_after_an_unanswered_open_is_reused` hold it.
+
+- [language-neutral] **macOS process lookups** share one snapshot of the socket list, as sing-box `v1.15.0-alpha.13`
+  does (`common/process/searcher_darwin_shared.go:21`, `:136-155`). A kept one answers only for a socket connected from
+  the flow's source to its destination and whose process still has a path (`:93-119`); otherwise the list is read again.
+  A fresh list prefers that socket too, then one without a peer on the source, then a UDP one on every address
+  (`:220-255`). sing-box takes a TCP socket by both ends alone when the flow has a destination, and any UDP socket on
+  the source before the wildcard. Concord also takes a TCP one without a peer, and for either network, last of all, one
+  from the source to another peer. Any lookup may end there. The plain UDP listeners (`crates/inbound/src/udp.rs`) and
+  Mieru's over UDP need it: one on every address does not learn which a datagram was sent to, so its flows carry the
+  proxied destination. sing-box stops at the list. Concord then walks the descriptors of the user's processes, since
+  macOS 27 lists only the caller's own sockets when an app started it, and keeps what the walk read under the same rule.
+  mihomo `v1.19.33` reads the list for every lookup and takes the first socket on the source address
+  (`component/process/process_darwin.go:49`, `:92`).
+  `owner::darwin::snapshot::tests::lookups_at_once_read_the_table_once`,
+  `a_connection_newer_than_the_snapshot_is_found`,
+  `of_two_processes_on_one_source_the_one_connected_to_the_destination_owns_the_flow` and
+  `a_port_another_process_took_is_not_answered_from_the_snapshot` hold it.
 
 - [language-neutral] **sing-mux session dials** follow SagerNet/sing-mux's main branch (`9cdc0254e52b`), ahead of the
   versions sing-box (`caf09fe32475`) and mihomo (`v0.3.12`) pin: those hold the client's lock across a dial
@@ -104,7 +125,7 @@ Concord already takes these from the references; keep them unless the reference 
   are joined (`:619-624`, `:645`); one with no payload taken is kept in order or strictly inside the window
   (`:604-616`). An ACK beyond what was
   sent is answered with an ACK and the rest of the segment is dropped in the synchronized states, established and
-  closing (`stack_go_tcp_ack.go:102-109`), before any payload reaches a socket, the inline receive path included. An
+  closing (`stack_go_tcp_ack.go:102-109`), before any payload reaches a socket. An
   ACK is ahead or behind by its signed distance from SND.UNA, so one half the sequence space off is behind
   (`:100-102`, `stack_go_tcp_input.go:384-387`). In the passive handshake an ACK past ISS+1 is answered with a bare
   ACK, and one short of it resets and closes the connection (`stack_go_tcp_ack.go:111-123`). In the active handshake
@@ -128,11 +149,9 @@ Concord already takes these from the references; keep them unless the reference 
   `a_bare_fin_on_the_right_edge_behind_a_hole_is_not_kept`, `an_in_order_fin_is_taken_before_held_segments_join`,
   `an_ack_for_unsent_data_in_fin_wait_1_drops_the_whole_segment`,
   `an_ack_for_unsent_data_in_established_drops_the_payload_too`,
-  `a_segment_acknowledging_unsent_data_is_not_written_inline`,
   `a_handshake_ack_past_the_syn_ack_is_only_acknowledged`,
   `a_handshake_ack_short_of_the_syn_ack_resets_the_connection`,
   `a_segment_with_an_older_timestamp_is_refused_and_echo_follows_the_acked_edge`,
-  `a_segment_with_an_older_timestamp_is_not_written_inline`,
   `a_handshake_ack_half_the_sequence_space_off_is_behind`, `an_ack_half_the_sequence_space_off_is_an_old_one`,
   `a_segment_received_before_is_reported_whatever_refuses_it`, `time_wait_answers_only_a_fin_and_goes_on_any_reset`,
   `a_timestamp_is_taken_from_a_segment_without_an_ack`, `data_right_behind_a_syn_ack_gives_its_timestamp` and
@@ -143,15 +162,15 @@ Concord already takes these from the references; keep them unless the reference 
   (`stack_go.go:75-77`) and drops a segment that fails it before demultiplexing (`stack_go_engine.go:700`,
   `:751-783`). The user-space stack WireGuard, OpenVPN, MASQUE, EasyTier and Tailscale run sets
   `netstack::StackConfig::verify_tcp_checksum`, which drops such a segment before it opens, resets or feeds a
-  connection, the inline receive path included; the TUN driver leaves it off.
+  connection; the TUN driver leaves it off.
   `a_tunnel_stack_drops_a_segment_with_a_bad_checksum`, `a_direct_receive_stack_drops_a_segment_with_a_bad_checksum`,
-  `a_reassembled_segment_is_checked_against_its_checksum`, `a_segment_with_a_bad_checksum_is_not_written_inline` and
+  `a_reassembled_segment_is_checked_against_its_checksum` and
   `a_tcp_segment_from_the_device_is_taken_without_verifying_its_checksum` hold it.
 
 - [language-neutral] **Tunnel stack ICMP errors** follow sing-tun `611d83b7`'s Go stack, which hands an ICMP error to
   the connection whose segment it quotes (`stack_go_engine.go:791-793`); the user-space stack WireGuard, OpenVPN,
   MASQUE and Tailscale run does the same for errors addressed to it (`crates/netstack/src/engine.rs`
-  (`TcpStack::icmp_error`)), whether they arrive on its channel or Tailscale's direct receive ring, and the TUN driver
+  (`TcpStack::icmp_error`)), whether they arrive on its channel or Tailscale's direct receive queue, and the TUN driver
   hands it every ICMP message from the device but an echo request (`crates/tun/src/stack/driver/dispatch.rs`
   (`on_icmp`)). sing-tun reads an
   error by the packet's protocol number (`stack_go_engine.go:771-782`, `stack_go_dial.go:226-229`); Concord's IPv4 and
@@ -359,6 +378,10 @@ Concord already takes these from the references; keep them unless the reference 
   Concord's own choices sit on top: ACKs ride on the next TLS message, as in OpenVPN 2.6, where mihomo sends a
   dedicated ACK first; the `ping` and `ping-restart` checks wake when one is due, not on a ticker
   (`adapter/outbound/openvpn.go:454-500`).
+- [language-neutral] **IP packets carried as capsules** are framed into one buffer and written once per batch
+  (`crates/proxy/src/connect_ip/link.rs::LinkSend`), as sing-box `v1.15.0-alpha.17` does (`transport/http/capsule.go:167-195`).
+  A batch is what the stack has queued, so a lone packet does not wait. The buffer is the pool's `COPY_BUFFER_SIZE`,
+  two full TLS records; sing-box's holds up to 73,728 B.
 - [language-neutral] **MASQUE transport and identity defaults** follow mihomo's MTU 1280, QUIC
   initial packet 1242, keepalive 30 s and 20-byte CID (`adapter/outbound/masque.go:208-219`, `:267-275`).
   The certificate lasts one day with serial zero (`transport/masque/masque.go:96-100`). BBR CWND defaults
@@ -439,6 +462,18 @@ Concord already takes these from the references; keep them unless the reference 
   closing terminally. Callers switching from writing to reading flush before waiting for a peer response
   (`crates/common/src/stream.rs`).
 
+- [language-neutral] **Framed transport owned writes.** WebSocket, v2ray-plugin's mux and ShadowTLS put the head in
+  front of the payload in the relay's own buffer, as mihomo `3c0d10a5` `transport/vmess/websocket.go:115-153`,
+  sing-vmess `f97239c0f17e` `mux_wrapper.go:80-110` and sing-shadowtls `48a23e99c5db` `v2_conn.go:72-84`,
+  `v3_conn.go:109-122` do. The payload is masked, or added to the HMAC chain, once: the layer takes the buffer before it
+  sends, so a `Pending` or a short write resumes the same bytes. Two differences keep reads and frames the size they
+  were with a copy. The head is room beyond the 32 KiB copy buffer, where sing takes it out of the 32 KiB. A ShadowTLS
+  buffer over one record (16384 bytes) is sent record by record, each head written over the end of the record before it
+  once that one is sent whole; sing sends such a buffer as one vectored write, without a copy when nothing under it asks
+  for room and with one otherwise (`v3_conn.go:214-253`, `appendRecords`). The first frame of a v2ray-plugin or
+  ShadowTLS v2 client, which carries the session or the hash, is still copied, and so is WebSocket early data; an early
+  data stream takes owned writes once its handshake is done (`crates/transport/src/ws/lazy.rs`).
+
 - [language-neutral] **WebSocket control-frame backpressure and error handling** (`crates/transport/src/ws/frame.rs`)
   follow mihomo `v1.19.33` (`3f27ef39`) `transport/vmess/websocket.go:84-93`, `:512-524` and sing-box
   `v1.15.0-alpha.13` (`824dbcf`) `transport/v2raywebsocket/conn.go:31-38`, `:54-65`, `:83-89`: both handle control
@@ -449,6 +484,18 @@ Concord already takes these from the references; keep them unless the reference 
   the peer-initiated Close echo after `Read::Eof` keeps clean EOF, matching sing-box closing TCP immediately after
   writing its Close frame (`transport/v2raywebsocket/conn.go:62-63`). Frame unmasking tracks the mod-4 mask phase in a
   `u8` (`mask_phase`), matching gobwas/ws's 64-bit frame length and mod-4 mask indexing without offset overflow.
+
+- [language-neutral] **Linux process lookups** ask `sock_diag` for the socket between the flow's two ends on a netlink
+  socket kept open and dump the port only when there is none, and keep a user's sockets by inode for a second, reading
+  them again on a miss, as sing-box `v1.15.0-alpha.13` does (`common/process/searcher_linux.go:109-160`,
+  `common/process/socket_diag_linux.go:77-94`, `:163-165`). Where sing-box keeps the paths and reads every process,
+  Concord keeps the pid, so a process that replaced its executable gives the new path, and stops once the sockets asked
+  for are found. The dump goes over the kept socket and a failed exact query is not repeated, where sing-box dials for
+  each dump and asks a second time when a query it sent fails, other than by finding nothing
+  (`socket_diag_linux.go:77-94`, `:233-238`): the socket stays once the kernel's last
+  message was read, an error included, and is dropped when a read or write fails. mihomo `v1.19.33` opens a netlink
+  socket, dumps and reads `/proc` for every lookup (`component/process/process_linux.go:117-131`, `:177-231`).
+  `owner::linux::tests::kept_tables_answer_known_connections_and_are_read_again_for_new_ones` holds it.
 
 - [language-neutral] **Canceled HTTP/2 requests** follow the Go client mihomo pins, `processHeaders` and `processData`
   (`metacubex/http` 0.1.8 `h2_bundle.go:9637`, `:9965`): response HEADERS and DATA for forgotten local streams are
@@ -489,6 +536,23 @@ Concord already takes these from the references; keep them unless the reference 
   authenticated owner, as `sing-shadowsocks2/internal/shadowio/reader.go::readBuffer` and `WaitReadBuffer` do. Protocol
   implementations retain their framing and authentication state; scalar AsyncRead remains the default capability
   fallback.
+  A TUN connection hands over the chunk its receive queue filled (`crates/netstack/src/stream.rs`,
+  `poll_read_buffer_from`), where sing-tun `95b95fdbf4fc` copies into the reader's buffer: once when the reader is
+  already waiting, else into its ring and out again (`stack_go_tcp_input.go:660-676`, `stack_go_conn.go:503-545`). The
+  chunks leave the room the last read's writer asked for. What the writer cannot take at once is copied up to its limit
+  as sing-tun does, and the rest of the chunk handed over. Where that would end each chunk with a short write (VMess
+  takes 15000 bytes), chunks are filled whole and a backlog is copied across them: ending its writes at the chunk cost
+  37% more `sendto` calls and 9 to 16% more CPU per GB on an aes-128-gcm upload on a Linux VM. Either way the
+  queue never needs more than one chunk beyond its window.
+- [language-neutral] **A finished protocol header** no longer stands between the relay and the socket, each direction on
+  its own. sing-vmess `a0c58542bd9d` lets the reader of a VLESS client go once the reply was read and its writer once
+  the request was written (`vless/client.go:160-166`), and the writer of a VLESS server once its reply was
+  (`vless/service.go:149-155`); sing-box `v1.15.0-alpha.13` lets both of a Trojan client go with the request
+  (`transport/trojan/protocol.go:86-92`), and mihomo `3c0d10a5` the writer of a group's first-write callback with that
+  write (`common/callback/callback.go:15-45`). Here `HeadFirst`, `Kick`, `HeadRead` and `FirstWrite` answer
+  `Stream::tcp` for the side they are asked about. A short write can leave part of the header behind, so the write side
+  also waits for that. `vless::handoff_tests`, `lazy::tests::a_read_cannot_pass_a_header_that_was_not_sent` and
+  `first_write::tests::the_socket_takes_writes_only_once_the_first_was_reported` hold it.
 - [runtime-bound] **Vectored TCP signal handling** on Linux/Android uses socket2's
   `send_vectored_with_flags(MSG_NOSIGNAL)`. Rust 1.100's scalar TCP write supplies the same flag
   (`library/std/src/sys/net/connection/socket/mod.rs:446`); its vectored path delegates to `writev` through
@@ -732,9 +796,9 @@ Concord already takes these from the references; keep them unless the reference 
   loopback `Host` authentication, the TCP connection enters `ConnAuth::Trusted` so subsequent keep-alive
   requests omitting `Proxy-Authorization` (including `Upgrade` and `CONNECT`) proceed without re-triggering
   `407`, and switching to another valid credential clears the session's idle upstream pool. Credential
-  comparisons match raw wire bytes rather than lossy UTF-8, and each accepted TCP connection snapshots its
-  listener credentials at accept time without revoking existing sessions on reload (matching mihomo
-  `listener/http/server.go:137-147` and `listener/listener.go:118-132`). Three scoped security/correctness
+  comparisons match raw wire bytes rather than lossy UTF-8. A reload that changes the users ends the
+  listener's connections, where mihomo keeps those of the general section's ports (`listener/listener.go:118-132`;
+  Profile listener reloads in `deliberate/inbound.md`). Three scoped security/correctness
   refinements over mihomo (`ConnAuth::Trusted` preserving the authenticated `Client` and idle upstreams when
   `Proxy-Authorization` is omitted, `ConnAuth::Trusted` still returning `403` on explicit wrong/malformed or
   non-`Basic` credentials, and closing `407`/`403` on bodies, HTTP/1.0, framing errors, or close headers) are
@@ -747,19 +811,19 @@ Concord already takes these from the references; keep them unless the reference 
   `rejected_zero_length_request_allows_keep_alive_retry_while_http10_and_chunked_close`, and
   `invalid_utf8_credentials_do_not_match_replacement_char` hold it.
 
-- [language-neutral] **SOCKS5 UDP ASSOCIATE per-association relay and lifecycle** follow the approved
+- [language-neutral] **SOCKS5 UDP ASSOCIATE per-association relay and lifecycle** follow a
   dedicated-socket design over mihomo's shared UDP port (`listener/socks/tcp.go:180-194` delegating the
   handshake and holding the TCP control connection, `listener/socks/udp.go:49,62-75,82-98` serving datagrams
   on the shared listener UDP port; full deviation registered in `.agents/reference-choices/deliberate/inbound.md`), with
   sing-box `v1.15.0-alpha.13` `protocol/socks/inbound.go:40-51` selecting and storing its default UDP timeout
-  when unset (the 300 s value is adopted by Lead-approved analogy) and `sing` `03a6cce6`
+  when unset (the 300 s value is adopted by analogy) and `sing` `03a6cce6`
   `common/canceler/packet_timeout.go:32-59` refreshing activity on successful reads and writes: each
   association binds a dedicated ephemeral UDP relay socket, replies with `BND.ADDR:BND.PORT`, enforces a 300 s
   inbound idle timeout refreshed by accepted uplink datagrams and successful downlink write-backs
   (`Poll::Ready(Ok(()))` only, sampling the post-send timestamp under `RelayOut`'s single `Mutex` state lock,
   matching `common/canceler/packet_timeout.go:39-40,53-57`, while `Pending`/errors do not renew and sends at
   or after expiry are refused with `BrokenPipe` without touching the socket; separate from `concord-tunnel`'s
-  per-port UDP idle timeouts in `crates/tunnel/src/udp/idle.rs` and 1 s sweep tick at
+  per-port UDP idle timeouts in `crates/tunnel/src/udp/idle.rs` and the sweep at
   `crates/tunnel/src/udp/sweep.rs`), validates declared endpoints and access policy upfront (`0x08`
   on wire `ATYP_DOMAIN`, unknown `ATYP`, or incompatible cross-family declarations other than
   unspecified-address fallback to the TCP peer IP and cross-family loopback port-0 fallback to loopback;
@@ -794,6 +858,12 @@ Concord already takes these from the references; keep them unless the reference 
   `commit_point_expiry_drops_already_read_datagram_without_binding_or_renewing`,
   `wake_all_releases_waiters_lock_before_invoking_wakers`, and
   `ordinary_udp_future_drop_does_not_cancel_shared_tcp_accept_token` hold it.
+
+- [language-neutral] **Which flows have their process looked up**: only those whose source is a loopback address or one
+  of this machine's, as sing-box `v1.15.0-alpha.13` does (`route/process_cache.go:38-41`, `:78-99`). Android asks
+  its host, or `/proc` on an old SDK, and iOS and OpenHarmony answer nothing, so none takes this path. mihomo `v1.19.33`
+  does not look at the source once a rule or `find-process-mode` asks for the process (`tunnel/tunnel.go:356`).
+  `native::tests::only_a_source_on_this_machine_is_looked_up` holds it.
 
 - [language-neutral] **Character classes in rules and filters** follow regexp2 v1.12.0 where Rust's compilers
   refuse them. mihomo at `d46a8e8b` compiles `DOMAIN-REGEX` with regexp2 (`rules/common/domain_regex.go:35`), where

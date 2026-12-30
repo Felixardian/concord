@@ -1,4 +1,4 @@
-use concord_engine::mitm_types::{ExchangeFilter, ExchangeQuery};
+use concord_engine::mitm_types::{BodyPart, ExchangeFilter, ExchangeQuery};
 use concord_engine::{Engine, Failure};
 use concord_proto::ApiError;
 use concord_proto::types::*;
@@ -80,7 +80,7 @@ impl Control {
     ) -> Result<Empty, ApiError> {
         self.engine
             .mitm()
-            .fetch_module(params.name)
+            .fetch_module(params.name, params.url)
             .map_err(core_error)?;
         Ok(Empty {})
     }
@@ -148,10 +148,15 @@ impl Control {
         &self,
         params: MitmBodyParams,
     ) -> Result<MitmBodyResult, ApiError> {
+        let bytes = |given: u64| usize::try_from(given).unwrap_or(usize::MAX);
+        let part = BodyPart {
+            offset: params.offset.map_or(BodyPart::WHOLE.offset, bytes),
+            length: params.length.map_or(BodyPart::WHOLE.length, bytes),
+        };
         let body = self
             .engine
             .mitm()
-            .body(params.id, params.response)
+            .body(params.id, params.response, part)
             .map_err(core_error)?;
         Ok(MitmBodyResult {
             result: body.map(convert::body),
@@ -213,17 +218,9 @@ fn exchange_query(params: MitmQueryParams) -> Result<ExchangeQuery, ApiError> {
     }
     Ok(ExchangeQuery {
         filter: ExchangeFilter {
-            statuses: filter
-                .statuses
-                .into_iter()
-                .map(convert::status_class)
-                .collect(),
+            statuses: filter.statuses,
             methods: filter.methods,
-            kinds: filter
-                .kinds
-                .into_iter()
-                .map(convert::content_kind)
-                .collect(),
+            kinds: filter.kinds,
             hosts: filter.hosts,
             apps: filter.apps,
             rewritten: filter.rewritten,

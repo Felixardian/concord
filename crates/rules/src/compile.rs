@@ -14,7 +14,7 @@ use indexmap::IndexMap;
 
 use crate::Behavior;
 use crate::eval::{Node, PortKind, ProcessMode, inbound_bit};
-use crate::geo::{GeoError, GeoFile};
+use crate::geo::{GeoError, GeoFile, GeoStore};
 use crate::payload::cond_payload;
 use crate::program::{CompileEnv, CompileError, Demands, RouteProgram};
 use crate::ruleset::RuleSetHandle;
@@ -91,6 +91,8 @@ struct Cx<'e> {
     sub_ids: HashMap<&'e str, u32>,
     empty_sub: u32,
     demands: Demands,
+    /// Geo files or other rule sets were asked for, found or not.
+    looked_outside: bool,
     mode: CompileMode<'e>,
     scope: ProgramScope<'e>,
     deferred_geo: Vec<GeoFile>,
@@ -106,6 +108,7 @@ impl<'e> Cx<'e> {
             sub_ids: HashMap::new(),
             empty_sub: 0,
             demands: Demands::default(),
+            looked_outside: false,
             mode,
             scope: ProgramScope::Main,
             deferred_geo: Vec::new(),
@@ -138,13 +141,19 @@ impl<'e> Cx<'e> {
         }
     }
 
+    fn geo(&mut self) -> &'e GeoStore {
+        self.looked_outside = true;
+        &self.env.geo
+    }
+
     fn use_rule_set(&mut self, used: RuleSetUse) {
         if let CompileMode::Program(_, uses) = &mut self.mode {
             uses.push(used);
         }
     }
 
-    fn rule_set(&self, name: &str, loc: &Loc<'_>) -> Result<Arc<RuleSetHandle>, CompileError> {
+    fn rule_set(&mut self, name: &str, loc: &Loc<'_>) -> Result<Arc<RuleSetHandle>, CompileError> {
+        self.looked_outside = true;
         let handle = self
             .env
             .rule_sets
@@ -314,22 +323,15 @@ fn rule_target<'a>(
     loc: &Loc<'_>,
 ) -> Result<Option<(&'a Cond, u32)>, CompileError> {
     let name = &def.target;
-    let known = || cx.env.known_target.as_ref().is_none_or(|known| known(name));
     match &def.cond {
         // mihomo lets a top-level SUB-RULE aimed at a proxy fall back to an empty list.
         Cond::SubRule(inner) => {
             resolve_sub_target(cx.sub_ids.get(name.as_str()).copied(), cx.empty_sub, || {
-                cx.is_program() && matches!(cx.scope, ProgramScope::Main) && known()
+                cx.is_program() && matches!(cx.scope, ProgramScope::Main)
             })
             .map(|id| Some((inner.as_ref(), id)))
             .ok_or_else(|| loc.unknown_sub_rule(name))
         }
-        _ if cx.is_program() && !known() => Err(CompileError::UnknownTarget {
-            section: loc.section.to_string(),
-            index: loc.index,
-            line: loc.line.to_string(),
-            target: name.clone(),
-        }),
         _ => Ok(None),
     }
 }
@@ -426,7 +428,7 @@ fn node_for_cond(
         }
         Cond::GeoSite(code) => {
             cx.demands.domain = true;
-            let slot = cx.env.geo.site_slot(code).map_err(|err| loc.geo(err))?;
+            let slot = cx.geo().site_slot(code).map_err(|err| loc.geo(err))?;
             Node::GeoSite(slot)
         }
         Cond::GeoIp(country) | Cond::SrcGeoIp(country) => {
@@ -436,7 +438,7 @@ fn node_for_cond(
                 None => (false, &**country),
             };
             Node::GeoIp {
-                country: cx.env.geo.country(country).map_err(|err| loc.geo(err))?,
+                country: cx.geo().country(country).map_err(|err| loc.geo(err))?,
                 negate,
                 src,
                 resolves,
@@ -444,7 +446,7 @@ fn node_for_cond(
         }
         Cond::IpAsn(asn) | Cond::SrcIpAsn(asn) => {
             ip_view(cx, src, resolves);
-            match cx.env.geo.ensure(GeoFile::Asn) {
+            match cx.geo().ensure(GeoFile::Asn) {
                 Err(GeoError::Missing { .. }) if cx.is_program() => {
                     if !cx.deferred_geo.contains(&GeoFile::Asn) {
                         cx.deferred_geo.push(GeoFile::Asn);

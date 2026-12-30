@@ -14,7 +14,7 @@ use tokio::sync::oneshot;
 use tokio::task::JoinSet;
 
 use crate::load::{self, Ctx, Io, Metrics, Windows, costs};
-use crate::origin::{self, CHUNK, REPORT_BYTES, REPORT_EVERY};
+use crate::origin::{self, CHUNK, REPORT_BYTES, REPORT_EVERY, Received, uploaded};
 use crate::{pace, socks};
 
 const REPORTS: u8 = b'R';
@@ -135,28 +135,10 @@ struct Moved {
     up: Mutex<Received>,
 }
 
-/// The upload as of the origin's latest report, on the origin's clock.
-#[derive(Clone, Copy, Default)]
-struct Received {
-    at: Duration,
-    total: u64,
-}
-
 impl Moved {
     fn up(&self) -> Received {
         *self.up.lock().unwrap_or_else(PoisonError::into_inner)
     }
-}
-
-/// Reports arrive up to `REPORT_EVERY` after what they count, so the rate comes from the two reports'
-/// own times and is carried over the client's window.
-fn uploaded(start: Received, end: Received, window: Duration) -> u64 {
-    let span = end.at.saturating_sub(start.at);
-    if span.is_zero() {
-        return 0;
-    }
-    let bytes = end.total.saturating_sub(start.total) as f64;
-    (bytes * window.as_secs_f64() / span.as_secs_f64()).round() as u64
 }
 
 /// The client's side of one transfer. Dropping it ends its tasks, and with them both connections.
@@ -208,12 +190,9 @@ impl Transfer {
             let mut report = [0u8; REPORT_BYTES];
             loop {
                 control.read_exact(&mut report).await?;
-                let (nanos, total) = origin::decode_report(report);
-                *counted.up.lock().unwrap_or_else(PoisonError::into_inner) = Received {
-                    at: Duration::from_nanos(nanos),
-                    total,
-                };
-                if total > 0
+                let report = origin::decode_report(report);
+                *counted.up.lock().unwrap_or_else(PoisonError::into_inner) = report;
+                if report.total > 0
                     && let Some(seen) = seen.take()
                 {
                     let _ = seen.send(connected.elapsed());
@@ -533,7 +512,7 @@ mod tests {
             let mut report = [0u8; REPORT_BYTES];
             loop {
                 control.read_exact(&mut report).await.unwrap();
-                let (_, total) = origin::decode_report(report);
+                let total = origin::decode_report(report).total;
                 assert!(total <= sent as u64, "{total} of {sent}");
                 if total == sent as u64 {
                     break;

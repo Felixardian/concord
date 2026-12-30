@@ -6,7 +6,9 @@ use concord_quic::TrackedRuntime;
 use hickory_proto::op::Message;
 use quinn::crypto::rustls::QuicClientConfig;
 
-use crate::client::{Client, Params, by_deadline, checked, decode, encode, host_port};
+use concord_common::addr::join_host_port;
+
+use crate::client::{Client, Params, checked, decode, encode, framed_query};
 use crate::dialer::{Connector, Cx};
 use crate::dot::tls_options;
 use crate::shared_dial::SharedDial;
@@ -69,12 +71,8 @@ impl DoqClient {
 
     async fn round_trip(conn: &quinn::Connection, query: &[u8]) -> io::Result<Message> {
         let (mut send, mut recv) = conn.open_bi().await.map_err(io::Error::other)?;
-        let len = u16::try_from(query.len())
-            .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "dns query too large"))?;
-        let mut frame = Vec::with_capacity(query.len() + 2);
-        frame.extend_from_slice(&len.to_be_bytes());
-        frame.extend_from_slice(query);
-        send.write_all(&frame).await.map_err(io::Error::other)?;
+        let query = framed_query(query)?;
+        send.write_all(&query).await.map_err(io::Error::other)?;
         send.finish().map_err(io::Error::other)?;
         let mut head = [0u8; 2];
         recv.read_exact(&mut head).await.map_err(io::Error::other)?;
@@ -100,22 +98,22 @@ impl Client for DoqClient {
         let mut query = req.clone();
         query.metadata.id = 0;
         let bytes = encode(&query)?;
-        let mut resp = by_deadline(
-            cx,
-            self.session.exchange(
+        let mut resp = self
+            .session
+            .exchange(
+                cx,
                 |(_, conn)| conn.close_reason().is_none(),
                 || self.dial(cx),
                 async |session| checked(&query, Self::round_trip(&session.1, &bytes).await?),
                 close,
-            ),
-        )
-        .await?;
+            )
+            .await?;
         resp.metadata.id = original;
         Ok(resp)
     }
 
     fn address(&self) -> String {
-        format!("quic://{}", host_port(&self.host, self.port))
+        format!("quic://{}", join_host_port(&self.host, self.port))
     }
 
     fn reset(&self) {

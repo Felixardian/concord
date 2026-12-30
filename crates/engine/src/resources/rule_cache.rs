@@ -7,7 +7,7 @@ use std::sync::LazyLock;
 use concord_common::budget::DEFAULT_RESOURCE_LIMIT;
 use concord_config::provider::{RuleBehavior, RuleFormat, RuleProviderDef};
 use concord_platform::{HomeDir, HomeEntry};
-use concord_rules::{Format, ParsedRuleSet, RuleSet};
+use concord_rules::{ParsedRuleSet, RuleSet};
 use regex::Regex;
 
 pub(super) const DIR: &str = "rule-set-cache";
@@ -25,7 +25,7 @@ pub(super) fn file_name(def: &RuleProviderDef, source: &[u8; 32]) -> Option<Stri
     };
     let format = match def.format {
         Some(RuleFormat::Mrs) => return None,
-        format => format.map_or("auto", |format| Format::from(format).name()),
+        format => format.map_or("auto", RuleFormat::name),
     };
     let source = hex::encode(source);
     let version = crate::VERSION;
@@ -57,7 +57,6 @@ pub(super) fn load(
 ) -> Option<ParsedRuleSet> {
     let path = home.join(DIR).join(name);
     let compiled = home.read_bounded(&path, DEFAULT_RESOURCE_LIMIT).ok()?;
-    let format = format.map(Format::from);
     let parsed = RuleSet::from_compiled(&compiled, format, source, mrs_inflate_limit);
     if parsed.is_none() {
         let _ = home.remove_file(path);
@@ -68,7 +67,7 @@ pub(super) fn load(
 /// A failure only costs the next load a parse.
 pub(super) fn store(home: &HomeDir, name: &str, set: &RuleSet, mrs_inflate_limit: u64) {
     let dir = home.join(DIR);
-    if set.format() == Some(Format::Mrs) || home.open_read(dir.join(name)).is_ok() {
+    if set.format() == Some(RuleFormat::Mrs) || home.open_read(dir.join(name)).is_ok() {
         return;
     }
     let Some(compiled) = set.to_compiled(mrs_inflate_limit) else {
@@ -157,7 +156,7 @@ mod tests {
                 path: "p.list".into(),
             },
             fallback: Vec::new(),
-            path_in_bundle: String::new(),
+            from_module: false,
             raw: Default::default(),
         }
     }
@@ -308,10 +307,10 @@ mod tests {
         let file = home.join(DIR).join(&name);
 
         // Another set in its place shows only to a load that reads the compiled file.
-        let other = concord_rules::compile_rule_set(b"b.test\n", false)
-            .unwrap()
-            .mrs
-            .unwrap();
+        let mut names = concord_rules::domain_set::DomainSetBuilder::new();
+        names.insert("b.test").unwrap();
+        let names = concord_rules::mrs::MrsPayload::Domain(names.build().unwrap());
+        let other = concord_rules::mrs::encode(1, &names);
         std::fs::write(&file, other).unwrap();
         let (second, geo) = loaded(home).await;
         assert!(matches(&second, &geo, "b.test") && !matches(&second, &geo, "a.test"));
@@ -349,6 +348,56 @@ mod tests {
         stop.cancel();
         tasks.close();
         tasks.wait().await;
+    }
+
+    async fn load_all(providers: &RuleProviders) {
+        for provider in &providers.list {
+            providers.initial(provider).await.unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn an_apply_parses_a_rule_file_again_only_when_it_changed() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path();
+        std::fs::write(home.join("p.list"), "a.test\n").unwrap();
+        let (first, _) = loaded(home).await;
+        let (second, geo) = providers(home);
+        second.carry_from(&first);
+        load_all(&second).await;
+        let set = |of: &RuleProviders| of.get("p").unwrap().handle.load();
+        assert!(Arc::ptr_eq(&set(&first), &set(&second)));
+        assert!(matches(&second, &geo, "a.test"));
+
+        std::fs::write(home.join("p.list"), "b.test\n").unwrap();
+        let (third, geo) = providers(home);
+        third.carry_from(&second);
+        load_all(&third).await;
+        assert!(matches(&third, &geo, "b.test") && !matches(&third, &geo, "a.test"));
+    }
+
+    #[tokio::test]
+    async fn a_rule_file_that_names_another_set_follows_the_one_of_the_config_applied() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path();
+        std::fs::write(home.join("p.list"), "AND,((RULE-SET,q),(NETWORK,TCP))\n").unwrap();
+        std::fs::write(home.join("old.list"), "a.test\n").unwrap();
+        std::fs::write(home.join("new.list"), "b.test\n").unwrap();
+        let config = |path: &str| {
+            let mut named = def(Some(RuleBehavior::Domain), None);
+            named.name = "q".into();
+            named.source = RuleSource::File { path: path.into() };
+            let naming = def(Some(RuleBehavior::Classical), Some(RuleFormat::Text));
+            providers_of(home, vec![naming, named])
+        };
+        let (old, geo) = config("old.list");
+        load_all(&old).await;
+        assert!(matches(&old, &geo, "a.test"));
+
+        let (new, geo) = config("new.list");
+        new.carry_from(&old);
+        load_all(&new).await;
+        assert!(matches(&new, &geo, "b.test") && !matches(&new, &geo, "a.test"));
     }
 
     #[tokio::test]

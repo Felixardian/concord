@@ -106,6 +106,16 @@ impl<S> ProxyServerStream<S> {
     pub fn user_key(&self) -> Option<&[u8]> {
         self.stream.user_key()
     }
+
+    // Concord: expose the cipher stream's caller-owned in-place write hook once the response header has drained.
+    pub fn can_encrypt_in_place(&self) -> bool {
+        matches!(self.writer_state, ProxyServerStreamWriteState::Established) && self.stream.can_encrypt_in_place()
+    }
+
+    // Concord: seal one normal record in caller-owned space without allocating or copying plaintext.
+    pub fn encrypt_in_place(&mut self, packet: &mut [u8]) -> bool {
+        self.can_encrypt_in_place() && self.stream.encrypt_in_place(packet)
+    }
 }
 
 impl<S> ProxyServerStream<S>

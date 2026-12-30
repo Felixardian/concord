@@ -97,17 +97,6 @@ impl Engine {
         }
     }
 
-    /// Refused, with a warning, when the engine is not in a lifetime that admits it.
-    pub async fn start_listeners(self: &Arc<Self>) {
-        let started = match self.life_ticket() {
-            Ok(ticket) => self.start_listeners_with(ticket, None).await,
-            Err(err) => Err(err),
-        };
-        if let Err(err) = started {
-            tracing::warn!("start listeners: {err}");
-        }
-    }
-
     pub async fn start_listeners_with(
         self: &Arc<Self>,
         ticket: LifeTicket,
@@ -169,7 +158,7 @@ impl Engine {
         self.publish_standing();
     }
 
-    pub(super) fn start_ntp(&self, applied: &Applied, outbounds: &Outbounds) {
+    pub(super) fn start_ntp(&self, applied: &Applied, outbounds: &Arc<Outbounds>) {
         let ntp = &applied.ntp;
         if !ntp.enable || ntp.server.is_empty() || ntp.interval == 0 {
             return;
@@ -191,7 +180,10 @@ impl Engine {
                 dialer_proxy: ntp.dialer_proxy.clone(),
                 write_to_system,
             },
-            outbounds.env(),
+            Box::new({
+                let outbounds = outbounds.clone();
+                move || outbounds.env()
+            }),
             self.env.clock.clone(),
             applied.stop.clone(),
         );

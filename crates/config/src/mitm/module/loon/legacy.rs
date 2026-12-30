@@ -4,17 +4,15 @@
 use std::collections::BTreeMap;
 
 use http::StatusCode;
-use http::header::HeaderValue;
 use serde_json::{Map, Value};
 
 use super::action::{content_type, jq_path, json_edit, local};
 use super::condition::Match;
 use super::{Out, Refusal, unreadable};
 use crate::mitm::module::arguments::{ArgumentDef, Arguments, Expansion};
-use crate::mitm::module::source::unquote;
-use crate::mitm::rules::{mock_status, rewritable_header};
+use crate::mitm::rules::{header_value, mock_status, rewritable_header};
 use crate::mitm::script::split_script_line;
-use crate::mitm::text::{decode_base64, quote};
+use crate::mitm::text::{decode_base64, key_value, unquote};
 use crate::mitm::{
     BodyActionDef, BodyRewriteDef, HeadConditionsDef, HeaderEditDef, HeaderRewriteDef, LineError,
     MapLocalBody, UrlAction, UrlRewriteDef, parse_url_rewrite,
@@ -108,12 +106,7 @@ pub(in crate::mitm::module) fn read_legacy(
             action,
         }))
     };
-    let named = |text: &str| match text {
-        "302" => Some(UrlAction::Redirect302),
-        "307" => Some(UrlAction::Redirect307),
-        "header" => Some(UrlAction::Header),
-        _ => None,
-    };
+    let named = |text: &str| UrlAction::named(text).filter(|action| !action.rejects());
     if let (Some(kind), Some(target)) = (named(&action), values.first()) {
         return Ok(vec![url(target, kind)]);
     }
@@ -178,11 +171,7 @@ pub(in crate::mitm::module) fn read_legacy(
 
 fn reject(action: &str, matched: &Match) -> Option<Out> {
     let kind = match action {
-        "reject" | "reject-drop" | "reject-no-drop" => UrlAction::Reject,
-        "reject-200" => UrlAction::Reject200,
-        "reject-img" | "reject-tinygif" => UrlAction::RejectImg,
-        "reject-dict" => UrlAction::RejectDict,
-        "reject-array" => UrlAction::RejectArray,
+        "reject-drop" | "reject-no-drop" => UrlAction::Reject,
         "reject-video" => {
             let def = local(
                 matched,
@@ -194,7 +183,7 @@ fn reject(action: &str, matched: &Match) -> Option<Out> {
             );
             return Some(Out::MapLocal(Ok(def)));
         }
-        _ => return None,
+        _ => UrlAction::named(action).filter(|action| action.rejects())?,
     };
     Some(Out::Url(Ok(UrlRewriteDef {
         pattern: matched.url.clone(),
@@ -221,12 +210,7 @@ fn header_edits(verb: &str, values: &[&str]) -> Result<Vec<HeaderEditDef>, LineE
         .chunks(width)
         .map(|chunk| {
             let name = rewritable_header(chunk.first().copied().unwrap_or_default())?;
-            let value = |at: usize| {
-                let text = chunk.get(at).copied().unwrap_or_default();
-                HeaderValue::from_str(text).map_err(|_| {
-                    LineError::invalid(format!("invalid header value {}", quote(text)))
-                })
-            };
+            let value = |at: usize| header_value(chunk.get(at).copied().unwrap_or_default());
             Ok(match verb {
                 "header-add" => HeaderEditDef::Add(name, value(1)?),
                 "header-replace" => HeaderEditDef::Replace(name, value(1)?),
@@ -366,10 +350,8 @@ fn mock_def(
 ) -> Result<crate::mitm::MapLocalDef, LineError> {
     let mut params = BTreeMap::new();
     for value in values {
-        let (key, value) = value.split_once('=').ok_or_else(|| {
-            LineError::syntax(format!("expected key=value, got {}", quote(value)))
-        })?;
-        params.insert(key.to_ascii_lowercase(), value);
+        let (key, value) = key_value(value)?;
+        params.insert(key, value);
     }
     let kind = params.get("data-type").copied().unwrap_or("text");
     let content_type = content_type(kind)
@@ -381,7 +363,7 @@ fn mock_def(
         (Some(path), base64) => (MapLocalBody::File { base64 }, (*path).to_string()),
         (None, true) => {
             let data = params.get("data").copied().unwrap_or_default();
-            (MapLocalBody::Base64(decode_base64(data)?), String::new())
+            (MapLocalBody::Base64(decode_base64(data)?), data.to_string())
         }
         (None, false) => (
             MapLocalBody::Text,

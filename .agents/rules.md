@@ -44,9 +44,10 @@
 ## Shaping A Fix
 
 - Design with Rust and tokio's own mechanisms: cooperative budgets, split ownership of the two directions, zero-copy
-  and vectored I/O, forwarding a trait's capabilities faithfully through wrappers. Go is a reference for behaviour,
-  for data and for language-neutral structure ("Behaviour Against mihomo"); its runtime-bound shape is not one to
-  copy: tokio schedules cooperatively and owns differently, so a port of it is rarely the best Rust.
+  and vectored I/O, forwarding a trait's capabilities faithfully through wrappers. sing-box and mihomo are references
+  for behaviour, for data and for language-neutral structure ("Behaviour Against mihomo", "Structure And Tuning"); their
+  runtime-bound shape is not one to copy: tokio schedules cooperatively and owns differently, so a port of it is rarely
+  the best Rust.
 - Not acceptable as a fix, even when a bench improves: forced or periodic yields, spinning or busy loops (including to
   keep a CPU awake for someone else's timers), copies or allocations added to shift timing, arbitrary socket-buffer
   caps or locks, raising the system timer resolution, global sysctl or kernel feature changes, and swapping a crypto
@@ -64,41 +65,54 @@ When a configured value cannot be honored, refuse it visibly, naming the entry a
 default only when the user chose it. Never silently substitute, drop, or keep running something other than what the
 UI shows.
 
+A key added to the parser, or a default that changes, goes into `docs/config.yaml` in the same change.
+
 ## Behaviour Against mihomo
 
-- Where Concord differs from mihomo in wire defaults, padding, framing, queue sizes or edge cases, align it to mihomo
-  in the same pass. Keep a deviation only when it is a clear improvement with no compatibility risk (batched reads,
-  per-destination UDP sessions where mihomo misdelivers), and say so where it lives.
-- For system-level edge cases (signals, fd limits, quotas, half-close, platform differences), first read how mihomo,
-  sing and meow-rs handle the same thing, and adopt a guard that costs nothing rather than rediscovering the failure.
-- Tuning choices (sizes, batch and flush points, timers and timeouts, thresholds, queue depths) start from what
-  mature implementations chose for the same trade-off: mihomo, sing-box and sing, the kernel, the RFC, the defaults
-  of rustls, quinn or tokio. Read the choice and its reason in their code, record it in the review entry, and adopt
-  it. Deviate only where Concord's model changes the trade-off (async tasks instead of goroutines, a different
-  ownership split), argued from the code and confirmed by a run; when the references disagree, follow the one whose
-  model is closest and say why. Reasoning out a new value or sweeping measurements does not replace reading them.
+- What a configuration key means and defaults to, wire formats (padding and framing included) and edge behaviour
+  (half-close, malformed input) follow mihomo, because it is mihomo's configuration Concord reads. Where Concord
+  differs, align it in the same pass. Keep a deviation only when it is a clear improvement with no compatibility risk
+  (per-destination UDP sessions), and say so where it lives.
+- A key's default is mihomo's even when the key sets a size, a timer or a count. A value no key sets belongs to
+  "Structure And Tuning".
+- A protocol or feature mihomo does not have and sing-box does follows sing-box, its options and wire included. MITM and
+  modules follow Surge's public documentation ("Tunables").
+- Deliberate differences and settings whose meaning follows the fork of mihomo that FlClash shipped are part of the
+  design; check before "fixing" one.
+
+## Structure And Tuning
+
+- How something is built and the values Concord picks for itself (caches, monitors, timers and timeouts, sizes, batch
+  and flush points, thresholds, buffers, queue depths) follow sing-box, with sing and the libraries it pins. Where it
+  has no counterpart they follow mihomo. Where the two differ, sing-box's choice is the one adopted, and the entry in
+  `reference-choices.md` records how mihomo does it; mihomo's mechanism may stay only as a fallback.
+- Read the choice and its reason in their code, record it in the review entry, and adopt it. Where neither has a
+  counterpart, start from the kernel, the RFC or the defaults of rustls, quinn or tokio. Deviate only where Concord's
+  model changes the trade-off (async tasks instead of goroutines, a different ownership split), argued from the code and
+  confirmed by a run. Reasoning out a new value or sweeping measurements does not replace reading them.
   `reference-choices.md` keeps what has been read; extend it rather than searching again.
-- Architecture choices follow the references the same way. A choice is runtime-bound when the reference made it for
-  a reason specific to Go's runtime (cheap goroutines, the garbage collector, the netpoller, IOCP completion I/O),
-  and language-neutral otherwise. Language-neutral choices (whether state is cached or queried on every use, whether
-  a monitor or a timer invalidates it, which layer owns it and when it is refreshed, how failure and retry are
-  structured) adopt the structure mihomo and sing-box share; where they differ, sing-box's leads and the other's
-  mechanism may stay only as a fallback. Runtime-bound choices (I/O scheduling, wakeups, task structure, ownership
-  splits, synchronisation primitives) may follow Rust and tokio as "Shaping A Fix" and `performance.md`
-  (Concurrency-model trade-offs) set out. A language-neutral deviation needs what a tuning deviation needs: an
-  argument from the code that Concord's model changes the trade-off, and a run.
+- A choice is runtime-bound when the reference made it for a reason specific to Go's runtime (cheap goroutines, the
+  garbage collector, the netpoller, IOCP completion I/O), and language-neutral otherwise. Language-neutral choices
+  (whether state is cached or queried on every use, whether a monitor or a timer invalidates it, which layer owns it and
+  when it is refreshed, how failure and retry are structured) adopt the reference's structure; a deviation needs what a
+  tuning deviation needs, an argument from the code that Concord's model changes the trade-off, and a run. Runtime-bound
+  choices (I/O scheduling, wakeups, task structure, ownership splits, synchronisation primitives) may follow Rust and
+  tokio as "Shaping A Fix" and `performance.md` (Concurrency-model trade-offs) set out.
+- For system-level edge cases (signals, fd limits, quotas, platform differences), first read how sing-box and sing, then
+  mihomo and meow-rs, handle the same thing, and adopt a guard that costs nothing rather than rediscovering the failure.
 - Compare with the reference at the same position. Where Concord's host supplies something a standalone reference
   finds for itself (Android reports network changes through `network_update`), the reference is the path it takes
   when its own host supplies it (sing-box's platform interface), not its standalone path. `reference-choices.md`
   names the path for each area.
+
+## Citing A Reference
+
 - Entries in `reference-choices.md` and the files it links follow its Entry Shape, which xtask's `reference_choices`
   test holds. It checks form, not the design; the reviewer still opens a citation.
 - A plan or review entry that says what a reference does cites `file:line` in the version `reference-choices.md`
   pins, from the reference that table names for the area, and says whether that path is the one the reference takes
   by default. A claim without a citation, or about a fallback or optional variant, does not justify a change; the
   reviewer opens at least one citation before accepting.
-- Deliberate differences and settings whose meaning follows the fork of mihomo that FlClash shipped are part of the design; check before
-  "fixing" one.
 
 ## Tunables
 
@@ -109,11 +123,11 @@ UI shows.
 - Every tunable has one of four bases, written down:
   - (A) a spec, cited: an RFC or draft, a `file:line`, or a published specification's URL and section name
     (the Surge manual is the specification of the script behaviour MITM ports).
-  - (B) the mature reference's value for the same knob, cited to `file:line` with the value (language-neutral
-    choices follow the reference, as "Behaviour Against mihomo" sets out). Where mihomo and sing-box have no such
-    knob, B may cite the default of the Rust library Concord uses at that place, or whose part Concord implements
-    there, as `Rust <crate> <version>` with `file:line`; where they have one, theirs wins. A knob only Concord has
-    may take the nearest analogue in the same family of references, and its row says it is an analogue.
+  - (B) the value of the same knob in the reference that "Behaviour Against mihomo" (a configuration key's default) or
+    "Structure And Tuning" (any other value) gives, cited to `file:line` with the value. Where neither sing-box nor
+    mihomo has the knob, B may cite the default of the Rust library Concord uses at that place, or whose part Concord
+    implements there, as `Rust <crate> <version>` with `file:line`. A knob only Concord has may take the nearest
+    analogue in the same family of references, and its row says it is an analogue.
   - (C) a derivation from a runtime mechanism (Tokio, the kernel, the platform API), with the mechanism cited to
     source or documentation and the number following from it.
   - (O) for a feature only Concord has, a derivation from a written requirement (a host constant, a host API

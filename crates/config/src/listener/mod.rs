@@ -9,7 +9,9 @@ use std::net::{IpAddr, SocketAddr};
 
 use concord_common::Address;
 use indexmap::IndexMap;
+use ipnetwork::IpNetwork;
 
+use crate::congestion::{BbrProfile, Congestion};
 use crate::error::{ConfigError, Result};
 
 use crate::net::PortRange;
@@ -82,9 +84,47 @@ pub enum ListenerKind {
     ShadowQuic(Box<ShadowQuicServer>),
     Naive(NaiveServer),
     TrustTunnel(TrustTunnelServer),
+    Masque(MasqueServer),
+}
+
+impl ListenerDef {
+    /// For its flows, and for reaching the servers it imitates or registers with.
+    pub fn policies(&self) -> impl Iterator<Item = &str> {
+        let flows = self.proxy.as_deref().into_iter();
+        flows.chain(self.kind.own_policies().into_iter().map(String::as_str))
+    }
 }
 
 impl ListenerKind {
+    fn own_policies(&self) -> Vec<&String> {
+        let security = match self {
+            ListenerKind::Vmess(VmessServer { security, .. })
+            | ListenerKind::Vless(VlessServer { security, .. })
+            | ListenerKind::Trojan(TrojanServer { security, .. })
+            | ListenerKind::AnyTls(AnyTlsServer { security, .. }) => match security {
+                TcpSecurity::Plain | TcpSecurity::Tls(_) => return Vec::new(),
+                TcpSecurity::Wrapped(Security::Reality(reality)) => return vec![&reality.proxy],
+                TcpSecurity::Wrapped(Security::WithUser(security)) => Some(security),
+            },
+            ListenerKind::Shadowsocks(SsServer { security, .. })
+            | ListenerKind::Snell(SnellServer { security, .. }) => security.as_ref(),
+            ListenerKind::Hysteria2(server) => {
+                return server.realm.iter().map(|realm| &realm.proxy).collect();
+            }
+            ListenerKind::ShadowQuic(server) => return vec![&server.jls_upstream.proxy],
+            _ => None,
+        };
+        match security {
+            Some(UserSecurity::Jls(jls)) => vec![&jls.proxy],
+            Some(UserSecurity::ShadowTls(server)) => {
+                let named = server.handshake_for_server_name.values();
+                let handshakes = named.chain([&server.handshake]);
+                handshakes.map(|handshake| &handshake.proxy).collect()
+            }
+            None => Vec::new(),
+        }
+    }
+
     pub fn type_name(&self) -> &'static str {
         match self {
             ListenerKind::Http(_) => "http",
@@ -106,6 +146,7 @@ impl ListenerKind {
             ListenerKind::ShadowQuic(_) => "shadowquic",
             ListenerKind::Naive(_) => "naive",
             ListenerKind::TrustTunnel(_) => "trusttunnel",
+            ListenerKind::Masque(_) => "masque",
         }
     }
 }
@@ -379,9 +420,9 @@ pub struct NaiveServer {
     /// Always there with `networks.udp`.
     pub tls: Option<TcpTls>,
     pub networks: Networks,
-    pub congestion: String,
+    pub congestion: Congestion,
     pub cwnd: u32,
-    pub bbr_profile: String,
+    pub bbr_profile: BbrProfile,
 }
 
 /// mihomo's `listener/config/tuic.go`. The numbers are as written, 0 where absent: the
@@ -395,9 +436,9 @@ pub struct TuicServer {
     /// Empty certificate and key make the server sign its own.
     pub tls: ServerTls,
     pub alpn: Vec<String>,
-    pub congestion: String,
+    pub congestion: Congestion,
     pub cwnd: u32,
-    pub bbr_profile: String,
+    pub bbr_profile: BbrProfile,
     pub max_idle_ms: u64,
     pub auth_timeout_ms: u64,
     pub max_udp_relay_packet: u64,
@@ -440,7 +481,7 @@ pub struct Hysteria2Server {
     pub alpn: Vec<String>,
     pub udp_mtu: u32,
     pub cwnd: u32,
-    pub bbr_profile: String,
+    pub bbr_profile: BbrProfile,
     pub initial_stream_window: u64,
     pub max_stream_window: u64,
     pub initial_conn_window: u64,
@@ -508,8 +549,7 @@ pub struct ShadowQuicServer {
     pub users: Vec<JlsUser>,
     pub jls_upstream: ShadowQuicJlsUpstream,
     pub alpn: Vec<String>,
-    pub zero_rtt: bool,
-    pub congestion: String,
+    pub congestion: Congestion,
     pub up: String,
     pub down: String,
     pub ignore_client_bandwidth: bool,
@@ -519,7 +559,7 @@ pub struct ShadowQuicServer {
     pub recv_window: u64,
     pub disable_mtu_discovery: bool,
     pub cwnd: u32,
-    pub bbr_profile: String,
+    pub bbr_profile: BbrProfile,
     pub mux: MuxServer,
 }
 
@@ -530,9 +570,28 @@ pub struct TrustTunnelServer {
     pub users: IndexMap<String, String>,
     pub tls: TcpTls,
     pub networks: Networks,
-    pub congestion: String,
+    pub congestion: Congestion,
     pub cwnd: u32,
-    pub bbr_profile: String,
+    pub bbr_profile: BbrProfile,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MasqueServer {
+    pub users: IndexMap<String, String>,
+    pub tls: Option<TcpTls>,
+    pub path: String,
+    /// The server's own addresses, each with the network its clients get theirs from.
+    pub address: Vec<IpNetwork>,
+    pub advertise_routes: Vec<IpNetwork>,
+    pub mtu: u32,
+    pub versions: HttpVersions,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct HttpVersions {
+    pub h1: bool,
+    pub h2: bool,
+    pub h3: bool,
 }
 
 /// Everything a profile opens besides the fixed ports of the general section.

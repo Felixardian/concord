@@ -191,6 +191,7 @@ impl UdpReply for Reply {
     fn poll_write_back(
         &self,
         cx: &mut Context<'_>,
+        _ticket: Option<&mut concord_common::waiters::Ticket>,
         payload: &[u8],
         from: &Address,
     ) -> Poll<io::Result<()>> {
@@ -416,6 +417,7 @@ mod tests {
         });
         let ctx = Arc::new(ListenCtx {
             snapshot: snapshot.clone(),
+            admission: Arc::default(),
             name: Arc::from("tproxy"),
             special: None,
             shown: None,
@@ -455,7 +457,7 @@ mod tests {
 
     async fn send_reply(reply: &dyn UdpReply, payload: &[u8], from: SocketAddr) -> io::Result<()> {
         let addr = Address::from(from);
-        poll_fn(|cx| reply.poll_write_back(cx, payload, &addr)).await
+        poll_fn(|cx| reply.poll_write_back(cx, None, payload, &addr)).await
     }
 
     async fn recv_packet(sock: &UdpSocket) -> Vec<u8> {
@@ -565,7 +567,7 @@ mod tests {
 
         // Binds without yielding, so the reader has not been polled when its owner stops.
         let mut cx = Context::from_waker(Waker::noop());
-        let _ = reply.poll_write_back(&mut cx, b"x", &Address::from(destination));
+        let _ = reply.poll_write_back(&mut cx, None, b"x", &Address::from(destination));
         assert_eq!(quota_used(&table.quota), 1);
         owner.cancel();
         scope.close();
@@ -723,7 +725,7 @@ mod tests {
         let mut cx1 = Context::from_waker(&probe_waker);
         assert!(
             reply
-                .poll_write_back(&mut cx1, b"pending-1", &addr)
+                .poll_write_back(&mut cx1, None, b"pending-1", &addr)
                 .is_pending(),
             "cleared readiness must make first poll_send return Pending"
         );
@@ -740,7 +742,7 @@ mod tests {
 
         let noop = Waker::noop();
         let mut cx2 = Context::from_waker(noop);
-        let poll2 = reply.poll_write_back(&mut cx2, b"pending-2", &addr);
+        let poll2 = reply.poll_write_back(&mut cx2, None, b"pending-2", &addr);
         assert!(poll2.is_pending());
         assert!(
             ran.load(Ordering::SeqCst),

@@ -124,7 +124,7 @@ class Release(unittest.TestCase):
         target = "x86_64-unknown-linux-gnu"
         dist = Path("dist")
         dist.mkdir()
-        for file in ("LICENSE", "THIRD_PARTY_NOTICES.md", "dist/concord", "dist/lib.so"):
+        for file in ("LICENSE", "THIRD_PARTY_NOTICES.md", "dist/concord"):
             Path(file).touch()
         manifest = dist / "dist.json"
         Path("CHANGELOG.md").write_text("## 2.3.4\nNew")
@@ -133,8 +133,7 @@ class Release(unittest.TestCase):
         versions = dict(line.split("=") for line in result.stdout.splitlines())
         with patch.dict(os.environ, versions, TARGET=target, RUNNER_OS="Linux"):
             for version in ("0.1.1", "2.3.4"):
-                manifest.write_text(json.dumps(dict(version=version, core=dict(file="concord"),
-                                                    tsnet=dict(file="lib.so"))))
+                manifest.write_text(json.dumps(dict(version=version, core=dict(file="concord"))))
                 result = subprocess.run(script, capture_output=True)
                 self.assertEqual(result.returncode == 0, version == "2.3.4", result.stderr)
         for suffix in ("", ".tar.gz"):

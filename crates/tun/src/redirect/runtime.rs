@@ -553,7 +553,7 @@ mod tests {
         fn udp(
             &self,
             _flow: concord_common::FlowKey,
-            _payload: &[u8],
+            _payload: concord_common::UdpPayload<'_>,
             _reply: &Arc<dyn concord_common::UdpReply>,
         ) {
         }

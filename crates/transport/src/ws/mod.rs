@@ -3,17 +3,18 @@ mod frame;
 mod lazy;
 
 use std::io;
-use std::pin::Pin;
-use std::task::{Context, Poll};
 
 use base64::Engine;
 use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
-use concord_common::layered::{HeadRead, ReadLayer};
+use concord_common::escape::query_escape;
+use concord_common::layered::HeadRead;
 use concord_common::{BoxStream, Tasks};
-use tokio::io::{AsyncRead, AsyncWriteExt, ReadBuf};
+use tokio::io::AsyncWriteExt;
 
+use crate::http_obfs::HeadStrip;
 use crate::http1::{
-    HeadReader, HeaderMap, ResponseHead, escape_path, percent_decode, query_escape, query_unescape,
+    Framing, HeadReader, HeaderMap, ResponseHead, escape_path, percent_decode, query_unescape,
+    write_request_head,
 };
 pub(crate) use frame::WsStream;
 pub(crate) use lazy::LazyWs;
@@ -136,27 +137,13 @@ fn build_request(opts: &WsOptions, host: &str, early: Option<&[u8]>) -> io::Resu
         uri.push('?');
         uri.push_str(&resolved.query);
     }
-    let user_agent = headers.get("User-Agent").unwrap_or("Go-http-client/1.1");
     let mut bytes = Vec::with_capacity(256);
-    bytes.extend_from_slice(format!("GET {uri} HTTP/1.1\r\nHost: {authority}\r\n").as_bytes());
-    if !user_agent.is_empty() {
-        bytes.extend_from_slice(format!("User-Agent: {}\r\n", user_agent.trim()).as_bytes());
-    }
-    headers.write_sorted(
-        &mut bytes,
-        &[
-            "Host",
-            "User-Agent",
-            "Content-Length",
-            "Transfer-Encoding",
-            "Trailer",
-        ],
-    );
-    bytes.extend_from_slice(b"\r\n");
+    write_request_head(&mut bytes, "GET", &uri, &authority, &headers, Framing::None);
     Ok(Request { bytes })
 }
 
-fn check_upgrade(head: &ResponseHead) -> io::Result<()> {
+fn check_upgrade(head: &[u8]) -> io::Result<()> {
+    let head = ResponseHead::parse(head)?;
     let token = |name: &str, want: &str| {
         head.header(name)
             .is_some_and(|v| v.split(',').any(|t| t.trim().eq_ignore_ascii_case(want)))
@@ -180,16 +167,12 @@ pub(crate) async fn connect(
     io.write_all(&request.bytes).await?;
     io.flush().await?;
     if opts.v2ray_http_upgrade && opts.v2ray_http_upgrade_fast_open {
-        let read = UpgradeHead {
-            head: Some(HeadReader::default()),
-            rest: Vec::new(),
-            rest_off: 0,
-        };
+        let read = HeadStrip::validated(HeadReader::default(), check_upgrade);
         return Ok(Box::new(HeadRead::new(io, read)));
     }
     let mut reader = HeadReader::default();
     let head = reader.read_head(&mut io).await?;
-    check_upgrade(&ResponseHead::parse(&head)?)?;
+    check_upgrade(&head)?;
     let rest = reader.into_rest();
     if opts.v2ray_http_upgrade {
         return Ok(Box::new(concord_common::PeekedStream::new(rest, io)));
@@ -198,44 +181,6 @@ pub(crate) async fn connect(
         concord_common::PeekedStream::new(rest, io),
         true,
     )))
-}
-
-struct UpgradeHead {
-    head: Option<HeadReader>,
-    rest: Vec<u8>,
-    rest_off: usize,
-}
-
-impl ReadLayer for UpgradeHead {
-    fn poll_read<R: AsyncRead + Unpin + ?Sized>(
-        &mut self,
-        io: &mut R,
-        cx: &mut Context<'_>,
-        buf: &mut ReadBuf<'_>,
-    ) -> Poll<io::Result<()>> {
-        if let Some(reader) = self.head.as_mut() {
-            let head = match reader.poll_head(cx, io) {
-                Poll::Ready(Ok(head)) => head,
-                Poll::Ready(Err(err)) => return Poll::Ready(Err(err)),
-                Poll::Pending => return Poll::Pending,
-            };
-            check_upgrade(&ResponseHead::parse(&head)?)?;
-            self.rest = self
-                .head
-                .take()
-                .map(HeadReader::into_rest)
-                .unwrap_or_default();
-        }
-        if let Some(pending) = self.rest.get(self.rest_off..).filter(|p| !p.is_empty()) {
-            let take = pending.len().min(buf.remaining());
-            if let Some(chunk) = pending.get(..take) {
-                buf.put_slice(chunk);
-            }
-            self.rest_off += take;
-            return Poll::Ready(Ok(()));
-        }
-        Pin::new(io).poll_read(cx, buf)
-    }
 }
 
 pub(crate) async fn apply(

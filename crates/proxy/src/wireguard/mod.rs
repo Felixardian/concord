@@ -19,7 +19,7 @@ use concord_config::proxy::{ProxyDef, WireGuardOpts};
 use self::config::WgConfig;
 use self::tunnel::{Tunnel, watch_idle};
 use crate::ctx::{BuildCtx, BuildError};
-use crate::node::{Egress, info};
+use crate::node::Egress;
 use crate::stack::net::{self, StackTunnel as _};
 
 pub(crate) struct Shared {
@@ -133,13 +133,8 @@ fn construct(
         .first()
         .ok_or_else(|| BuildError::invalid("wireguard: server or peers must be set"))?;
     let egress = Egress::new(&def.name, &def.common);
-    let info = info(
-        egress.name().clone(),
-        def.kind.outbound_kind(),
-        &first.server,
-        first.port,
-        def.common.udp,
-    );
+    let kind = def.kind.outbound_kind();
+    let info = egress.info(kind, &first.server, first.port, def.common.udp);
     Ok(WireGuard {
         shared: Arc::new(Shared {
             info,

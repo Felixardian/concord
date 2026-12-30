@@ -20,6 +20,7 @@ use hickory_proto::rr::RecordType;
 use tokio::net::TcpListener;
 use tokio::sync::{Mutex, Notify};
 
+use super::deadline::pass;
 use super::lookup_v4;
 use super::support::*;
 use crate::client::{Client, ClientRef, Params, by_deadline};
@@ -287,6 +288,73 @@ async fn proxied_udp_ignores_reply_from_wrong_peer_and_accepts_genuine_peer() {
     let req = msg::build_query("peer-check.test", RecordType::A).unwrap();
     let resp = exchange_datagram(&link, &req).await.unwrap();
     assert_eq!(msg::answer_ips(&resp), vec![ip("10.0.54.1")]);
+}
+
+/// Full until opened; keeps where each query it took lay.
+#[derive(Default)]
+struct FullSession {
+    open: std::sync::atomic::AtomicBool,
+    waiting: concord_common::waiters::Waiters,
+    taken: std::sync::Mutex<Vec<(usize, Vec<u8>, Address)>>,
+}
+
+impl PacketSession for FullSession {
+    fn poll_send_with(
+        &self,
+        cx: &mut Context<'_>,
+        ticket: Option<&mut concord_common::waiters::Ticket>,
+        packet: &mut PacketBuf,
+        target: &Address,
+    ) -> Poll<io::Result<()>> {
+        self.poll_send_slice(cx, ticket, &mut None, packet.as_slice(), target)
+    }
+
+    fn poll_send_slice(
+        &self,
+        cx: &mut Context<'_>,
+        ticket: Option<&mut concord_common::waiters::Ticket>,
+        _copy: &mut Option<PacketBuf>,
+        payload: &[u8],
+        target: &Address,
+    ) -> Poll<io::Result<()>> {
+        if !self.open.load(Ordering::Relaxed) {
+            self.waiting.register(ticket, cx.waker());
+            return Poll::Pending;
+        }
+        let at = payload.as_ptr().addr();
+        let query = (at, payload.to_vec(), target.clone());
+        concord_common::sync::lock(&self.taken).push(query);
+        Poll::Ready(Ok(()))
+    }
+
+    fn poll_recv(&self, _: &mut Context<'_>, _: &mut PacketBuf) -> Poll<io::Result<Address>> {
+        Poll::Pending
+    }
+}
+
+#[tokio::test]
+async fn a_query_a_full_session_refuses_is_sent_once_from_the_resolvers_buffer() {
+    let session = Arc::new(FullSession::default());
+    let peer: SocketAddr = "198.51.100.53:53".parse().unwrap();
+    let link = UdpLink::Session {
+        session: session.clone(),
+        peer,
+    };
+    let query = b"query".to_vec();
+    let open = async {
+        tokio::task::yield_now().await;
+        session.open.store(true, Ordering::Relaxed);
+        session.waiting.wake_all();
+    };
+    let both = async { tokio::join!(link.send(&query), open).0 };
+    tokio::time::timeout(Duration::from_secs(5), both)
+        .await
+        .expect("the refused query was not woken")
+        .unwrap();
+    assert_eq!(
+        *concord_common::sync::lock(&session.taken),
+        [(query.as_ptr().addr(), query.clone(), Address::Socket(peer))]
+    );
 }
 
 #[tokio::test]
@@ -1210,6 +1278,68 @@ fn resolver_on(
         resolver_deps,
     )
     .unwrap()
+}
+
+#[tokio::test]
+async fn system_servers_changed_on_the_same_network_are_asked_within_seconds() {
+    let before = serve_udp(answer_with(Ipv4Addr::new(10, 0, 58, 1)), Duration::ZERO).await;
+    let after = serve_udp(answer_with(Ipv4Addr::new(10, 0, 58, 2)), Duration::ZERO).await;
+    let named = Arc::new(std::sync::Mutex::new(vec![before.addr]));
+    let platform = DynamicSystemPlatform {
+        servers: Arc::clone(&named),
+    };
+    let resolver = resolver_on(&config(&["system".into()]), Arc::new(platform));
+    assert_eq!(
+        lookup_v4(&resolver, "one.test").await.unwrap(),
+        [ip("10.0.58.1")]
+    );
+
+    *named.lock().unwrap() = vec![after.addr];
+    pass(Duration::from_secs(5)).await;
+    assert_eq!(
+        lookup_v4(&resolver, "two.test").await.unwrap(),
+        [ip("10.0.58.2")]
+    );
+    assert_eq!((before.hits(), after.hits()), (1, 1));
+}
+
+#[tokio::test]
+async fn a_system_server_still_named_answers_what_it_was_asked_before_the_servers_were_read_again()
+{
+    let kept = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let added = serve_udp(answer_with(Ipv4Addr::new(10, 0, 58, 4)), Duration::ZERO).await;
+    let named = Arc::new(std::sync::Mutex::new(vec![kept.local_addr().unwrap()]));
+    let platform = DynamicSystemPlatform {
+        servers: Arc::clone(&named),
+    };
+    let resolver = resolver_on(&config(&["system".into()]), Arc::new(platform));
+    let mut buf = [0u8; 4096];
+    let ask = |host: &'static str| {
+        let resolver = Arc::clone(&resolver);
+        tokio::spawn(async move { lookup_v4(&resolver, host).await })
+    };
+    let answer = |query: &[u8]| {
+        let reply = answer_with(Ipv4Addr::new(10, 0, 58, 3))(&msg::decode(query).unwrap());
+        reply.unwrap().to_vec().unwrap()
+    };
+
+    let first = ask("first.test");
+    let (n, peer) = kept.recv_from(&mut buf).await.unwrap();
+    kept.send_to(&answer(&buf[..n]), peer).await.unwrap();
+    assert_eq!(first.await.unwrap().unwrap(), [ip("10.0.58.3")]);
+
+    pass(Duration::from_secs(3)).await;
+    let slow = ask("slow.test");
+    let (n, peer) = kept.recv_from(&mut buf).await.unwrap();
+    named.lock().unwrap().push(added.addr);
+    pass(Duration::from_secs(2)).await;
+    assert_eq!(
+        lookup_v4(&resolver, "next.test").await.unwrap(),
+        [ip("10.0.58.4")]
+    );
+
+    kept.send_to(&answer(&buf[..n]), peer).await.unwrap();
+    assert_eq!(slow.await.unwrap().unwrap(), [ip("10.0.58.3")]);
 }
 
 /// A system whose only DNS servers are the core's own TUN.

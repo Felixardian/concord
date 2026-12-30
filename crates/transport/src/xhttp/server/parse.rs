@@ -2,6 +2,7 @@ use std::collections::HashMap;
 
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use concord_common::http_text::{is_token, trim_ows};
 use concord_common::xhttp::{DataPlacement, IdPlacement, PaddingPlacement, XhttpServerOptions};
 
 use super::super::config::Draw;
@@ -116,7 +117,7 @@ fn parse_header_lines<'a>(
             .ok_or(HeadError::BadRequest)?;
         let name = std::str::from_utf8(name)
             .ok()
-            .filter(|name| is_token(name))
+            .filter(|name| is_token(name.as_bytes()))
             .ok_or(HeadError::BadRequest)?;
         let value = trim_ows(value);
         if has_invalid_header_chars(value) {
@@ -187,16 +188,6 @@ fn take(headers: &mut Headers, name: &str) -> Vec<Vec<u8>> {
         .collect()
 }
 
-fn trim_ows(mut value: &[u8]) -> &[u8] {
-    while let [b' ' | b'\t', rest @ ..] = value {
-        value = rest;
-    }
-    while let [rest @ .., b' ' | b'\t'] = value {
-        value = rest;
-    }
-    value
-}
-
 /// `httpguts.ValidHostHeader`.
 fn valid_host(host: &[u8]) -> bool {
     host.iter()
@@ -212,7 +203,7 @@ pub(crate) fn parse_h1_head(raw: &[u8]) -> Result<ParsedHead, HeadError> {
     let method = parts
         .next()
         .and_then(|m| std::str::from_utf8(m).ok())
-        .filter(|m| is_token(m))
+        .filter(|m| is_token(m.as_bytes()))
         .ok_or(HeadError::BadRequest)?;
     let target = parts
         .next()
@@ -257,17 +248,6 @@ pub(crate) fn parse_h1_head(raw: &[u8]) -> Result<ParsedHead, HeadError> {
         expect_continue: summary.expect_continue,
         keep_alive: summary.keep_alive,
     })
-}
-
-fn is_token(s: &str) -> bool {
-    !s.is_empty()
-        && s.bytes().all(|b| {
-            matches!(
-                b,
-                b'!' | b'#' | b'$' | b'%' | b'&' | b'\'' | b'*' | b'+' | b'-' | b'.' | b'^'
-                    | b'_' | b'`' | b'|' | b'~' | b'0'..=b'9' | b'A'..=b'Z' | b'a'..=b'z'
-            )
-        })
 }
 
 fn has_invalid_header_chars(s: &[u8]) -> bool {

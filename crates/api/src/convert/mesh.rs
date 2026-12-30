@@ -49,7 +49,6 @@ pub fn mesh_ping(ping: mesh::MeshPing) -> MeshPingResult {
     let (path, via) = match ping.path {
         mesh::MeshPath::Direct(endpoint) => (MeshPath::Direct, endpoint),
         mesh::MeshPath::Relay(region) => (MeshPath::Relay, region),
-        mesh::MeshPath::Peer(name) => (MeshPath::Peer, name),
     };
     MeshPingResult {
         latency_us: u64::try_from(ping.latency.as_micros()).unwrap_or(u64::MAX),

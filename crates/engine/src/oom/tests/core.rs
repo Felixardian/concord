@@ -402,20 +402,20 @@ async fn repeating_live_config_does_not_rearm_an_already_triggered_watchdog() {
     fx.engine.shutdown().await;
 }
 
+#[derive(Clone, Default)]
+struct Logged(Arc<Mutex<Vec<u8>>>);
+impl std::io::Write for Logged {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        lock(&self.0).extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
 #[tokio::test]
 async fn an_unreadable_probe_stops_the_watchdog_and_warns_once_each_time_one_would_start() {
-    #[derive(Clone, Default)]
-    struct Logged(Arc<Mutex<Vec<u8>>>);
-    impl std::io::Write for Logged {
-        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-            lock(&self.0).extend_from_slice(bytes);
-            Ok(bytes.len())
-        }
-        fn flush(&mut self) -> std::io::Result<()> {
-            Ok(())
-        }
-    }
-
     let _guard = PROCESS_PRESSURE_LOCK.lock().await;
     let fx = EngineFixture::new_async().await;
     let source = ControllableSource::new(false, sample(10 * MIB, None));
@@ -463,5 +463,39 @@ async fn an_unreadable_probe_stops_the_watchdog_and_warns_once_each_time_one_wou
     assert_eq!(warnings(), 2);
 
     finish_tasks(tracker).await;
+    fx.engine.shutdown().await;
+}
+
+#[tokio::test]
+async fn the_line_of_an_enforced_trigger_begins_as_hosts_match_it() {
+    let _guard = PROCESS_PRESSURE_LOCK.lock().await;
+    let fx = EngineFixture::new_async().await;
+    let logged = Logged::default();
+    let writer = logged.clone();
+    let subscriber = tracing_subscriber::fmt()
+        .with_writer(move || writer.clone())
+        .with_ansi(false)
+        .with_target(false)
+        .without_time()
+        .finish();
+    // With one subscriber alive, a callsite another thread reaches first is cached as unwanted.
+    let _other = tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default());
+    let _logging = tracing::subscriber::set_default(subscriber);
+
+    let source = ControllableSource::new(false, sample(96 * MIB, None));
+    let (watchdog, tracker) = fx.watchdog(source.clone());
+    watchdog.apply(Some(limit(100 * MIB)));
+    source.wait_for_next_sample(0).await;
+    watchdog.stop();
+    finish_tasks(tracker).await;
+
+    let text = String::from_utf8_lossy(&lock(&logged.0)).into_owned();
+    let line = text.lines().find(|line| line.starts_with("ERROR")).unwrap();
+    assert!(
+        line.trim_start_matches("ERROR")
+            .trim_start()
+            .starts_with("[OOM] memory watchdog triggered"),
+        "{line}"
+    );
     fx.engine.shutdown().await;
 }

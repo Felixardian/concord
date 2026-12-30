@@ -13,6 +13,7 @@ pub use concord_proto::types::{
 
 use crate::hostlist::{HostList, hosts_view};
 use crate::limits::{HostCeilings, LimitError, Limits, Lowered, resolve_limits, script_slot_bytes};
+use crate::regexes::Regexes;
 use crate::rules::{
     FileRecord, PreparedResources, ResourceDir, Rules, UsedFiles, compile_body_rewrite,
     compile_header_rewrite, compile_map_local, compile_url_rewrite,
@@ -25,10 +26,10 @@ pub struct ParseEnv {
     pub resources: ResourceDir,
     pub scripts: Arc<ScriptHost>,
     pub ceilings: Option<HostCeilings>,
+    pub(crate) regexes: Arc<Regexes>,
 }
 
 pub struct Config {
-    pub enable: bool,
     pub decrypt_tls: bool,
     pub ca_fingerprint: String,
     pub hosts: HostList,
@@ -206,7 +207,6 @@ pub(crate) struct CompiledSection {
 impl Config {
     fn from_limits(def: &MitmDef, limits: Limits) -> Config {
         Config {
-            enable: def.enable,
             decrypt_tls: def.decrypt_tls.unwrap_or(true),
             ca_fingerprint: normalize_fingerprint(&def.ca_fingerprint),
             hosts: HostList::default(),
@@ -264,7 +264,7 @@ impl Config {
                 .iter()
                 .flat_map(|line| &line.read.items),
         );
-        let mut files = self.add_rules(def, prepared, visit);
+        let mut files = self.add_rules(def, prepared, &env.regexes, visit);
         files.extend(self.add_scripts(
             &def.script,
             env,
@@ -283,35 +283,44 @@ impl Config {
         &mut self,
         def: &MitmDef,
         prepared: &PreparedResources,
+        regexes: &Arc<Regexes>,
         visit: &mut Visit<'_>,
     ) -> Vec<FileRecord> {
         let rules = &mut self.rules;
         let mut files = UsedFiles::default();
         each("url-rewrite", &def.url_rewrite, visit, |read, module| {
-            compiled(read, compile_url_rewrite, |mut rule| {
-                rule.module = module.cloned();
-                let view = rule.view();
-                rules.url_rewrites.push(rule);
-                view
-            })
+            compiled(
+                read,
+                |def| compile_url_rewrite(def, regexes),
+                |mut rule| {
+                    rule.module = module.cloned();
+                    let view = rule.view();
+                    rules.url_rewrites.push(rule);
+                    view
+                },
+            )
         });
         each(
             "header-rewrite",
             &def.header_rewrite,
             visit,
             |read, module| {
-                compiled(read, compile_header_rewrite, |mut rule| {
-                    rule.module = module.cloned();
-                    let view = rule.view();
-                    rules.header_rewrites.push(rule);
-                    view
-                })
+                compiled(
+                    read,
+                    |def| compile_header_rewrite(def, regexes),
+                    |mut rule| {
+                        rule.module = module.cloned();
+                        let view = rule.view();
+                        rules.header_rewrites.push(rule);
+                        view
+                    },
+                )
             },
         );
         each("body-rewrite", &def.body_rewrite, visit, |read, module| {
             compiled(
                 read,
-                |def| compile_body_rewrite(def, prepared, &mut files),
+                |def| compile_body_rewrite(def, prepared, &mut files, regexes),
                 |mut rule| {
                     rule.module = module.cloned();
                     let view = rule.view();
@@ -323,7 +332,7 @@ impl Config {
         each("map-local", &def.map_local, visit, |read, module| {
             compiled(
                 read,
-                |def| compile_map_local(def, prepared, &mut files),
+                |def| compile_map_local(def, prepared, &mut files, regexes),
                 |(mut rule, view)| {
                     rule.module = module.cloned();
                     rules.map_locals.push(rule);
@@ -338,7 +347,7 @@ impl Config {
             |read, module| {
                 compiled(
                     read,
-                    |def| compile_map_local(def, prepared, &mut files),
+                    |def| compile_map_local(def, prepared, &mut files, regexes),
                     |(mut rule, view)| {
                         rule.module = module.cloned();
                         rules.request_mocks.push(rule);
@@ -364,7 +373,7 @@ impl Config {
         let checked: Vec<_> = lines
             .iter()
             .map(|line| match &line.read {
-                Read::Ok(def) => CheckedScript::new(def).map_err(|err| (err, false)),
+                Read::Ok(def) => CheckedScript::new(def, &env.regexes).map_err(|err| (err, false)),
                 Read::Err(err) => Err((err.clone(), true)),
             })
             .collect();
@@ -510,7 +519,7 @@ impl PreparedCandidate {
                         .or_default()
                         .push(Issue {
                             index: wire_index,
-                            kind: crate::view::issue_kind(err.kind),
+                            kind: err.kind,
                             message: err.message,
                         });
                 }
@@ -581,6 +590,7 @@ mod tests {
             resources: ResourceDir::from_dir(home.path().join("resources")),
             scripts: Arc::new(ScriptHost::default()),
             ceilings: None,
+            regexes: Arc::default(),
         };
         (home, env)
     }
@@ -623,8 +633,7 @@ mod tests {
         let candidate =
             PreparedCandidate::prepare(MitmDef::read(&raw), env, &std::collections::HashMap::new());
         if let Some(issues) = candidate.validation.issues.get("limits") {
-            let mut config = Config::from_limits(&MitmDef::default(), Limits::defaults());
-            config.enable = false;
+            let config = Config::from_limits(&MitmDef::default(), Limits::defaults());
             return (
                 config,
                 issues.iter().map(|issue| issue.message.clone()).collect(),
@@ -654,7 +663,7 @@ mod tests {
         };
         let (mut expected, _) = HostList::parse(&raw.hostname);
         for line in &raw.hostname_disabled {
-            expected.remove(&HostList::parse(std::slice::from_ref(line)).0);
+            expected.remove_entries(&concord_config::mitm::parse_host_line(line).0);
         }
         let (config, errors) = parse_candidate(raw, &env);
         assert_eq!(config.hosts, expected);
@@ -910,7 +919,7 @@ mod tests {
         .unwrap();
         let (config, errors) = parse_candidate(raw, &env);
         assert_eq!(errors.len(), 1, "{errors:?}");
-        assert!(config.enable && config.auto_quic_block);
+        assert!(config.auto_quic_block);
         assert!(config.hosts.matches("x.a.test", 443) && !config.hosts.matches("skip.a.test", 443));
 
         let raw: RawConfig = serde_json::from_value(serde_json::json!({

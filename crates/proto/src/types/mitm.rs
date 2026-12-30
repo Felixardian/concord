@@ -136,7 +136,7 @@ dto! {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub enum MitmIssueKind {
     Syntax,
@@ -183,6 +183,42 @@ pub enum MitmUrlAction {
     RejectDict,
     #[serde(rename = "reject-array")]
     RejectArray,
+}
+
+impl MitmUrlAction {
+    pub fn named(text: &str) -> Option<MitmUrlAction> {
+        Some(match text {
+            "header" => MitmUrlAction::Header,
+            "302" => MitmUrlAction::Redirect302,
+            "307" => MitmUrlAction::Redirect307,
+            "reject" => MitmUrlAction::Reject,
+            "reject-200" => MitmUrlAction::Reject200,
+            "reject-img" | "reject-tinygif" => MitmUrlAction::RejectImg,
+            "reject-dict" => MitmUrlAction::RejectDict,
+            "reject-array" => MitmUrlAction::RejectArray,
+            _ => return None,
+        })
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            MitmUrlAction::Header => "header",
+            MitmUrlAction::Redirect302 => "302",
+            MitmUrlAction::Redirect307 => "307",
+            MitmUrlAction::Reject => "reject",
+            MitmUrlAction::Reject200 => "reject-200",
+            MitmUrlAction::RejectImg => "reject-img",
+            MitmUrlAction::RejectDict => "reject-dict",
+            MitmUrlAction::RejectArray => "reject-array",
+        }
+    }
+
+    pub fn rejects(self) -> bool {
+        !matches!(
+            self,
+            MitmUrlAction::Header | MitmUrlAction::Redirect302 | MitmUrlAction::Redirect307
+        )
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]

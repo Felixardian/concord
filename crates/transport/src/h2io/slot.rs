@@ -1,11 +1,14 @@
+use std::any::Any;
 use std::io;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use bytes::Bytes;
-use concord_common::Tasks;
+use concord_common::linger::until_closed;
+use concord_common::resets::Resets;
 use concord_common::session_slot::SessionSlot;
+use concord_common::{IdleConnections, Tasks};
 
 use super::{H2Conn, INITIAL_MAX_SEND_STREAMS, h2_io_error, spawn_handshake};
 
@@ -35,6 +38,16 @@ pub(crate) fn reserve_streams(counter: &Arc<AtomicUsize>, count: usize) -> Strea
 pub(crate) struct ClientSlot {
     pub(super) conn: SessionSlot<H2Conn>,
     streams: Arc<AtomicUsize>,
+}
+
+impl IdleConnections for ClientSlot {
+    fn keep(&self, keep: bool) {
+        self.conn.keep(keep);
+    }
+
+    fn hold(&self) -> Option<Arc<dyn Any + Send + Sync>> {
+        self.conn.hold()
+    }
 }
 
 impl ClientSlot {
@@ -83,10 +96,12 @@ impl ClientSlot {
         builder: &h2::client::Builder,
         tasks: &Tasks,
         ping_interval: Option<Duration>,
+        resets: Option<&Resets>,
         scope: &crate::DialScope,
-    ) -> io::Result<h2::client::SendRequest<Bytes>> {
+    ) -> io::Result<(h2::client::SendRequest<Bytes>, Arc<H2Conn>)> {
         let establish = async || {
-            let io = scope.scoped(dial()).await?;
+            let ticket = Some(resets.map_or_else(|| self.conn.ticket(), Resets::ticket));
+            let io = until_closed(scope.scoped(dial()).await?, tasks, ticket);
             let conn = spawn_handshake(builder, io, tasks, ping_interval).await?;
             Ok(Arc::new(conn))
         };
@@ -97,7 +112,7 @@ impl ClientSlot {
                 .offer_unless(scope.is_barred(), H2Conn::takes_streams, establish(), drop)
                 .await?;
             match conn.requests()?.ready().await {
-                Ok(ready) => return Ok(ready),
+                Ok(ready) => return Ok((ready, conn)),
                 Err(err) if retried => return Err(h2_io_error(err)),
                 Err(_) => self.conn.forget(&conn),
             }

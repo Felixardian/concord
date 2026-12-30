@@ -3,12 +3,13 @@ use std::io;
 
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use concord_common::escape::query_escape;
 use concord_common::xhttp::{DataPlacement, IdPlacement, PaddingPlacement};
 
 use super::browser::Browser;
 use super::config::{Draw, Settings, XhttpOptions, normalized_path};
 use super::padding;
-use crate::http1::{HeaderMap, escape_path, query_escape};
+use crate::http1::{HeaderMap, escape_path};
 
 /// A request before it meets a transport. The path is the decoded one, as in
 /// Go's `url.URL`, and is escaped when written.
@@ -135,12 +136,12 @@ impl RequestFactory {
 
     fn apply_padding(&self, req: &mut Built) {
         let length = self.settings.x_padding_bytes.rand();
-        let (placement, key, header, method) = if self.opts.x_padding_obfs_mode {
+        let (placement, key, header, method) = if self.opts.request.x_padding_obfs_mode {
             (
-                self.opts.x_padding_placement,
+                self.opts.request.x_padding_placement,
                 self.settings.x_padding_key.as_str(),
                 self.settings.x_padding_header.as_str(),
-                self.opts.x_padding_method.as_str(),
+                self.opts.request.x_padding_method.as_str(),
             )
         } else {
             (PaddingPlacement::QueryInHeader, "x_padding", "Referer", "")
@@ -164,10 +165,10 @@ impl RequestFactory {
         for (value, placement, key) in [
             (
                 session,
-                self.opts.session_placement,
+                self.opts.request.session_placement,
                 &self.settings.session_key,
             ),
-            (seq, self.opts.seq_placement, &self.settings.seq_key),
+            (seq, self.opts.request.seq_placement, &self.settings.seq_key),
         ] {
             if value.is_empty() {
                 continue;
@@ -194,7 +195,7 @@ impl RequestFactory {
         );
         self.apply_padding(&mut req);
         self.apply_meta(&mut req, session, "");
-        if streaming_body && !self.opts.no_grpc_header {
+        if streaming_body && !self.opts.request.no_grpc_header {
             req.headers.set("Content-Type", "application/grpc");
         }
         req.finish();
@@ -215,19 +216,24 @@ impl RequestFactory {
             self.base_headers(),
         );
         let mut body = Vec::new();
-        match self.opts.uplink_data_placement {
+        match self.opts.request.uplink_data_placement {
             DataPlacement::Body | DataPlacement::Auto => body = data,
             DataPlacement::Header => {
                 let encoded = URL_SAFE_NO_PAD.encode(data);
                 for (idx, chunk) in self.chunks(&encoded).into_iter().enumerate() {
-                    req.headers
-                        .set(&format!("{}-{idx}", self.opts.uplink_data_key), &chunk);
+                    req.headers.set(
+                        &format!("{}-{idx}", self.opts.request.uplink_data_key),
+                        &chunk,
+                    );
                 }
             }
             DataPlacement::Cookie => {
                 let encoded = URL_SAFE_NO_PAD.encode(data);
                 for (idx, chunk) in self.chunks(&encoded).into_iter().enumerate() {
-                    req.add_cookie(&format!("{}_{idx}", self.opts.uplink_data_key), &chunk);
+                    req.add_cookie(
+                        &format!("{}_{idx}", self.opts.request.uplink_data_key),
+                        &chunk,
+                    );
                 }
             }
         }
@@ -301,7 +307,7 @@ mod tests {
                 .is_none()
         );
         let mut opts = base();
-        opts.no_grpc_header = true;
+        opts.request.no_grpc_header = true;
         assert!(
             factory(opts)
                 .stream_request("POST", "", true)
@@ -315,8 +321,8 @@ mod tests {
     fn packet_up_keeps_the_upload_buffer_and_its_exact_bytes() {
         for placement in [DataPlacement::Body, DataPlacement::Auto] {
             let mut opts = base();
-            opts.uplink_data_placement = placement;
-            opts.x_padding_bytes = "5".into();
+            opts.request.uplink_data_placement = placement;
+            opts.request.x_padding_bytes = "5".into();
             let factory = factory(opts);
             for len in [0, 1, 65536] {
                 let mut data = Vec::with_capacity(len + 17);
@@ -347,12 +353,12 @@ mod tests {
     #[test]
     fn obfs_padding_and_other_placements() {
         let mut opts = base();
-        opts.x_padding_obfs_mode = true;
-        opts.x_padding_placement = PaddingPlacement::Query;
-        opts.x_padding_key = "pad".into();
-        opts.x_padding_bytes = "5".into();
-        opts.session_placement = IdPlacement::Header;
-        opts.seq_placement = IdPlacement::Cookie;
+        opts.request.x_padding_obfs_mode = true;
+        opts.request.x_padding_placement = PaddingPlacement::Query;
+        opts.request.x_padding_key = "pad".into();
+        opts.request.x_padding_bytes = "5".into();
+        opts.request.session_placement = IdPlacement::Header;
+        opts.request.seq_placement = IdPlacement::Cookie;
         let f = factory(opts);
         let (req, _) = f.packet_request("sess", 3, b"x".to_vec()).unwrap();
         assert_eq!(req.path_and_query(), "/xh?pad=XXXXX");
@@ -364,9 +370,9 @@ mod tests {
     #[test]
     fn header_and_cookie_data_placements_chunk_base64() {
         let mut opts = base();
-        opts.uplink_data_placement = DataPlacement::Header;
-        opts.uplink_data_key = "X-Data".into();
-        opts.uplink_chunk_size = "64".into();
+        opts.request.uplink_data_placement = DataPlacement::Header;
+        opts.request.uplink_data_key = "X-Data".into();
+        opts.request.uplink_chunk_size = "64".into();
         let f = factory(opts);
         let data = vec![7u8; 80];
         let (req, body) = f.packet_request("s", 0, data.clone()).unwrap();
@@ -381,9 +387,9 @@ mod tests {
         assert_eq!(req.headers.get("X-Data-0").unwrap().len(), 64);
 
         let mut opts = base();
-        opts.uplink_data_placement = DataPlacement::Cookie;
-        opts.uplink_data_key = "d".into();
-        opts.uplink_chunk_size = "64".into();
+        opts.request.uplink_data_placement = DataPlacement::Cookie;
+        opts.request.uplink_data_key = "d".into();
+        opts.request.uplink_chunk_size = "64".into();
         let (req, body) = factory(opts).packet_request("s", 0, data).unwrap();
         assert!(body.is_empty());
         let cookie = req.headers.get("Cookie").unwrap();

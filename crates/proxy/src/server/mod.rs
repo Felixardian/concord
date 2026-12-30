@@ -10,6 +10,7 @@ pub mod fuzzing;
 mod hysteria2;
 mod inner;
 mod jls;
+mod masque;
 mod mieru;
 mod mux;
 mod muxcool;
@@ -47,6 +48,7 @@ use tokio::io::BufReader;
 
 use self::certs::TlsSetup;
 use self::front::{AuthFront, Front, Fronted};
+pub use self::masque::{TunnelClients, TunnelPort, TunnelStacks};
 use self::mux::MuxServe;
 use crate::BuildError;
 
@@ -81,6 +83,8 @@ pub struct ServerEnv<'a> {
     pub clock: &'a Arc<ClockOffset>,
     pub resolver: Option<&'a Arc<dyn HostResolver>>,
     pub trust: Option<&'a Arc<TrustStore>>,
+    /// What turns the packets of an IP tunnel into flows.
+    pub tunnels: Option<&'a Arc<dyn TunnelStacks>>,
 }
 
 impl ServerEnv<'_> {
@@ -263,6 +267,7 @@ pub fn build(
         ListenerKind::TrustTunnel(server) => {
             return Ok(Some(trusttunnel::build(server, env)?));
         }
+        ListenerKind::Masque(server) => return Ok(Some(masque::build(server, env)?)),
         _ => return Ok(None),
     };
     Ok(Some(Protocol {

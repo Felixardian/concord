@@ -125,7 +125,7 @@ async fn a_hosts_memory_budget_stands_over_the_profiles_and_under_the_hosts_opti
     assert!(started.enabled);
     assert_eq!(
         (started.memory_limit, started.safety_margin),
-        (44 << 20, 6 << 20)
+        (50 << 20, 6 << 20)
     );
     let patched = engine
         .memory
@@ -971,7 +971,9 @@ fn look_back_in_each_pool(
     ips: &[std::net::IpAddr],
 ) -> Vec<Option<String>> {
     let pools = dns.fake_ip_pools().zip(ips);
-    pools.map(|((_, pool), &ip)| pool.look_back(ip)).collect()
+    pools
+        .map(|((_, pool), &ip)| pool.look_back(ip).map(String::from))
+        .collect()
 }
 
 #[tokio::test]
@@ -1436,7 +1438,7 @@ async fn elevated_engine_callers_reject_hard_links_and_symlink_parents() {
         drop(ok_store);
     }
 
-    // 5. ruleSet.compile rejects hard-linked local file and reads single-link file.
+    // 5. ruleSet.inspect rejects hard-linked local file and reads single-link file.
     let rules_dir = dir.path().join("providers/rules");
     std::fs::create_dir_all(&rules_dir).unwrap();
     let rule_body = "payload:\n  - example.com\n";
@@ -1449,12 +1451,12 @@ async fn elevated_engine_callers_reject_hard_links_and_symlink_parents() {
     std::fs::write(rules_dir.join("ok.yaml"), rule_body).unwrap();
     assert!(
         engine
-            .compile_rule_set("hard.yaml", "", false)
+            .inspect_rule_set("hard.yaml", "", false)
             .await
             .is_err(),
-        "compile_rule_set must reject hard link when elevated"
+        "inspect_rule_set must reject hard link when elevated"
     );
-    assert!(engine.compile_rule_set("ok.yaml", "", false).await.is_ok());
+    assert!(engine.inspect_rule_set("ok.yaml", "", false).await.is_ok());
 
     // 6. RuleProviders initial/pull reject hard-linked file and post-init symlink-parent swap.
     let rp_sub = dir.path().join("rp/sub");
@@ -1469,7 +1471,7 @@ async fn elevated_engine_callers_reject_hard_links_and_symlink_parents() {
         },
         interval: 0,
         fallback: Vec::new(),
-        path_in_bundle: String::new(),
+        from_module: false,
         raw: Default::default(),
     };
     let rp_store = Arc::new(RuleSetStore::new());
@@ -1805,7 +1807,7 @@ fn fake_ip_of(runtime: &concord_tunnel::Runtime, host: &str) -> std::net::IpAddr
 
 fn fake_host_of(runtime: &concord_tunnel::Runtime, ip: std::net::IpAddr) -> Option<String> {
     let (_, pool) = runtime.dns.fake_ip_pools().next().unwrap();
-    pool.look_back(ip)
+    pool.look_back(ip).map(String::from)
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1875,6 +1877,265 @@ async fn the_fake_ips_carried_into_another_home_are_written_there_whole() {
     let found = fake_host_of(&restarted.runtime().unwrap(), carried);
     assert_eq!(found.as_deref(), Some("carried.example"));
     restarted.shutdown().await;
+}
+
+/// The native platform on a network whose router the test names.
+struct Router {
+    native: NativePlatform,
+    router: StdMutex<Option<std::net::Ipv4Addr>>,
+}
+
+#[async_trait::async_trait]
+impl Platform for Router {
+    fn protect(&self, socket: concord_common::RawSocket) -> concord_platform::Protection {
+        self.native.protect(socket)
+    }
+
+    async fn find_owner(
+        &self,
+        flow: &concord_common::FlowKey,
+    ) -> Option<concord_common::ProcessInfo> {
+        self.native.find_owner(flow).await
+    }
+
+    fn gateway(&self) -> Option<(std::net::Ipv4Addr, std::net::Ipv4Addr)> {
+        let router = *lock(&self.router);
+        router.map(|router| (router, std::net::Ipv4Addr::LOCALHOST))
+    }
+
+    fn set_gateway(&self, gateway: Option<std::net::Ipv4Addr>) {
+        *lock(&self.router) = gateway;
+    }
+}
+
+fn engine_behind(router: [u8; 4]) -> Arc<Engine> {
+    Engine::new(EngineConfig {
+        platform: Arc::new(Router {
+            native: NativePlatform::new(),
+            router: StdMutex::new(Some(router.into())),
+        }),
+        ..quiet_config()
+    })
+}
+
+/// A smart group whose default is `a`, and whose members pass their tests.
+async fn smart_config() -> String {
+    let web = super::idle_tests::web().await;
+    format!(
+        "proxies:
+  - {{name: a, type: direct}}
+  - {{name: b, type: direct}}
+proxy-groups:
+  - {{name: s, type: smart, proxies: [a, b], url: 'http://{web}/', policy-priority: '^a$:100'}}
+rules:
+  - MATCH,s
+"
+    )
+}
+
+fn smart_flow(host: &str) -> concord_common::FlowMeta {
+    concord_common::FlowMeta {
+        dscp: 0,
+        network: concord_common::Network::Tcp,
+        inbound: concord_common::InboundInfo::new(concord_common::InboundKind::Socks5),
+        src: ([127, 0, 0, 1], 5000).into(),
+        dst: concord_common::Address::new(host, 443),
+    }
+}
+
+/// The member `site.example` leaves by.
+fn smart_exit(engine: &Engine) -> String {
+    let runtime = engine.runtime().unwrap();
+    let group = runtime.outbounds.group("s").unwrap();
+    group.now(&smart_flow("site.example"))
+}
+
+/// Until both members passed a test, the first to pass one is the default.
+async fn both_tested(engine: &Engine) {
+    let outbounds = &engine.runtime().unwrap().outbounds;
+    let group = outbounds.group("s").unwrap();
+    let fresh = smart_flow("fresh.example");
+    let tested = |name: &str| {
+        let health = outbounds.node(name).unwrap().health().snapshot();
+        health.extra.iter().any(|url| !url.history.is_empty())
+    };
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while !tested("a") || !tested("b") || group.now(&fresh) != "a" {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("both members are tested");
+}
+
+/// Has the target refuse `site.example` through the member in use, so that it moves to the other.
+async fn move_smart_site(engine: &Engine) {
+    both_tested(engine).await;
+    let outbounds = &engine.runtime().unwrap().outbounds;
+    let meta = smart_flow("site.example");
+    let from = smart_exit(engine);
+    let _ = outbounds.resolve("s", &meta, None, concord_group::Touch::Yes);
+    let err = concord_common::CoreError::TargetRefused("refused".into()).into();
+    let failure = concord_group::DialFailure {
+        err: &err,
+        elapsed: Duration::from_millis(1),
+        cut: concord_group::Cut::No,
+        corroborated: true,
+    };
+    let member = outbounds.node(&from).unwrap().name().clone();
+    let chain = [member, Arc::from("s")];
+    let traffic = outbounds.smart_traffic(&meta, None);
+    outbounds.smart_dial_failed(outbounds.network_epoch(), &chain, traffic, &failure);
+    let _ = outbounds.resolve("s", &meta, None, concord_group::Touch::Yes);
+    assert_ne!(smart_exit(engine), from);
+}
+
+/// Waits until the file is read; the next connection, here to another site, then takes over what it holds.
+async fn comes_to(engine: &Engine, exit: &str) {
+    both_tested(engine).await;
+    let outbounds = &engine.runtime().unwrap().outbounds;
+    let other = smart_flow("other.example");
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while smart_exit(engine) != exit {
+            let _ = outbounds.resolve("s", &other, None, concord_group::Touch::Yes);
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("the site did not come to {exit}"));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_smart_group_remembers_its_sites_across_an_apply_and_a_restart() {
+    const ROUTER: [u8; 4] = [192, 168, 1, 1];
+    let smart = smart_config().await;
+    let (engine, port, home) = running_as(engine_behind(ROUTER), &smart).await;
+    let whole = format!("mixed-port: {port}\n{smart}");
+    comes_to(&engine, "a").await;
+    move_smart_site(&engine).await;
+    reapply(&engine, home.path(), &whole).await;
+    comes_to(&engine, "b").await;
+    engine.shutdown().await;
+    let file = std::fs::read(home.path().join("smart.cache")).unwrap();
+    assert!(!file.windows(4).any(|part| part == b"site"));
+
+    let engine = restarted(ROUTER, home.path()).await;
+    comes_to(&engine, "b").await;
+    engine.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn each_network_has_its_own_smart_memory() {
+    let (engine, _, _home) =
+        running_as(engine_behind([192, 168, 1, 1]), &smart_config().await).await;
+    let arrive = |router: Option<[u8; 4]>| {
+        engine.set_gateway(router.map(Into::into));
+        engine.network_changed();
+    };
+    move_smart_site(&engine).await;
+    arrive(Some([10, 0, 0, 1]));
+    assert_eq!(smart_exit(&engine), "a");
+    arrive(Some([192, 168, 1, 1]));
+    comes_to(&engine, "b").await;
+    arrive(None);
+    assert_eq!(smart_exit(&engine), "a");
+    engine.shutdown().await;
+}
+
+/// Starts another run in `home`.
+async fn restarted(router: [u8; 4], home: &std::path::Path) -> Arc<Engine> {
+    let engine = engine_behind(router);
+    engine.init_async(home.to_str().unwrap(), 0).await.unwrap();
+    engine.host_setup(setup_request()).await.unwrap();
+    engine
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn each_home_has_its_own_smart_memory() {
+    const ROUTER: [u8; 4] = [192, 168, 1, 1];
+    let smart = smart_config().await;
+    let (engine, _, first) = running_as(engine_behind(ROUTER), &smart).await;
+    move_smart_site(&engine).await;
+    engine.shutdown().await;
+
+    let (engine, _, _second) = running_as(engine_behind(ROUTER), &smart).await;
+    comes_to(&engine, "a").await;
+    let path = first.path().to_str().unwrap();
+    engine.init_async(path, 0).await.unwrap();
+    engine.host_setup(setup_request()).await.unwrap();
+    comes_to(&engine, "b").await;
+    engine.shutdown().await;
+    let engine = restarted(ROUTER, first.path()).await;
+    comes_to(&engine, "b").await;
+    engine.shutdown().await;
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_smart_memory_that_cannot_be_read_now_is_left_alone() {
+    use std::os::unix::fs::PermissionsExt;
+
+    const ROUTER: [u8; 4] = [192, 168, 1, 1];
+    let (engine, _, home) = running_as(engine_behind(ROUTER), &smart_config().await).await;
+    move_smart_site(&engine).await;
+    engine.shutdown().await;
+    let engine = restarted(ROUTER, home.path()).await;
+    comes_to(&engine, "b").await;
+    engine.shutdown().await;
+    let file = home.path().join("smart.cache");
+    let mode = |mode| {
+        let permissions = std::fs::Permissions::from_mode(mode);
+        std::fs::set_permissions(&file, permissions).unwrap();
+    };
+    let kept = std::fs::read(&file).unwrap();
+    assert_eq!(
+        std::fs::metadata(&file).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+
+    mode(0o000);
+    let engine = restarted(ROUTER, home.path()).await;
+    move_smart_site(&engine).await;
+    engine.shutdown().await;
+    mode(0o600);
+    assert_eq!(std::fs::read(&file).unwrap(), kept);
+
+    let engine = restarted(ROUTER, home.path()).await;
+    comes_to(&engine, "b").await;
+    mode(0o000);
+    move_smart_site(&engine).await;
+    engine.shutdown().await;
+    mode(0o600);
+    assert_eq!(std::fs::read(&file).unwrap(), kept);
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_config_without_smart_groups_does_not_open_their_memory() {
+    use std::os::unix::fs::PermissionsExt;
+
+    const ROUTER: [u8; 4] = [192, 168, 1, 1];
+    let smart = smart_config().await;
+    let (engine, _, home) = running_as(engine_behind(ROUTER), &smart).await;
+    move_smart_site(&engine).await;
+    engine.shutdown().await;
+    let (config, file) = (
+        home.path().join("config.yaml"),
+        home.path().join("smart.cache"),
+    );
+    let mode = |mode| {
+        let permissions = std::fs::Permissions::from_mode(mode);
+        std::fs::set_permissions(&file, permissions).unwrap();
+    };
+
+    mode(0o000);
+    std::fs::write(&config, "rules: ['MATCH,DIRECT']").unwrap();
+    let engine = restarted(ROUTER, home.path()).await;
+    mode(0o600);
+    std::fs::write(&config, &smart).unwrap();
+    engine.host_setup(setup_request()).await.unwrap();
+    comes_to(&engine, "b").await;
+    engine.shutdown().await;
 }
 
 const MEMORY_FAKE_IP: &str = "dns:
@@ -2294,7 +2555,7 @@ impl concord_common::EventSink for Picks {
         if let CoreEvent::State(state) = event {
             let what = match state.change {
                 concord_common::Change::Applied => "applied".to_string(),
-                concord_common::Change::Selected { group, proxy } => format!("{group}={proxy}"),
+                concord_common::Change::Selected { group, proxy, .. } => format!("{group}={proxy}"),
                 _ => return,
             };
             concord_common::sync::lock(&self.0).push((state.seq, state.origin, what));
@@ -2331,8 +2592,9 @@ async fn a_selection_change_of_a_config_taken_over_is_not_reported_after_the_one
         let stop = CancellationToken::new();
         let task = tokio::spawn(super::proxies::report_selection_changes(
             store,
-            outbounds.clone(),
+            Arc::downgrade(outbounds),
             engine.env.tunnel.clone(),
+            engine.config.target.clone(),
             engine.config.changes.clone(),
             stop.clone(),
         ));
@@ -2674,8 +2936,11 @@ async fn a_rule_set_of_undeclared_behavior_serves_as_an_ip_list() {
     )
     .await;
     let read = || {
-        let view = engine.providers().get("any").unwrap();
-        let ProviderHolds::Rules { behavior, format } = view.holds else {
+        let view = engine.providers().get("any", None).unwrap();
+        let ProviderHolds::Rules {
+            behavior, format, ..
+        } = view.holds
+        else {
             panic!("{view:?}");
         };
         (behavior, format, view.count)
@@ -2707,8 +2972,7 @@ async fn inspecting_a_rule_set_names_its_type_and_compiles_nothing() {
 async fn provider_definition_follows_the_live_winner_and_its_published_content() {
     let home = tempfile::tempdir().unwrap();
     let engine = bare_engine();
-    let config = "proxies: [{name: same, type: direct}]
-proxy-providers:
+    let config = "proxy-providers:
   p:
     type: file
     path: p.yaml
@@ -2840,5 +3104,101 @@ async fn memory_stats_follow_the_live_tun_generation() {
     assert_eq!(engine.tun_stats().unwrap().rx_packets, 0);
     state.tun.close().await;
     drop(state);
+    engine.shutdown().await;
+}
+
+fn load_error(engine: &Engine, name: &str) -> Option<String> {
+    match engine.providers().get(name, None).unwrap().holds {
+        ProviderHolds::Rules { load_error, .. } => load_error,
+        holds => panic!("{holds:?}"),
+    }
+}
+
+async fn eventually(met: impl Fn() -> bool) {
+    tokio::time::timeout(Duration::from_secs(20), async {
+        while !met() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn a_rule_set_that_never_loaded_tells_why_until_it_loads() {
+    let refusing = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = refusing.local_addr().unwrap().port();
+    drop(refusing);
+    let (engine, _, home) = running(&format!(
+        "rule-providers:\n  gone: {{type: file, behavior: ipcidr, format: text, path: gone.txt}}\n  \
+         broken: {{type: file, behavior: ipcidr, format: mrs, path: broken.mrs}}\n  \
+         down: {{type: http, behavior: ipcidr, format: text, path: down.txt, \
+         url: 'http://127.0.0.1:{port}/down.txt'}}\nrules:\n  - MATCH,DIRECT\n"
+    ))
+    .await;
+    eventually(|| {
+        ["gone", "broken", "down"]
+            .iter()
+            .all(|name| load_error(&engine, name).is_some_and(|reason| !reason.is_empty()))
+    })
+    .await;
+    let missing = load_error(&engine, "broken");
+    std::fs::write(home.path().join("broken.mrs"), "not one").unwrap();
+    engine.providers().update("broken", None).await.unwrap_err();
+    assert_ne!(load_error(&engine, "broken"), missing);
+
+    let path = home.path().join("gone.txt");
+    std::fs::write(&path, "10.0.0.0/8\n").unwrap();
+    eventually(|| engine.providers().get("gone", None).unwrap().count == 1).await;
+    assert_eq!(load_error(&engine, "gone"), None);
+    std::fs::remove_file(&path).unwrap();
+    engine.providers().update("gone", None).await.unwrap_err();
+    assert_eq!(load_error(&engine, "gone"), None, "it has rules to match");
+}
+
+#[tokio::test]
+async fn validating_nodes_reports_what_only_building_them_refuses() {
+    let nodes = || -> Vec<concord_config::Map> {
+        [
+            serde_json::json!({"type": "vless", "port": 443, "uuid": "b831381d-6324-4d53-ad4f-8cda48b30811",
+                "tls": true, "reality-opts": {"public-key": "CrrQSjAG_YkHLwvM2M-7XkKJilgL5upBKCp0od0tLhE"}}),
+            serde_json::json!({"type": "hysteria2", "port": 443, "password": "p", "obfs": "salamander"}),
+            serde_json::json!({"type": "wireguard", "port": 51820,
+                "private-key": "eCtXsJZ27+4PbhDkHnB923tkUn2Gj59wZw5wFA75MnU=",
+                "public-key": "Cr8hWlKvtDt7nrvf+f0brNQQzabAqrjfBvas9pmowjo="}),
+            serde_json::json!({"type": "trojan", "port": 443, "password": "p",
+                "certificate": "missing.pem", "private-key": "missing.key"}),
+            serde_json::json!({"type": "trojan", "port": 443, "password": "p",
+                "certificate": "/outside/c.pem", "private-key": "/outside/k.pem"}),
+            serde_json::json!({"type": "trojan", "port": 443, "password": "p"}),
+        ]
+        .into_iter()
+        .map(|mut node| {
+            node["name"] = "n".into();
+            node["server"] = "a.example".into();
+            node.as_object().unwrap().clone()
+        })
+        .collect()
+    };
+    let engine = bare_engine();
+    assert!(engine.validate_proxies(nodes()).await.unwrap().is_empty());
+
+    let home = tempfile::tempdir().unwrap();
+    engine
+        .init_async(home.path().to_str().unwrap(), 0)
+        .await
+        .unwrap();
+    let issues = engine.validate_proxies(nodes()).await.unwrap();
+    let reasons = [
+        "client-fingerprint",
+        "missing obfs password",
+        "missing local address",
+    ];
+    let found: Vec<usize> = issues.iter().map(|issue| issue.index).collect();
+    assert_eq!(found, [0, 1, 2, 3, 4], "{issues:?}");
+    for (issue, reason) in issues.iter().zip(reasons) {
+        assert!(issue.message.contains(reason), "{issue:?}");
+    }
+    assert_ne!(issues[3].message, issues[4].message);
     engine.shutdown().await;
 }

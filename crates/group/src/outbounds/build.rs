@@ -6,14 +6,14 @@ use std::time::Duration;
 
 use arc_swap::ArcSwap;
 use async_trait::async_trait;
-use concord_common::{Address, BoxStream, CoreError, DialCx, NodeDialer, PacketSession};
+use concord_common::{Address, BoxStream, CoreError, DialCx, NodeDialer, Outbound, PacketSession};
 use concord_config::ConfigError;
 use concord_config::builtin::Builtin;
 use concord_config::group::{GroupDef, GroupKind, LbStrategy};
 use concord_config::members::Selection;
 use concord_config::profile::Profile;
 
-use super::{Entry, Outbounds, PickCache};
+use super::{Outbounds, PickCache};
 use crate::check::{Check, CheckParams, Source};
 use crate::deps::{DEFAULT_TEST_TIMEOUT, GroupDeps};
 use crate::error::GroupError;
@@ -86,7 +86,7 @@ struct EmptyFallback {
 struct Builder<'a> {
     profile: &'a Profile,
     shared: &'a Arc<Shared>,
-    table: HashMap<Arc<str>, Entry>,
+    table: HashMap<Arc<str>, Item>,
     providers: &'a [Arc<ProxyProvider>],
     quarantined: Arc<HashSet<String>>,
     building: Vec<String>,
@@ -94,7 +94,7 @@ struct Builder<'a> {
 
 impl Builder<'_> {
     fn group(&mut self, name: &str) -> Result<Arc<Group>, GroupError> {
-        if let Some(Entry::Group(group)) = self.table.get(name) {
+        if let Some(Item::Live(Node::Group(group))) = self.table.get(name) {
             return Ok(group.clone());
         }
         if self.building.iter().any(|building| building == name) {
@@ -108,7 +108,7 @@ impl Builder<'_> {
         let group = self.build_group(def)?;
         self.building.pop();
         self.table
-            .insert(group.name().clone(), Entry::Group(group.clone()));
+            .insert(group.name().clone(), Item::Live(Node::Group(group.clone())));
         Ok(group)
     }
 
@@ -116,9 +116,8 @@ impl Builder<'_> {
         let mut own: Vec<Item> = Vec::new();
         for name in &def.proxies {
             let node = match self.table.get(name.as_str()) {
-                Some(Entry::Leaf(leaf)) => Node::Leaf(leaf.clone()),
-                Some(Entry::Ghost(_)) => continue,
-                Some(Entry::Group(group)) => Node::Group(group.clone()),
+                Some(Item::Live(node)) => node.clone(),
+                Some(Item::Ghost(_)) => continue,
                 None if self.profile.groups.iter().any(|group| &group.name == name) => {
                     Node::Group(self.group(name)?)
                 }
@@ -150,14 +149,17 @@ impl Builder<'_> {
     }
 
     fn empty_fallback(&self, def: &GroupDef) -> Result<EmptyFallback, GroupError> {
-        let is_leaf = |name: &str| matches!(self.table.get(name), Some(Entry::Leaf(_)));
-        let (name, explicit) = def.fallback(is_leaf);
-        match self.table.get(name) {
-            Some(Entry::Leaf(leaf)) => Ok(EmptyFallback {
+        let leaf = |name: &str| match self.table.get(name) {
+            Some(Item::Live(Node::Leaf(leaf))) => Some(leaf),
+            _ => None,
+        };
+        let (name, explicit) = def.fallback(|name: &str| leaf(name).is_some());
+        match leaf(name) {
+            Some(leaf) => Ok(EmptyFallback {
                 leaf: leaf.clone(),
                 explicit,
             }),
-            _ => Err(ConfigError::new(format!("{name} is missing")).into()),
+            None => Err(ConfigError::new(format!("{name} is missing")).into()),
         }
     }
 
@@ -246,18 +248,15 @@ impl Outbounds {
     pub fn build(profile: &mut Profile, deps: GroupDeps) -> Result<Arc<Outbounds>, GroupError> {
         let shared = Shared::new(&deps, profile.platform);
         let factory = deps.factory.clone();
-        let mut table: HashMap<Arc<str>, Entry> = HashMap::new();
+        let mut table: HashMap<Arc<str>, Item> = HashMap::new();
         let mut node_order: Vec<Arc<str>> = Vec::new();
         for which in Builtin::LISTED.into_iter().chain(Builtin::replies()) {
-            table.insert(
-                Arc::from(which.name()),
-                Entry::Leaf(Leaf::new(factory.builtin(which), None)),
-            );
+            table.insert(Arc::from(which.name()), own_leaf(factory.builtin(which)));
         }
         node_order.extend(Builtin::LISTED.map(|which| Arc::from(which.name())));
         for outbound in deps.extra_builtins {
             let name = outbound.info().name.clone();
-            table.insert(name.clone(), Entry::Leaf(Leaf::new(outbound, None)));
+            table.insert(name.clone(), own_leaf(outbound));
             node_order.push(name);
         }
         let mut state_dirs = crate::state_dirs::StateDirs::default();
@@ -273,29 +272,25 @@ impl Outbounds {
             let (name, entry) = match factory.build_def(&def) {
                 Ok(outbound) => {
                     let name = outbound.info().name.clone();
-                    (name, Entry::Leaf(Leaf::new(outbound, None)))
+                    (name, own_leaf(outbound))
                 }
                 Err(failure) => {
                     profile
                         .report
                         .quarantined_node(None, &def.name, &failure.message);
                     let ghost = ghost(&def.name, def.kind.type_name(), &failure.message);
-                    (ghost.name.clone(), Entry::Ghost(ghost))
+                    (ghost.name.clone(), Item::Ghost(ghost))
                 }
             };
             table.insert(name.clone(), entry);
             node_order.push(name);
         }
         let profile: &Profile = profile;
-        for item in profile
-            .quarantined
-            .iter()
-            .filter(|item| item.provider.is_none())
-        {
+        for item in &profile.quarantined {
             let name: Arc<str> = Arc::from(item.name.as_str());
             table.insert(
                 name,
-                Entry::Ghost(ghost(&item.name, &item.kind, &item.reason)),
+                Item::Ghost(ghost(&item.name, &item.kind, &item.reason)),
             );
         }
 
@@ -339,12 +334,17 @@ impl Outbounds {
                 checks,
                 last_picks: Mutex::new(PickCache::default()),
                 background: AtomicBool::new(false),
+                referenced: Mutex::default(),
             }
         });
         let _ = outbounds.shared.owner.set(Arc::downgrade(&outbounds));
         outbounds.seed_picks();
         Ok(outbounds)
     }
+}
+
+fn own_leaf(outbound: Arc<dyn Outbound>) -> Item {
+    Item::Live(Node::Leaf(Leaf::new(outbound, None)))
 }
 
 fn ghost(name: &str, kind: &str, reason: &str) -> Arc<Ghost> {

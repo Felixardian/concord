@@ -1,15 +1,17 @@
+use std::any::Any;
 use std::io;
 use std::sync::Arc;
-use std::time::Duration;
 
 use async_trait::async_trait;
 use concord_common::dial::{MUX_DIALS, enter_dial};
+use concord_common::idle::hold_all;
 use concord_common::{
-    Address, BoxStream, DialCx, Network, Outbound, OutboundInfo, PacketSession, Tasks, UdpIp,
+    Address, BoxStream, DialCx, IdleConnections, Network, Outbound, OutboundInfo, PacketSession,
+    Tasks, UdpIp,
 };
 use concord_config::proxy::SmuxOpts;
 use concord_transport::{
-    Brutal, DialScope, MuxDialFn, MuxProtocol, SingMuxClient, SingMuxOptions, current_dial_scope,
+    DialScope, MuxDialFn, MuxProtocol, SingMuxClient, SingMuxOptions, current_dial_scope,
 };
 
 use crate::addr_codec::SOCKS;
@@ -18,8 +20,6 @@ use crate::dgram::StreamSession;
 use crate::lazy::Kick;
 use crate::uot::AddrFrames;
 use crate::util::parse_bps;
-
-const TCP_TIMEOUT: Duration = Duration::from_secs(5);
 
 struct Muxed {
     info: OutboundInfo,
@@ -85,8 +85,28 @@ impl Outbound for Muxed {
         self.client.reset();
     }
 
+    fn idle(&self) -> Option<&dyn IdleConnections> {
+        Some(self)
+    }
+
     fn link_changed(&self) {
         self.inner.link_changed();
+    }
+}
+
+impl Muxed {
+    fn pools(&self) -> impl Iterator<Item = &dyn IdleConnections> {
+        [self.client.idle()].into_iter().chain(self.inner.idle())
+    }
+}
+
+impl IdleConnections for Muxed {
+    fn keep(&self, keep: bool) {
+        self.pools().for_each(|pool| pool.keep(keep));
+    }
+
+    fn hold(&self) -> Option<Arc<dyn Any + Send + Sync>> {
+        hold_all(self.pools())
     }
 }
 
@@ -112,10 +132,7 @@ pub(crate) fn wrap(
         .brutal
         .as_ref()
         .filter(|brutal| brutal.enabled)
-        .map(|brutal| Brutal {
-            send_bps: parse_bps(&brutal.up),
-            receive_bps: parse_bps(&brutal.down),
-        });
+        .map(|brutal| parse_bps(&brutal.down));
     let protocol =
         MuxProtocol::parse(&opts.protocol).map_err(|err| BuildError::invalid(err.to_string()))?;
     let client = SingMuxClient::with_windows(
@@ -125,7 +142,6 @@ pub(crate) fn wrap(
             min_streams: opts.min_streams as usize,
             max_streams: opts.max_streams as usize,
             padding: opts.padding,
-            tcp_timeout: TCP_TIMEOUT,
             brutal,
         },
         dial_through(inner.clone()),
@@ -293,9 +309,14 @@ mod tests {
         }
     }
 
+    fn plain_info(name: &str) -> OutboundInfo {
+        let egress = crate::node::Egress::new(name, &Default::default());
+        egress.info(OutboundKind::Direct, "127.0.0.1", 443, false)
+    }
+
     fn through(name: &str) -> Arc<Through> {
         Arc::new(Through {
-            info: crate::node::info(name, OutboundKind::Direct, "127.0.0.1", 443, false),
+            info: plain_info(name),
             next: OnceLock::new(),
         })
     }
@@ -354,7 +375,7 @@ mod tests {
         let dials = Arc::new(AtomicUsize::new(0));
         let streams_accepted = Arc::new(AtomicUsize::new(0));
         let inner = Arc::new(MeshInner {
-            info: crate::node::info("mesh-inner", OutboundKind::Direct, "127.0.0.1", 443, false),
+            info: plain_info("mesh-inner"),
             tasks: tracked.tasks.clone(),
             dials: dials.clone(),
             streams_accepted: streams_accepted.clone(),

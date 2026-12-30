@@ -54,7 +54,7 @@ pub(crate) enum Source {
 }
 
 /// Distinct for every live node.
-fn identity(node: &Node) -> usize {
+pub(crate) fn identity(node: &Node) -> usize {
     match node {
         Node::Leaf(leaf) => Arc::as_ptr(leaf).addr(),
         Node::Group(group) => Arc::as_ptr(group).addr(),
@@ -160,6 +160,13 @@ impl Check {
             loaded.cancel();
         }
         if self.period().is_some() {
+            self.kick.notify_one();
+        }
+    }
+
+    /// A round now, for a schedule whose next tick would run one.
+    pub(crate) fn retest(&self) {
+        if self.period().is_some() && !self.skip_for_laziness() {
             self.kick.notify_one();
         }
     }
@@ -322,7 +329,8 @@ impl Check {
 
     /// Callers arriving while a round runs wait for it and share its result,
     /// and one arriving within a second of its end reuses it; a round that
-    /// started before the nodes were replaced, or that `forget_round` cleared, does not count.
+    /// started before the nodes were replaced, or that `forget_round` cleared, does not count,
+    /// and one the network changed under runs again.
     pub async fn check(&self, owner: &Outbounds) {
         loop {
             let (version, nodes) = self.nodes();
@@ -341,6 +349,9 @@ impl Check {
                     memo.network = owner.run_round(self, version, nodes).await;
                     memo.version = version;
                     memo.at = Some(Instant::now());
+                    if memo.network != owner.shared.network.current() {
+                        continue;
+                    }
                 }
             }
             if self.version() == version {

@@ -3,7 +3,7 @@ use std::io;
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::time::Duration;
 
-use socket2::{Domain, Socket, Type};
+use socket2::{Domain, Protocol, Socket, Type};
 use tokio::net::TcpListener;
 
 /// The kernel lowers it to its own limit (Linux and macOS `somaxconn`; Windows `SOMAXCONN`
@@ -35,10 +35,29 @@ pub fn bind_wildcard<T>(
     }
 }
 
+/// Where `protocol` is refused, as MPTCP can be, the type's default serves.
+pub fn listener_socket(
+    addr: SocketAddr,
+    ty: Type,
+    protocol: Option<Protocol>,
+    dual_stack: bool,
+    mark: u32,
+) -> io::Result<Socket> {
+    let domain = Domain::for_address(addr);
+    let socket = match Socket::new(domain, ty, protocol) {
+        Err(_) if protocol.is_some() => Socket::new(domain, ty, None),
+        opened => opened,
+    }?;
+    crate::prepare_listener(&socket, dual_stack)?;
+    if mark != 0 {
+        crate::set_routing_mark(&socket, mark)?;
+    }
+    Ok(socket)
+}
+
 pub fn listen_wildcard(port: u16) -> io::Result<TcpListener> {
     bind_wildcard(port, |addr| {
-        let socket = Socket::new(Domain::for_address(addr), Type::STREAM, None)?;
-        crate::prepare_listener(&socket, addr.is_ipv6())?;
+        let socket = listener_socket(addr, Type::STREAM, None, addr.is_ipv6(), 0)?;
         socket.bind(&addr.into())?;
         socket.listen(LISTEN_BACKLOG)?;
         socket.set_nonblocking(true)?;

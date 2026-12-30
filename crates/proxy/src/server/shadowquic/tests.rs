@@ -18,8 +18,6 @@ use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
 
-pub(super) mod alloc;
-
 use super::forwarder::{
     AUTH_CAPTURE_TTL, FALLBACK_QUEUE, FORWARD_IDLE_TIMEOUT, JlsForwarder, LOCAL_CID_LEN,
     MAX_CAPTURE_BYTES, MAX_TABLE_ENTRIES, MAX_TABLE_ENTRIES_PER_CLIENT, MIN_QUIC_INITIAL_LEN,
@@ -264,7 +262,7 @@ async fn close_fallback_via_send_error(
     raw.fail_send_for(peer);
     let reply = handler.reply_for(peer).expect("reply sink registered");
     let real_up = Address::Socket(SocketAddr::from((UPSTREAM_IP, UPSTREAM_PORT)));
-    let _ = std::future::poll_fn(|cx| reply.poll_write_back(cx, b"CLOSE", &real_up)).await;
+    let _ = std::future::poll_fn(|cx| reply.poll_write_back(cx, None, b"CLOSE", &real_up)).await;
     for _ in 0..64 {
         tokio::task::yield_now().await;
     }
@@ -706,7 +704,7 @@ async fn every_flow_answers_from_the_address_its_stranger_reached() {
             tokio::task::yield_now().await;
         }
         let reply = handler.reply_for(from).unwrap();
-        std::future::poll_fn(|cx| reply.poll_write_back(cx, b"REPLY", &upstream))
+        std::future::poll_fn(|cx| reply.poll_write_back(cx, None, b"REPLY", &upstream))
             .await
             .unwrap();
         for _ in 0..32 {
@@ -759,7 +757,7 @@ async fn only_replies_from_the_upstream_reach_the_client() {
     let third_party = SocketAddr::from((Ipv4Addr::new(10, 31, 0, 2), UPSTREAM_PORT));
     for (from, data) in [(third_party, b"SPOOF"), (upstream, b"REPLY")] {
         let from = Address::Socket(from);
-        std::future::poll_fn(|cx| reply.poll_write_back(cx, data, &from))
+        std::future::poll_fn(|cx| reply.poll_write_back(cx, None, data, &from))
             .await
             .unwrap();
     }
@@ -1551,8 +1549,7 @@ fn sq_cfg(user: &str, upstream_addr: &str) -> concord_config::listener::ShadowQu
             rate_limit: 0,
         },
         alpn: vec!["h3".into()],
-        zero_rtt: false,
-        congestion: String::new(),
+        congestion: Default::default(),
         up: String::new(),
         down: String::new(),
         ignore_client_bandwidth: false,
@@ -1562,7 +1559,7 @@ fn sq_cfg(user: &str, upstream_addr: &str) -> concord_config::listener::ShadowQu
         recv_window: 0,
         disable_mtu_discovery: false,
         cwnd: 0,
-        bbr_profile: String::new(),
+        bbr_profile: Default::default(),
         mux: Default::default(),
     }
 }

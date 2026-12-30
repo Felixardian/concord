@@ -13,11 +13,11 @@ use bytes::BytesMut;
 use concord_common::basic;
 use concord_common::linger::linger;
 use concord_common::quota::{OwnedQuotaGuard, Quota};
-use concord_common::{InboundKind, PeekedStream, Stream};
+use concord_common::{Address, InboundKind, PeekedStream, Stream};
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, ReadHalf, WriteHalf};
 use tokio::time::{Instant, timeout_at};
 
-use crate::ctx::{Client, HANDSHAKE_TIMEOUT, ListenCtx, Peer, dst_address};
+use crate::ctx::{Client, HANDSHAKE_TIMEOUT, ListenCtx, Peer};
 use crate::spec::{Asks, Authenticated};
 use body::MessageFraming;
 use forward::Upstreams;
@@ -402,7 +402,7 @@ async fn connect<S: Stream>(
     let mut meta = ctx.tcp_meta(
         InboundKind::Https,
         &peer,
-        dst_address(&authority.host, authority.dial_port(false)),
+        Address::requested(&authority.host, authority.dial_port(false)),
         auth.client().clone(),
     );
     meta.inbound.user_agent = head
@@ -652,6 +652,7 @@ mod tests {
         });
         let ctx = Arc::new(ListenCtx {
             snapshot: snapshot.clone(),
+            admission: Arc::default(),
             name: Arc::from("http"),
             special: None,
             shown: None,
@@ -712,6 +713,7 @@ mod tests {
         });
         let ctx = Arc::new(ListenCtx {
             snapshot: snapshot.clone(),
+            admission: Arc::default(),
             name: Arc::from("http"),
             special: None,
             shown: None,
@@ -878,6 +880,7 @@ mod tests {
         });
         let ctx = Arc::new(ListenCtx {
             snapshot: snapshot.clone(),
+            admission: Arc::default(),
             name: Arc::from("http"),
             special: None,
             shown: None,
@@ -998,6 +1001,7 @@ mod tests {
         });
         let ctx = Arc::new(ListenCtx {
             snapshot: snapshot.clone(),
+            admission: Arc::default(),
             name: Arc::from("http"),
             special: None,
             shown: None,
@@ -1100,6 +1104,7 @@ mod tests {
         tokio::time::pause();
         let ctx = Arc::new(ListenCtx {
             snapshot: crate::ctx::Snapshot::unset(),
+            admission: Arc::default(),
             name: Arc::from("http"),
             special: None,
             shown: None,

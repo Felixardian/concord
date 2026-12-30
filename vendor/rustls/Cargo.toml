@@ -60,6 +60,8 @@ aws-lc-rs = ["aws_lc_rs"]
 aws_lc_rs = [
     "dep:aws-lc-rs",
     "webpki/aws-lc-rs",
+    # Concord: seal_out_of_place_append.
+    "aws-lc-rs/alloc",
     "aws-lc-rs/aws-lc-sys",
     "aws-lc-rs/prebuilt-nasm",
 ]
@@ -114,7 +116,8 @@ harness = false
 required-features = ["ring"]
 
 [dependencies.aws-lc-rs]
-version = "1.18"
+# Concord: 1.20 adds seal_out_of_place_append.
+version = "1.20"
 optional = true
 default-features = false
 

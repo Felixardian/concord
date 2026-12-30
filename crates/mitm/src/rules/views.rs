@@ -1,4 +1,4 @@
-use concord_config::mitm::text::canonical_header;
+use concord_common::http_text::canonical_header;
 use concord_config::mitm::{DataType, MULTILINE};
 use http::header::HeaderMap;
 
@@ -39,7 +39,7 @@ impl UrlRewrite {
     pub(crate) fn view(&self) -> LineView {
         LineView::UrlRewrite(UrlRewriteView {
             pattern: source(&self.pattern),
-            action: view::url_action(self.action),
+            action: self.action,
             replacement: (!self.action.rejects()).then(|| self.replacement.clone()),
             request_head: self.head.as_ref().map(source),
         })
@@ -162,7 +162,7 @@ pub(super) fn map_local_view(
     LineView::MapLocal(MapLocalView {
         pattern: source(&rule.pattern),
         request_head: rule.conditions.request.as_ref().map(source),
-        data_type: view::data_type(data_type),
+        data_type,
         data: data.to_string(),
         status: (!request).then(|| rule.status.as_u16()),
         headers: header

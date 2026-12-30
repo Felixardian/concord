@@ -6,16 +6,18 @@ use std::task::{Context, Poll, ready};
 use std::time::Duration;
 
 use concord_common::stream_buffer::{ReadBufferOptions, StreamBuffer};
-use concord_common::{Attached, BoxStream, Stream};
-use concord_platform::{SEND_TCP_VECTORED, SplicePipe};
+use concord_common::{BoxStream, IoSide, Stream};
+use concord_platform::{BATCH_TCP_COPY, SEND_TCP_VECTORED, SplicePipe};
 use tokio::io::Interest;
 use tokio::net::TcpStream;
 use tokio::task::coop::poll_proceed;
-use tokio::time::{Instant, Sleep, sleep};
+use tokio::time::sleep;
 use tokio_util::sync::CancellationToken;
 
+mod gather;
 mod stack;
-use stack::{Attach, attach};
+use gather::Gather;
+use stack::{Attach, Handover, attach};
 
 // Matches the kernel's UIO_FASTIOV: a bounded batch keeps imported iovecs on its stack.
 const TCP_BATCH_BUFFERS: usize = 8;
@@ -127,8 +129,8 @@ enum DirectStep {
     Fallthrough,
 }
 
-fn endpoint<S: Stream + ?Sized>(stream: &mut S) -> Endpoint {
-    if stream.tcp().is_some() {
+fn endpoint<S: Stream + ?Sized>(stream: &mut S, side: IoSide) -> Endpoint {
+    if stream.tcp(side).is_some() {
         debug_assert!(
             stream.direct().is_none(),
             "a stream must not expose both tcp() and direct()"
@@ -153,7 +155,7 @@ fn poll_vectored<W: Stream + ?Sized>(
     writer: &mut W,
     buffers: &[IoSlice<'_>],
 ) -> Poll<io::Result<usize>> {
-    if SEND_TCP_VECTORED && let Some(socket) = writer.tcp() {
+    if SEND_TCP_VECTORED && let Some(socket) = writer.tcp(IoSide::Write) {
         loop {
             ready!(socket.poll_write_ready(cx))?;
             match socket.try_io(Interest::WRITABLE, || {
@@ -187,6 +189,7 @@ struct Half {
     total: u64,
     need_flush: bool,
     bulk: Bulk,
+    gather: Gather,
 }
 
 impl Half {
@@ -201,6 +204,7 @@ impl Half {
             total: 0,
             need_flush: false,
             bulk: Bulk::Unused,
+            gather: Gather::default(),
         }
     }
 
@@ -404,17 +408,17 @@ impl Half {
         W: Stream + ?Sized,
     {
         debug_assert!(
-            reader.tcp().is_none() || reader.direct().is_none(),
+            reader.tcp(IoSide::Read).is_none() || reader.direct().is_none(),
             "a stream must not expose both tcp() and direct()"
         );
         debug_assert!(
-            writer.tcp().is_none() || writer.direct().is_none(),
+            writer.tcp(IoSide::Write).is_none() || writer.direct().is_none(),
             "a stream must not expose both tcp() and direct()"
         );
-        if let Some(src) = reader.tcp() {
+        if let Some(src) = reader.tcp(IoSide::Read) {
             if SplicePipe::AVAILABLE
                 && !matches!(self.bulk, Bulk::Off)
-                && let Some(dst) = writer.tcp()
+                && let Some(dst) = writer.tcp(IoSide::Write)
             {
                 return match ready!(self.poll_bulk(cx, src, dst, meter))? {
                     Moved::Some => Poll::Ready(Ok(DirectStep::Progress)),
@@ -422,11 +426,20 @@ impl Half {
                     Moved::Unavailable => Poll::Ready(Ok(DirectStep::Fallthrough)),
                 };
             }
+            if BATCH_TCP_COPY
+                && self.total >= gather::AFTER
+                && let Some(dst) = writer.tcp(IoSide::Write)
+            {
+                return Poll::Ready(Ok(match ready!(self.gather.poll_copy(cx, src, dst))? {
+                    Some(moved) => self.record_direct_io(moved, meter),
+                    None => DirectStep::Fallthrough,
+                }));
+            }
             if let Some(direct) = writer.direct() {
                 let moved = ready!(direct.poll_recv_from(cx, src))?;
                 return Poll::Ready(Ok(self.record_direct_io(moved, meter)));
             }
-        } else if let Some(dst) = writer.tcp()
+        } else if let Some(dst) = writer.tcp(IoSide::Write)
             && let Some(direct) = reader.direct()
         {
             let moved = ready!(direct.poll_send_to(cx, dst))?;
@@ -518,13 +531,13 @@ impl Half {
         // keeps one owner, and the first header/payload write remains scalar.
         let can_read_vectored = self.read_was_full
             && !writer.needs_handshake()
-            && endpoint(writer) == Endpoint::Buffered;
+            && endpoint(writer, IoSide::Write) == Endpoint::Buffered;
         debug_assert!(
-            !can_read_vectored || reader.tcp().is_none() || reader.direct().is_none(),
+            !can_read_vectored || reader.tcp(IoSide::Read).is_none() || reader.direct().is_none(),
             "a stream must not expose both tcp() and direct()"
         );
         let socket = if can_read_vectored {
-            reader.tcp()
+            reader.tcp(IoSide::Read)
         } else {
             None
         };
@@ -586,7 +599,10 @@ impl Half {
                 self.buffer = Some(buffer);
             }
             if self.need_flush && self.buffer.is_none() {
-                let path = (endpoint(reader), endpoint(writer));
+                let path = (
+                    endpoint(reader, IoSide::Read),
+                    endpoint(writer, IoSide::Write),
+                );
                 let defer_tcp_flush =
                     !self.queued.is_empty() && path == (Endpoint::Buffered, Endpoint::Tcp);
                 if path.1 != Endpoint::Buffered && !defer_tcp_flush {
@@ -601,7 +617,9 @@ impl Half {
                 }
             }
             if self.buffer.is_some() {
-                if endpoint(reader) == Endpoint::Buffered && endpoint(writer) == Endpoint::Tcp {
+                if endpoint(reader, IoSide::Read) == Endpoint::Buffered
+                    && endpoint(writer, IoSide::Write) == Endpoint::Tcp
+                {
                     return self.poll_queue_tcp(cx, meter);
                 }
                 if let Some(step) = ready!(self.poll_write_buffered(cx, writer, meter))? {
@@ -617,39 +635,9 @@ impl Half {
     }
 }
 
-struct Handover {
-    handle: Box<dyn Attached>,
-    stack_first: bool,
-    /// Upload and download the copy path moved before the stack took the socket.
-    base: (u64, u64),
-}
-
-/// What an attached connection moved since the last report, as upload and download.
-fn report(handover: &Handover, up: &mut Half, down: &mut Half, meter: &dyn Meter) -> bool {
-    let (to_socket, from_socket) = handover.handle.moved();
-    let (moved_up, moved_down) = if handover.stack_first {
-        (to_socket, from_socket)
-    } else {
-        (from_socket, to_socket)
-    };
-    let (upload, download) = (handover.base.0 + moved_up, handover.base.1 + moved_down);
-    let (new_up, new_down) = (
-        upload.saturating_sub(up.total),
-        download.saturating_sub(down.total),
-    );
-    if new_up > 0 {
-        meter.on_upload(new_up);
-    }
-    if new_down > 0 {
-        meter.on_reported_download(new_down);
-    }
-    up.total = upload;
-    down.total = download;
-    new_up > 0 || new_down > 0
-}
-
 /// Copies both ways until both sides have closed. When one side reaches EOF its
-/// write half is shut down on the other stream, and the other direction runs until its own EOF.
+/// write half is shut down on the other stream, and the other direction runs until its own EOF,
+/// or ends there when nothing written to `a` can arrive.
 pub async fn relay(
     a: BoxStream,
     b: BoxStream,
@@ -663,13 +651,12 @@ pub async fn relay(
     let on_download = |bytes| meter.on_download(bytes);
     let mut attached: Option<Handover> = None;
     let mut attach_off = false;
-    let mut ticker: Option<Pin<Box<Sleep>>> = None;
     let mut first_finished = None;
 
     let end = poll_fn(|cx| {
         if cancelled.as_mut().poll(cx).is_ready() {
             if let Some(handover) = attached.as_ref() {
-                report(handover, &mut up, &mut down, meter);
+                handover.report(&mut up, &mut down, meter);
             }
             return Poll::Ready(RelayEnd::Cancelled);
         }
@@ -680,6 +667,8 @@ pub async fn relay(
                         handle,
                         stack_first,
                         base: (up.total, down.total),
+                        ticker: Some(Box::pin(sleep(ATTACHED_REPORT))),
+                        moved: false,
                     });
                 }
                 Attach::NotNow => {}
@@ -688,17 +677,13 @@ pub async fn relay(
         }
         if let Some(handover) = attached.as_mut() {
             let done = handover.handle.poll_done(cx);
-            report(handover, &mut up, &mut down, meter);
+            handover.moved |= handover.report(&mut up, &mut down, meter);
             match done {
                 Poll::Ready(Ok(())) => return Poll::Ready(RelayEnd::Eof),
                 Poll::Ready(Err(err)) => return Poll::Ready(RelayEnd::Error(err)),
                 Poll::Pending => {}
             }
-            let tick = ticker.get_or_insert_with(|| Box::pin(sleep(ATTACHED_REPORT)));
-            while tick.as_mut().poll(cx).is_ready() {
-                tick.as_mut().reset(Instant::now() + ATTACHED_REPORT);
-            }
-            return Poll::Pending;
+            return handover.poll_report(cx, &mut up, &mut down, meter);
         }
         let a = a.as_deref_mut().expect("copy retains its first stream");
         let b = b.as_deref_mut().expect("copy retains its second stream");
@@ -706,7 +691,7 @@ pub async fn relay(
         // the relay yields where tokio does. Only legs that never touch one charge here, as
         // `tokio::io::copy` would: a deferred wake, unlike `wake_by_ref`, does not wake an
         // idle worker.
-        let charges_itself = a.tcp().is_some() || b.tcp().is_some();
+        let charges_itself = a.tcp(IoSide::Read).is_some() || b.tcp(IoSide::Read).is_some();
         loop {
             let budget = if charges_itself {
                 None
@@ -740,7 +725,7 @@ pub async fn relay(
                     Poll::Pending => {}
                 }
             }
-            if up.finished() && down.finished() {
+            if up.finished() && (down.finished() || a.write_closed()) {
                 return Poll::Ready(RelayEnd::Eof);
             }
             if !progressed {

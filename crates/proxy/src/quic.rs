@@ -1,17 +1,23 @@
 use std::io;
-use std::net::{IpAddr, SocketAddr};
+use std::net::SocketAddr;
 use std::sync::{Arc, Mutex, OnceLock};
-use std::task::{Context, Poll};
+use std::task::{Context, Poll, ready};
 use std::time::Duration;
 
+use concord_common::addr::unmap_socket;
+use concord_common::packet::Take;
 use concord_common::session_slot::SessionSlot;
+use concord_common::waiters::Ticket;
 use concord_common::{
-    Address, ConnStep, DialCx, Initiator, PacketBuf, SockOpts, SocketFactory, Tasks,
+    Address, ConnStep, DialCx, Initiator, SockOpts, SocketFactory, Tasks, UdpPayload,
 };
 use quinn::congestion::ControllerFactory;
 use quinn::crypto::rustls::QuicClientConfig;
 use quinn::{AsyncUdpSocket, Endpoint, EndpointConfig, Runtime, TokioRuntime};
 use rand::seq::IndexedRandom;
+use tokio::sync::mpsc;
+use tokio::sync::mpsc::error::TrySendError;
+use tokio_util::sync::PollSender;
 
 use concord_config::congestion::{self, Congestion};
 use concord_config::proxy::TlsOpts;
@@ -30,38 +36,88 @@ use concord_net::dial_each;
 use crate::node::{Egress, resolve_server};
 use crate::util::lock;
 
-/// Single-owner open/closed state around a QUIC session [`Inbox`].
-pub(crate) struct InboxSlot(Mutex<Option<Inbox>>);
+pub(crate) fn datagram_error(err: quinn::SendDatagramError) -> io::Error {
+    match err {
+        quinn::SendDatagramError::TooLarge => {
+            io::Error::new(io::ErrorKind::InvalidInput, "datagram too large")
+        }
+        other => io::Error::other(other),
+    }
+}
 
-impl InboxSlot {
-    pub(crate) fn new(inbox: Inbox) -> Self {
-        InboxSlot(Mutex::new(Some(inbox)))
+pub(crate) fn poll_enqueue<T: Send + 'static>(
+    queue: &mpsc::Sender<T>,
+    cx: &mut Context<'_>,
+    ticket: Option<&mut Ticket>,
+    job: impl FnOnce() -> io::Result<T>,
+) -> Poll<io::Result<()>> {
+    let closed = || io::Error::from(io::ErrorKind::BrokenPipe);
+    if let Some(ticket) = ticket {
+        return ticket.with_held(
+            || PollSender::new(queue.clone()),
+            |place| {
+                ready!(place.poll_reserve(cx)).map_err(|_| closed())?;
+                Poll::Ready(place.send_item(job()?).map_err(|_| closed()))
+            },
+        );
+    }
+    match queue.try_reserve() {
+        Ok(place) => {
+            place.send(job()?);
+            Poll::Ready(Ok(()))
+        }
+        Err(TrySendError::Full(())) => {
+            // By its null data: `will_wake` misses a no-op waker another crate made.
+            debug_assert!(
+                cx.waker().data().is_null(),
+                "a send that waits for a place holds a ticket"
+            );
+            Poll::Pending
+        }
+        Err(TrySendError::Closed(())) => Poll::Ready(Err(closed())),
+    }
+}
+
+/// Single-owner open/closed state around a QUIC session [`Inbox`].
+pub(crate) struct InboxSlot<Q = Inbox, D = bytes::Bytes>(Mutex<Option<Slot<Q, D>>>);
+
+struct Slot<Q, D> {
+    inbox: Q,
+    refused: Option<(Address, D)>,
+}
+
+impl<Q, D: AsRef<[u8]>> InboxSlot<Q, D> {
+    pub(crate) fn new(inbox: Q) -> Self {
+        let refused = None;
+        InboxSlot(Mutex::new(Some(Slot { inbox, refused })))
     }
 
     pub(crate) fn is_closed(&self) -> bool {
         lock(&self.0).is_none()
     }
 
-    pub(crate) fn poll_recv(
+    /// `take` runs outside the lock, so it may close the slot.
+    pub(crate) fn poll_lend(
         &self,
         cx: &mut Context<'_>,
-        buf: &mut PacketBuf,
-    ) -> Poll<io::Result<Address>> {
-        let poll = {
-            let mut guard = lock(&self.0);
-            match guard.as_mut() {
-                Some(inbox) => inbox.poll_recv(cx),
-                None => return Poll::Ready(Err(io::ErrorKind::BrokenPipe.into())),
-            }
+        next: impl FnOnce(&mut Q, &mut Context<'_>) -> Poll<Option<(Address, D)>>,
+        take: &mut Take<'_>,
+    ) -> Poll<io::Result<()>> {
+        let received = match lock(&self.0).as_mut() {
+            Some(slot) => match slot.refused.take() {
+                Some(refused) => Some(refused),
+                None => ready!(next(&mut slot.inbox, cx)),
+            },
+            None => None,
         };
-        match poll {
-            Poll::Ready(Some((from, data))) => {
-                buf.extend_from_slice(&data);
-                Poll::Ready(Ok(from))
-            }
-            Poll::Ready(None) => Poll::Ready(Err(io::ErrorKind::BrokenPipe.into())),
-            Poll::Pending => Poll::Pending,
+        let (from, data) = received.ok_or(io::ErrorKind::BrokenPipe)?;
+        let Err(from) = take(cx, UdpPayload::Borrowed(data.as_ref()), from) else {
+            return Poll::Ready(Ok(()));
+        };
+        if let Some(slot) = lock(&self.0).as_mut() {
+            slot.refused = Some((from, data));
         }
+        Poll::Pending
     }
 
     /// Drops the [`Inbox`] outside the lock, which releases its session; `true` on the first call.
@@ -163,36 +219,34 @@ pub(crate) fn quic_crypto(
     )?))
 }
 
-/// mihomo's `common.SetCongestionController`: any other name keeps quic-go's Cubic.
 pub(crate) fn controller(
-    name: &str,
-    bbr_profile: &str,
+    congestion: Congestion,
+    profile: congestion::BbrProfile,
     cwnd: u32,
 ) -> Arc<dyn ControllerFactory + Send + Sync> {
-    controller_of(name, bbr_profile, cwnd, INITIAL_PACKET_SIZE)
+    controller_of(congestion, profile, cwnd, INITIAL_PACKET_SIZE)
 }
 
 pub(crate) fn controller_of(
-    name: &str,
-    bbr_profile: &str,
+    congestion: Congestion,
+    profile: congestion::BbrProfile,
     cwnd: u32,
     packet: u64,
 ) -> Arc<dyn ControllerFactory + Send + Sync> {
-    match Congestion::parse(name) {
-        Some(Congestion::Cubic) | None => Arc::new(concord_quic::cubic(packet)),
-        Some(Congestion::NewReno) => Arc::new(concord_quic::new_reno(packet)),
-        Some(Congestion::Bbr) => {
-            bbr_factory(self::bbr_profile(bbr_profile), bbr_window_of(cwnd, packet))
+    match congestion {
+        Congestion::Cubic => Arc::new(concord_quic::cubic(packet)),
+        Congestion::NewReno => Arc::new(concord_quic::new_reno(packet)),
+        Congestion::Bbr | Congestion::BbrMetaV1 => {
+            bbr_factory(bbr_profile(profile), bbr_window_of(cwnd, packet))
         }
     }
 }
 
-/// Any name mihomo does not know is `standard`.
-pub(crate) fn bbr_profile(name: &str) -> BbrProfile {
-    match congestion::BbrProfile::parse(name) {
-        Some(congestion::BbrProfile::Conservative) => BbrProfile::Conservative,
-        Some(congestion::BbrProfile::Aggressive) => BbrProfile::Aggressive,
-        Some(congestion::BbrProfile::Standard) | None => BbrProfile::Standard,
+pub(crate) fn bbr_profile(profile: congestion::BbrProfile) -> BbrProfile {
+    match profile {
+        congestion::BbrProfile::Standard => BbrProfile::Standard,
+        congestion::BbrProfile::Conservative => BbrProfile::Conservative,
+        congestion::BbrProfile::Aggressive => BbrProfile::Aggressive,
     }
 }
 
@@ -230,11 +284,15 @@ fn rustls_crypto(tls: Arc<rustls::ClientConfig>) -> io::Result<QuicClientConfig>
 
 fn bind_udp_socket(
     sockets: &Arc<dyn SocketFactory>,
-    peer: IpAddr,
+    remote: SocketAddr,
     opts: &SockOpts,
+    connect: bool,
 ) -> io::Result<Arc<dyn AsyncUdpSocket>> {
-    let socket = sockets.bind_udp(peer, opts)?;
-    TokioRuntime.wrap_udp_socket(socket.into_std()?)
+    let socket = sockets.bind_udp(remote.ip(), opts)?.into_std()?;
+    if connect {
+        socket.connect(unmap_socket(remote))?;
+    }
+    TokioRuntime.wrap_udp_socket(socket)
 }
 
 impl QuicLink {
@@ -250,11 +308,13 @@ impl QuicLink {
             tunnel_udp_buffers: true,
             ..self.egress.sock_opts(cx.env)
         };
-        let peer = remote.ip();
-        let raw = bind_udp_socket(&cx.env.sockets, peer, &opts)?;
+        // A hop changes the server's port under the socket.
+        let connect = cfg!(target_vendor = "apple") && self.hop.is_none();
+        let raw = bind_udp_socket(&cx.env.sockets, remote, &opts, connect)?;
         let opener = self.hop.as_ref().map(|_| {
             let sockets = Arc::clone(&cx.env.sockets);
-            let opener: SocketOpener = Arc::new(move || bind_udp_socket(&sockets, peer, &opts));
+            let opener: SocketOpener =
+                Arc::new(move || bind_udp_socket(&sockets, remote, &opts, false));
             opener
         });
         Ok((raw, opener))
@@ -483,6 +543,89 @@ mod tests {
     use super::*;
     use crate::testing::quic_server;
 
+    fn loopback_link(port: u16, hop: Option<Hop>, tasks: Tasks) -> QuicLink {
+        let options = TlsOptions {
+            server_name: Some("localhost".to_string()),
+            alpn: vec!["h3".to_string()],
+            skip_cert_verify: true,
+            ..TlsOptions::default()
+        };
+        let trust = TrustStore::new(b"", Vec::new());
+        QuicLink {
+            egress: crate::node::Egress::new("q", &Default::default()),
+            server: Address::new("127.0.0.1", port),
+            server_name: Some("localhost".to_string()),
+            crypto: Crypto::Rustls(
+                concord_tls::quic_client_config(&options, trust, &["h3"]).unwrap(),
+            ),
+            transport: LinkTransport::Fixed(Arc::new(transport_config())),
+            obfs: ObfsSpec::None,
+            hop,
+            tasks,
+        }
+    }
+
+    #[tokio::test]
+    async fn only_a_fixed_port_on_apple_systems_connects_the_socket() {
+        let peer = tokio::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))
+            .await
+            .unwrap();
+        let port = peer.local_addr().unwrap().port();
+        let (ports, hour) = (vec![port], Duration::from_secs(3600));
+        let (min, max) = (hour, hour);
+        let hop = Hop { ports, min, max };
+        let mapped = Ipv4Addr::LOCALHOST.to_ipv6_mapped();
+        let env = crate::testing::test_env();
+        let cx = DialCx::new(&env, Initiator::Other, None);
+        for (ip, hop) in [
+            (Ipv4Addr::LOCALHOST.into(), None),
+            (mapped.into(), None),
+            (Ipv4Addr::LOCALHOST.into(), Some(hop)),
+        ] {
+            let connects = hop.is_none() && cfg!(target_vendor = "apple");
+            let link = loopback_link(port, hop, crate::testing::test_tasks());
+            let remote = SocketAddr::new(ip, port);
+            let (socket, _) = link.open_socket(&cx, remote).await.unwrap();
+            let from = socket.local_addr().unwrap();
+            assert_eq!(!from.ip().is_unspecified(), connects, "{remote}");
+            let mut poller = socket.clone().create_io_poller();
+            std::future::poll_fn(|cx| poller.as_mut().poll_writable(cx))
+                .await
+                .unwrap();
+            socket
+                .try_send(&quinn::udp::Transmit {
+                    destination: unmap_socket(remote),
+                    ecn: None,
+                    contents: b"hello",
+                    segment_size: None,
+                    src_ip: None,
+                })
+                .unwrap();
+            let mut got = [0; 16];
+            let (len, sender) =
+                tokio::time::timeout(Duration::from_secs(5), peer.recv_from(&mut got))
+                    .await
+                    .unwrap()
+                    .unwrap();
+            assert_eq!((&got[..len], sender.port()), (&b"hello"[..], from.port()));
+        }
+    }
+
+    #[tokio::test]
+    async fn a_closed_port_fails_the_dial_by_its_deadline() {
+        let port = concord_test_support::port_to_bind_later();
+        let link = loopback_link(port, None, crate::testing::test_tasks());
+        let env = crate::testing::test_env();
+        let limit = Duration::from_millis(700);
+        let start = tokio::time::Instant::now();
+        let cx = DialCx::new(&env, Initiator::Other, Some(start + limit));
+        let Err(err) = link.connect(&cx).await else {
+            panic!("nothing listens there");
+        };
+        assert_eq!(err.kind(), io::ErrorKind::TimedOut, "{err}");
+        assert!(start.elapsed() < limit * 4, "{:?}", start.elapsed());
+    }
+
     fn initial_source_cid_length(config: EndpointConfig) -> usize {
         let options = TlsOptions {
             skip_cert_verify: true,
@@ -576,29 +719,7 @@ mod tests {
             conn.closed().await
         });
         let tracked = crate::testing::Tracked::new();
-        let options = TlsOptions {
-            server_name: Some("localhost".to_string()),
-            alpn: vec!["h3".to_string()],
-            skip_cert_verify: true,
-            ..TlsOptions::default()
-        };
-        let link = QuicLink {
-            egress: crate::node::Egress::new("q", &Default::default()),
-            server: Address::new("127.0.0.1", port),
-            server_name: Some("localhost".to_string()),
-            crypto: Crypto::Rustls(
-                concord_tls::quic_client_config(
-                    &options,
-                    TrustStore::new(b"", Vec::new()),
-                    &["h3"],
-                )
-                .unwrap(),
-            ),
-            transport: LinkTransport::Fixed(Arc::new(transport_config())),
-            obfs: ObfsSpec::None,
-            hop: None,
-            tasks: tracked.tasks.clone(),
-        };
+        let link = loopback_link(port, None, tracked.tasks.clone());
         let env = crate::testing::test_env();
         let conn = link
             .connect(&DialCx::new(&env, Initiator::Other, None))

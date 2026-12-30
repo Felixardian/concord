@@ -115,6 +115,13 @@ impl Resources {
         lock(&self.answered).clone()
     }
 
+    pub(super) fn retry_first_loads(&self) {
+        self.geo.network_changed();
+        if let Some(providers) = self.rule_providers() {
+            providers.network_changed();
+        }
+    }
+
     pub(super) fn start_first_loads(
         &self,
         rule_providers: &Arc<RuleProviders>,

@@ -1,6 +1,6 @@
 use super::masquerade::masquerade;
 use super::{R, client_auth, mux_option, server_tls, skip};
-use crate::congestion::{bbr_profile, congestion_controller};
+use crate::congestion::{BbrProfile, bbr_profile, congestion_controller};
 use crate::error::{ConfigError, Result};
 use crate::lenient::Fields;
 use crate::listener::{
@@ -38,7 +38,7 @@ pub(super) fn quic_ech_refusal(f: &mut Fields<'_>) -> Result<Option<&'static str
 pub(super) fn tuic_server(
     f: &mut Fields<'_>,
     tls: ServerTls,
-    bbr_profile: String,
+    bbr_profile: BbrProfile,
     mux: MuxServer,
 ) -> Result<TuicServer> {
     let users = f.string_map("users")?;

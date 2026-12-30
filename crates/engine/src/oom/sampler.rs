@@ -77,7 +77,7 @@ fn log_tick(policy: ActivePolicy, sample: MemorySample, connections: usize, outc
                 available = ?sample.available,
                 ?limit,
                 connections,
-                "[OOM] memory pressure armed; shedding shared pools and MITM bodies"
+                "[OOM] memory pressure armed; shedding shared pools"
             ),
             MemoryPressure::None => tracing::info!(
                 usage = ?sample.usage,

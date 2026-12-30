@@ -41,7 +41,7 @@ async fn change_network_mid_probe(rig: &Rig) {
     tokio::time::sleep(Duration::from_millis(50)).await;
     assert_eq!(rig.book.get("a").connects.load(Ordering::SeqCst), 1);
     rig.book.get("a").set_delay(NEW);
-    rig.out.network_changed();
+    rig.out.network_changed(None);
 }
 
 fn slow_rig(config: &str) -> Rig {
@@ -145,6 +145,20 @@ async fn a_provider_round_that_outlives_a_network_change_is_replaced_by_a_new_on
     assert_eq!(delays, [20]);
 }
 
+#[tokio::test(start_paused = true)]
+async fn repeated_network_changes_leave_one_smart_round() {
+    let (tasks, tracker, _stop) = tracked();
+    let rig = Rig::tracked(&group("smart"), tasks);
+    rig.book.get("a").set_delay(OLD);
+    for _ in 0..20 {
+        rig.out.network_changed(None);
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert_eq!(tracker.len(), 1, "each change left its round behind");
+    outlast_old_probe().await;
+    assert_eq!(delay_events(&rig, "a").len(), 1);
+}
+
 async fn smart_probe_outlives_a_network_change(actions: Actions) {
     let rig = slow_rig(&group("smart"));
     let group = rig.out.group("g").unwrap();
@@ -219,7 +233,7 @@ async fn an_ejection_retest_finished_in_part_before_a_network_change_books_nothi
     assert_eq!(history(&rig, "a"), [0]);
     a.fail.store(false, Ordering::SeqCst);
     b.set_delay(NEW);
-    rig.out.network_changed();
+    rig.out.network_changed(None);
     tokio::time::sleep(Duration::from_millis(200)).await;
     // Keeps the arbitration a wrongly booked failure would start from settling before the assert.
     a.set_delay(4_000);
@@ -242,7 +256,7 @@ fn a_delay_receiver_may_report_a_network_change() {
             let out = Arc::downgrade(&rig.out);
             rig.events.on_publish(move |event| {
                 if matches!(event, CoreEvent::Delay(_)) {
-                    out.upgrade().unwrap().network_changed();
+                    out.upgrade().unwrap().network_changed(None);
                 }
             });
             done.send(rig.test("a").await).unwrap();
@@ -285,7 +299,7 @@ proxy-groups:
     let check = rig.out.group("g").unwrap().checks().next().unwrap().clone();
     let out = Arc::downgrade(&rig.out);
     rig.defaults
-        .once_on_delay_timeout(move || out.upgrade().unwrap().network_changed());
+        .once_on_delay_timeout(move || out.upgrade().unwrap().network_changed(None));
     check.check(&rig.out).await;
     assert_eq!(rig.out.shared.network.current(), 1);
     check.check(&rig.out).await;

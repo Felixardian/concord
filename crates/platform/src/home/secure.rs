@@ -19,8 +19,12 @@ impl Owner {
     pub fn detect() -> Option<Owner> {
         // SAFETY: these calls take no arguments and cannot fail.
         let (euid, uid, gid) = unsafe { (libc::geteuid(), libc::getuid(), libc::getgid()) };
-        super::is_setuid_elevated_for(euid, uid).then_some(Owner { uid, gid })
+        is_elevated_for(euid, uid).then_some(Owner { uid, gid })
     }
+}
+
+fn is_elevated_for(euid: u32, uid: u32) -> bool {
+    euid == 0 && uid != 0
 }
 
 /// The home directory, held from construction: validation judges this open directory and every
@@ -484,6 +488,22 @@ mod tests {
 
     fn names(parts: &[&str]) -> Vec<OsString> {
         parts.iter().map(OsString::from).collect()
+    }
+
+    #[test]
+    fn elevation_only_applies_to_root_acting_for_another_user() {
+        for (euid, uid, expected) in [
+            (0, 501, true),
+            (0, 0, false),
+            (502, 501, false),
+            (501, 501, false),
+        ] {
+            assert_eq!(
+                is_elevated_for(euid, uid),
+                expected,
+                "euid={euid}, uid={uid}",
+            );
+        }
     }
 
     #[test]

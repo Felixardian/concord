@@ -57,3 +57,31 @@ async fn host_pressure_hold_expires_sixty_seconds_after_the_last_signal_it_accep
     wait_for_pressure(MemoryPressure::None).await;
     fx.engine.shutdown().await;
 }
+
+#[tokio::test]
+async fn mitm_goes_on_under_a_memory_budget_until_the_watchdog_triggers() {
+    let _guard = PROCESS_PRESSURE_LOCK.lock().await;
+    let mut limited = crate::HostProfile::native();
+    limited.resources.memory = Some(crate::MemoryBudget {
+        limit: (1u64 << 40).try_into().unwrap(),
+        safety_margin: 1.try_into().unwrap(),
+    });
+    for (host, armed, signalled) in [(crate::HostProfile::native(), 2, 3), (limited, 0, 0)] {
+        let fx = EngineFixture::on(host).await;
+        let arbiter = fx.engine.memory.pressure().clone();
+        let stop = CancellationToken::new();
+        let watchdog = |level| {
+            arbiter.with_watchdog_action(&stop, |levels| {
+                arbiter.write_watchdog_locked(levels, level);
+            });
+            fx.engine.mitm().pressure()
+        };
+        assert_eq!(watchdog(MemoryPressure::Warning), armed);
+        fx.engine.set_pressure(3);
+        assert_eq!(fx.engine.mitm().pressure(), signalled);
+        assert_eq!(watchdog(MemoryPressure::Critical), 3);
+        assert_eq!(watchdog(MemoryPressure::None), signalled);
+        arbiter.retire_watchdog(&stop);
+        fx.engine.shutdown().await;
+    }
+}

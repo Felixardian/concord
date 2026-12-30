@@ -5,14 +5,15 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use bytes::Bytes;
+use concord_common::idle::Slots;
 use concord_common::sync::lock;
-use concord_common::{BoxStream, Tasks};
+use concord_common::{BoxStream, IdleConnections, Tasks};
 use h2::client::SendRequest;
 use http::{Method, Request, Uri};
 
 use crate::DialFn;
-use crate::h2io::{ClientSlot, H2Body, Incoming, StreamGuard, h2_io_error};
-pub(crate) use frame::gun_framed;
+use crate::h2io::{ClientSlot, H2Body, H2Conn, Incoming, SilenceWatch, StreamGuard, h2_io_error};
+pub(crate) use frame::{gun_framed, put_uvarint};
 
 const DEFAULT_SERVICE: &str = "GunService";
 const DEFAULT_USER_AGENT: &str = "grpc-go/1.36.0";
@@ -51,7 +52,7 @@ pub fn service_path(service_name: &str) -> String {
 pub struct GunClient {
     opts: GrpcOptions,
     dial: DialFn,
-    pool: Mutex<Vec<Arc<ClientSlot>>>,
+    pool: Mutex<Slots<ClientSlot>>,
     tasks: Tasks,
     windows: Option<concord_common::H2WindowLimit>,
 }
@@ -68,17 +69,21 @@ impl GunClient {
         Arc::new(GunClient {
             opts,
             dial,
-            pool: Mutex::new(Vec::new()),
+            pool: Mutex::default(),
             tasks,
             windows,
         })
     }
 
     pub(crate) fn reset_sessions(&self) {
-        let pooled = std::mem::take(&mut *lock(&self.pool));
+        let pooled = std::mem::take(&mut lock(&self.pool).made);
         for slot in pooled {
             slot.reset();
         }
+    }
+
+    pub(crate) fn idle(&self) -> &dyn IdleConnections {
+        &self.pool
     }
 
     fn default_pool(&self) -> bool {
@@ -86,7 +91,8 @@ impl GunClient {
     }
 
     fn pick(&self) -> (Arc<ClientSlot>, StreamGuard) {
-        let mut pool = lock(&self.pool);
+        let mut slots = lock(&self.pool);
+        let pool = &mut slots.made;
         pool.retain(|slot| !slot.is_dead());
         let available = pool
             .iter()
@@ -104,11 +110,7 @@ impl GunClient {
                 self.opts.max_streams > 0 && streams < self.opts.max_streams
             }
         });
-        let slot = reuse.unwrap_or_else(|| {
-            let fresh = Arc::<ClientSlot>::default();
-            pool.push(fresh.clone());
-            fresh
-        });
+        let slot = reuse.unwrap_or_else(|| slots.add());
         let guard = slot.reserve();
         (slot, guard)
     }
@@ -117,13 +119,14 @@ impl GunClient {
         &self,
         slot: &ClientSlot,
         scope: &crate::DialScope,
-    ) -> io::Result<SendRequest<Bytes>> {
+    ) -> io::Result<(SendRequest<Bytes>, Arc<H2Conn>)> {
         let interval = Duration::from_secs(u64::from(self.opts.ping_interval));
         slot.ready_sender_for(
             &self.dial,
             &crate::h2io::client_builder_within(self.windows),
             &self.tasks,
             Some(interval),
+            None,
             scope,
         )
         .await
@@ -137,7 +140,7 @@ impl GunClient {
         } else {
             self.pick()
         };
-        let mut sender = self.sender(&slot, scope).await?;
+        let (mut sender, conn) = self.sender(&slot, scope).await?;
         let user_agent = if self.opts.user_agent.is_empty() {
             DEFAULT_USER_AGENT
         } else {
@@ -156,8 +159,9 @@ impl GunClient {
             .header("user-agent", user_agent)
             .body(())
             .map_err(|err| io::Error::new(io::ErrorKind::InvalidInput, err))?;
+        let watch = (self.opts.ping_interval == 0).then(|| SilenceWatch::new(conn.activity()));
         let (response, send) = sender.send_request(request, false).map_err(h2_io_error)?;
-        let body = H2Body::new(send, Incoming::Response(response)).holding(guard);
+        let body = H2Body::new(send, Incoming::Response(response)).holding((guard, conn, watch));
         Ok(gun_framed(body))
     }
 }

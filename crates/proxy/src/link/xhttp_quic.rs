@@ -5,6 +5,7 @@ use concord_common::Address;
 use concord_common::dial::{POOL_DIALS, enter_dial};
 use concord_config::proxy::TlsOpts;
 use concord_quic::{ObfsSpec, transport_config};
+use concord_transport::XhttpReuse;
 use concord_transport::{QuicDialFn, current_dial_scope};
 
 use crate::ctx::{BuildCtx, BuildError};
@@ -17,7 +18,7 @@ pub(super) fn dial(
     tls: &TlsOpts,
     (server, port): (&str, u16),
     ctx: &BuildCtx,
-    period: i64,
+    reuse: Option<&XhttpReuse>,
 ) -> Result<QuicDialFn, BuildError> {
     if !tls.enabled {
         return Err(BuildError::invalid("xhttp HTTP/3 requires TLS"));
@@ -49,7 +50,7 @@ pub(super) fn dial(
         server_name: Some(sni),
         crypto: quic_crypto(&options, ctx.trust.clone(), &["h3"])?,
         transport: {
-            let mut transport = h3_transport(period)?;
+            let mut transport = H3Settings::new(reuse).transport()?;
             concord_quic::limit_windows(&mut transport, ctx.quic_windows);
             LinkTransport::Fixed(Arc::new(transport))
         },
@@ -85,14 +86,11 @@ struct H3Settings {
 }
 
 impl H3Settings {
-    fn new(period: i64) -> Self {
+    fn new(reuse: Option<&XhttpReuse>) -> Self {
         Self {
             idle: IDLE_TIMEOUT,
-            keep_alive: match period {
-                0 => Some(KEEP_ALIVE),
-                value if value < 0 => None,
-                value => Some(Duration::from_secs(value.unsigned_abs()).min(IDLE_TIMEOUT / 2)),
-            },
+            keep_alive: XhttpReuse::keep_alive(reuse, KEEP_ALIVE)
+                .map(|period| period.min(IDLE_TIMEOUT / 2)),
             server_bidi: 0,
             datagram_buffer: None,
         }
@@ -111,10 +109,6 @@ impl H3Settings {
             .datagram_receive_buffer_size(self.datagram_buffer);
         Ok(transport)
     }
-}
-
-fn h3_transport(period: i64) -> Result<quinn::TransportConfig, BuildError> {
-    H3Settings::new(period).transport()
 }
 
 #[cfg(test)]
@@ -175,9 +169,13 @@ mod tests {
 
     #[test]
     fn xhttp_h3_quic_settings_match_reference() {
-        for (period, seconds) in [(0, Some(10)), (-1, None), (37, Some(37)), (400, Some(150))] {
+        for (period, seconds) in [(0, Some(10)), (37, Some(37)), (400, Some(150)), (-1, None)] {
+            let reuse = XhttpReuse {
+                h_keep_alive_period: period,
+                ..Default::default()
+            };
             assert_eq!(
-                H3Settings::new(period),
+                H3Settings::new(Some(&reuse)),
                 H3Settings {
                     idle: Duration::from_secs(300),
                     keep_alive: seconds.map(Duration::from_secs),
@@ -210,7 +208,7 @@ mod tests {
             },
             ("127.0.0.1", port),
             &ctx,
-            0,
+            None,
         )
         .unwrap();
         let (client, server) = tokio::join!(scope.scoped(dial()), async {

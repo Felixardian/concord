@@ -3,6 +3,7 @@ use std::os::fd::RawFd;
 use std::ptr;
 
 use crate::msg_x::{EMPTY_HEADER, recvmsg_x, sendmsg_x};
+use crate::sockopt::setsockopt_int;
 
 const PREFIX: usize = 4;
 pub const UTUN_BATCH: usize = 64;
@@ -53,29 +54,6 @@ fn raise_receive_buffer(fd: RawFd) -> usize {
 
 fn max_pending(buffer: usize, mtu: usize) -> usize {
     (buffer / 8 * 7 / (mtu + PREFIX)).clamp(1, MAX_PENDING_LIMIT)
-}
-
-fn setsockopt_int(
-    fd: RawFd,
-    level: libc::c_int,
-    name: libc::c_int,
-    value: libc::c_int,
-) -> io::Result<()> {
-    // SAFETY: `value` outlives the call and the length is its size.
-    let rc = unsafe {
-        libc::setsockopt(
-            fd,
-            level,
-            name,
-            (&raw const value).cast(),
-            size_of::<libc::c_int>() as libc::socklen_t,
-        )
-    };
-    if rc == 0 {
-        Ok(())
-    } else {
-        Err(io::Error::last_os_error())
-    }
 }
 
 pub(crate) fn getsockopt_int(

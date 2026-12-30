@@ -19,11 +19,6 @@ On Windows the build compiles BoringSSL from source and also needs:
 - NASM on x86_64;
 - `clang-cl` and Ninja on ARM64.
 
-The Tailscale node is a Go library the build makes with the executable: cargo leaves it in the build's `OUT_DIR`,
-and `cargo xtask dist` puts it beside the core. It needs the Go release named by the `toolchain`
-line of `crates/tsnet/go/go.mod` and a C compiler for cgo (clang on macOS, MinGW on Windows). Without them the build
-warns and Concord runs without Tailscale.
-
 Android's `libconcord.so` is built by the embedding application with the Android NDK.
 
 ## Running
@@ -34,7 +29,8 @@ concord run -c config.yaml
 
 Concord loads the profile, opens the listeners it declares (`mixed-port`, `port`, `socks-port`, `redir-port`,
 `tproxy-port`, `tun`, `listeners`, `tunnels`, `ss-config`, `vmess-config`) and logs to standard error at the profile's
-`log-level`. Ctrl-C or SIGTERM stops it. `-f` is accepted for `-c`, as mihomo spells it.
+`log-level`. Ctrl-C or SIGTERM stops it. `-f` is accepted for `-c`, as mihomo spells it. [config.yaml](config.yaml)
+explains every key a profile can hold.
 
 TUN needs the privileges the platform requires to create a device and change routes.
 
@@ -122,35 +118,60 @@ proxy-groups:
 
 The dashboard's `now` shows the first choice for a new site. Lower scores win. The group starts with the median
 successful probe delay, applies the priority factor and adds a penalty for failures. Failed dials, failed UDP
-associations and proxy errors before the first response count as failures. It keeps the previous choice
-while it is within `tolerance` milliseconds of the best. Selecting a member manually pins it until you clear the
-selection or the member is ejected. The dashboard shows the pin as `fixed`.
+associations, proxy errors before the first response and requests without a response count as failures. It keeps the
+previous choice while it is within `tolerance` milliseconds of the best. Selecting a member manually pins it until you
+clear the selection or the member is ejected. The dashboard shows the pin as `fixed`.
 
-- **Slow connections across sites.** Two consecutive slow TCP dials through the same member to different sites
-  raise its delay to at least the shorter of the two times, before applying the priority factor. Each dial must
-  succeed, take more than three times the probe delay and exceed it by more than `tolerance`. A normal dial clears
-  the correction. It also expires after one `interval` without fresh confirmation (300 seconds without a schedule).
-  This affects both new TCP sites and UDP.
-- **Intermittently slow members.** A member can be slow too often to trust while usual dials keep clearing the
-  correction above. A TCP dial or TLS first response is slow for the member when it exceeds both thresholds against
-  the probe delay and against the site's best time on that member. Slow dials to two sites among the member's last
-  ten dials, or slow first responses from three sites among its last ten, raise its delay to at least the shortest
-  of them for one `interval`. URL tests count too: when at least three of the last ten are slow against the
-  member's usual test, the third slowest replaces the median, unless the member's last ten dials were all usual.
-- **One slow site.** TCP remembers a member for an hour after each use, by registrable domain or destination IP.
-  Faster probes elsewhere alone leave it there. If two dials in a row or two TLS first responses in a row exceed
-  both thresholds above against the site's best time on that member, the next connection can try the default or
-  runner-up. The group takes the shorter of the two slow times and divides it by the current member's priority
-  factor. The alternative's score must beat that value by more than `tolerance`. If the new member is also slow,
-  the site stops trying alternatives for slowness until that same measure recovers. UDP keeps no per-site history.
+- **What is measured.** For TLS and HTTP/3 the group times the dial and the first response together, for each site
+  and member. Other connections only show whether a member works. The group opens no connections of its own for
+  this, and transfer speed after the first byte has no effect.
+- **One slow site.** The group remembers which member carries a site, by registrable domain or destination IP.
+  Faster tests elsewhere leave it there. The site moves for its next connection when its last two waits were both
+  clearly longer than another member needs: at least 1.5 times what the site usually waited through that member, or
+  what the member's other sites and its tests suggest when the site never used it. The gain must also exceed
+  `tolerance`. A new member that turns out no faster keeps the site, so a slow server does not send its site around
+  the group.
+- **A slow member.** Once a member has carried three sites, the median wait of its last ten also counts. When that is
+  clearly longer than its tests suggest, it raises the member's score. When it is clearly longer than it was within
+  the last hour, one slow wait is enough to move a site away. The first test the member passes after an hour without a
+  measured wait puts it back to its tests alone; without tests the older waits keep counting. When at least three of
+  its last ten tests are slow against its usual one, the third slowest replaces the median, unless the waits of its
+  last ten sites are as short as its usual tests suggest.
+- **A member that stops answering.** A dial that could still go to another member is cut short soon after the time
+  that member usually needs. A dial tries up to five different members. When the others did not connect either, it
+  goes back to those it left early for the rest of the second or more that each has, unless the five seconds of the
+  whole dial are over. A member that says the target refused the connection ends the search for others, but not that
+  return. When two members run out of time in one dial and at least one of them was left early, or when the one that
+  connects takes longer than usual too, the group treats the local network as slow and blames none, but waits longer
+  for the ones it left early until they connect as usual again. Two members that each had their full time still count
+  as failed once another connects. If all others time out, a member that turned slow can miss a connection or two
+  before that, and one whose connect time is not known yet gets one second.
+- **HTTP/3.** UDP to port 443 has its own history, so a member that is good for TCP and drops UDP loses only HTTP/3,
+  and one that is slow for TCP keeps its HTTP/3 sites. Only a flow whose first packet opens a QUIC connection is
+  measured. A site's first HTTP/3 connection uses the member that carries the site over TCP while both would start
+  from the same first choice. No reply for three seconds counts as a failure. Other UDP is never judged by its
+  replies.
+- **Networks and restarts.** The group keeps what it learned for each network apart. It tells networks by the router's
+  address, or by the DNS servers where the system does not show the router, so two networks whose routers share an
+  address share a history. On a network that neither identifies it starts empty and saves nothing. After a restart, an
+  hour without use or a return to a network, a remembered member is only the place to start: it must not have failed
+  its latest test, so until its first test ends it is used as before, and the first real wait replaces the old ones.
+  What was remembered of a member across its sites stays until three sites have waited through it and their median
+  differs by an eighth or more.
 
-A dial or first response counts only while the site keeps the same binding to that member from the start of
-the dial. A retry or a manual pin can use a member outside that binding. When the user-space TUN stack takes
-over a connection, its byte totals confirm a response without giving the group a first-response time.
-Existing connections keep running. Learning stays in memory and resets on a network or membership change.
-If two providers use the same member name, the group skips latency learning for that name. Give members unique
-names to let the group learn from each one. Transfer speed after the first byte has no effect.
-See [compatibility](compatibility.md) for unsupported model and data collection options.
+Learned times are saved in `smart.cache` in the home directory. It holds no names in plain text, but whoever has the
+file can test a guessed site name against it. The file holds at most 1 MiB: networks are kept from the one used last
+on, and one that no longer fits is left out while a smaller, older one can stay. A damaged file or one of another
+version is dropped. One that cannot be read when Concord starts is left as it is, and nothing is saved in that run. To
+forget everything, stop Concord and delete the file.
+
+A pin or a retry can send a connection through a member other than the site's own; its time then counts for that
+member. A site first visited while a member is pinned is not remembered. When the user-space TUN stack takes over a
+connection, its byte totals confirm a response without giving the group a first-response time. Existing connections
+keep running when a site moves. While two providers use the same member name, the group judges that name by its tests
+alone and takes back nothing saved for it, but it still records waits under the name. Once the name is unique again,
+they can count for the other member until new ones replace them. Give members unique names to let the group learn from
+each one. See [compatibility](compatibility.md) for unsupported model and data collection options.
 
 ## The Home Directory
 
@@ -159,6 +180,7 @@ The home directory (`-d`, default `~/.config/concord`) holds:
 - `config.yaml`, the working copy of the profile, which Concord replaces with the `-c` file on every start and
   reload. Edit the `-c` file, not this copy;
 - provider caches;
+- `smart.cache`, what the [smart groups](#smart-groups) learned;
 - geodata.
 
 ### Geodata
@@ -200,7 +222,7 @@ Tunnel). Any field set to a positive value under `mitm.limits` overrides the def
 
 | Setting | Default | Notes |
 | --- | --- | --- |
-| `script-concurrency` | `4` | Engine-wide script concurrency shared by HTTP, task, and hook scripts (Surge runs 2 at a time) |
+| `script-concurrency` | `4` | Engine-wide script concurrency shared by HTTP, task, and hook scripts |
 | `max-body-size` (`B`) | `10 MiB` | Surge's macOS `max-size` default; responses over `max-size` pass through untouched (original encoding and bytes) unless a module sets `max-size`. A request body rewrite follows Surge instead: it reads up to 32 MiB and the exchange fails past that, and a chunked or `Expect: 100-continue` request is not rewritten |
 | `body-buffer` | `80 MiB` (`2 * C * B`) | Shared request/response body permit pool |
 | `script-memory` | `480 MiB` (`12 * C * B`) | Total live QuickJS heap pool; per-slot runtime limit is `script-memory / script-concurrency` (`12 * B`, `120 MiB`). Scripts are compiled to bytecode as a config loads, outside this pool, at most two compile runtimes at a time (each capped at the candidate single-slot size, from trusted user-installed modules) |
@@ -236,9 +258,12 @@ Fixed MITM certificate and connection limits:
 
 - Forged leaf certificates are valid for `45` days from issue, or until the CA expires if that is sooner, backdated `1 h` so a client whose clock runs up to an hour slow still accepts them, and are reissued once `15` days old or when the device clock is set back before their issue. That is short enough for apps built on Chromium or Cronet, YouTube among them, which hold a CA in Android's system store to the lifetime limit of public certificates. A generated CA is valid for `10` years. A client that connects again may resume its TLS session with MITM, which keeps up to `256` such sessions for each CA; a replaced CA or a reissued certificate takes a full handshake, and whether the connection is decrypted is decided anew each time. Applying a profile (a module update that changes content included), turning MITM off and replacing the CA drop those sessions; stopping and starting the proxy, or a change of `mitmTrustedCa` alone, keeps them. A client that has stopped trusting the CA may go on resuming until then: apply the profile again or restart the Concord process to have it check a certificate, or turn MITM off to stop decrypting.
 - A connection MITM covers is relayed as is, undecrypted, when its first byte takes over `5 s` to arrive, or the rest of its TLS ClientHello (or the start of its HTTP request) another `10 s`.
-- Connecting to the upstream and completing its TLS handshake is given `15 s`, past which the connection is relayed as is; the client's TLS handshake that follows, including signing its leaf, is given another `15 s`, past which the connection is closed.
+- A connection to port `443` is matched against `hostname` by the name it is made to and, when that is not listed, by the server name in its TLS ClientHello, which is not always the same: an app may connect to the alias (CNAME) its host resolves to. One listed by its server name is decrypted as that server: its certificate is checked against the server name, rules match the server name, and the connection still goes to the name it was made to. A connection made to a name that an entry with `-` leaves out is not decrypted whatever server name its client sends, unless `hosts` has already put another name in its place, or sniffing with `override-destination` the server name; one that sends a server name left out is not either. A connection made to an address goes by its server name, and by the address when it sends none: an entry that leaves out an address does not keep a client that sends a listed server name from being decrypted. A client that sends nothing within `300 ms` is relayed without its server name, so a protocol whose server speaks first on port `443` starts that much later. QUIC to port `443` is blocked by the same two names, unless `auto-quic-block` is off; one whose ClientHello is not whole within `300 ms` goes on.
+- Connecting to the upstream and completing its TLS handshake is given `15 s`. A server that cannot be reached is dialed up to `4` times in that time, at once and then after `1 s` and `2 s`, each time routed and resolved again; if none succeeds the client's connection is closed, so that the app connects again and is decrypted, and it is listed as failed if the rules had chosen where it goes. A server that is reached but does not finish its TLS handshake, the first time within `5 s`, is tried once more, and then the connection is relayed as is. So is one whose certificate or TLS is not accepted, at once. The dials stop when the client leaves, unless it had sent more after its ClientHello.
+- The client's TLS handshake that follows, including signing its leaf, is given another `15 s`, past which the connection is closed.
 - A decrypted HTTP/1.1 or HTTP/2 client connection is closed after `30 s` with no request under way; a request head still arriving counts as idle, so a client sending one slowly is closed too. HTTP/2 connections used to stay open up to `5 min` idle; a client opens a new one when it next sends a request.
-- A decrypted connection with a request under way is not closed for lack of progress, since a silent long poll or event stream looks the same as a stalled one. It holds its `max-sessions` slot until either side or MITM ends it; connections past the limit are relayed undecrypted.
+- A decrypted connection with a request under way is not closed for lack of progress, since a silent long poll or event stream looks the same as a stalled one. It holds its `max-sessions` slot until either side or MITM ends it; connections past the limit are relayed undecrypted. A connection still waiting for its server holds no slot.
+- A connection to a host under `hostname` that is not decrypted, one whose client sends a server name that is not listed included, is logged with the host and the reason, once a minute for each pair, with how many more there were; with `256` pairs remembered, a new one may have the others logged again sooner. A client that refuses the certificate is logged each time. One that the rules reject is logged by the rules alone, and one left out by `sources`, or with decryption off, is not logged.
 - `$httpClient` follows up to `20` redirects, as browsers do, turning only a `POST` into a `GET` on `301` and `302`; its `timeout` (default `5 s`) bounds the whole request, the upstream TLS handshake included. A `timeout` below `300` is in seconds, as in Surge; `300` or more is in milliseconds, as in Loon.
 
 ### MITM In An iOS Packet Tunnel
@@ -259,27 +284,30 @@ the field.
 | `$persistentStore` | `1 MiB` | The write fails |
 | Upstream HTTP/2 receive window, for each stream and connection | `512 KiB`, `1 MiB` | The server waits |
 
-A script given a body, and a body rewrite, also run only while what they need keeps the process under 32 MiB, checked
-once when their turn comes; otherwise the message passes on as it came. A script given no body is not held to that and
-gets a smaller heap when little is left, and one that runs out of it is reported as left undone for want of memory
-rather than as failed; but at 32 MiB the memory watchdog raises the pressure to level `2` below, where no HTTP script
-starts, with a body or without. Never held back for memory are `SCRIPT` rules, `dns` scripts and, on a decrypted
-connection, rules that reject, redirect or answer without reading a body; the scripts among them still wait for the one
-slot, and a `SCRIPT` rule that gets none within its `timeout`, because a long `cron` script holds it, does not match. A
-body over a limit is logged as a warning here and listed in the capture as well.
+A script given a body gets at most the memory left below 44 MiB, and a jq rewrite runs only while the estimate of what
+it needs stays below that; where it does not suffice the message passes on as it came, and the work is reported as left
+undone for want of memory. A script given no body always gets at least 4 MiB. Below 44 MiB nothing else is held back:
+the pressure the system reports through `core.setPressure`, and the memory watchdog from 38 MiB on, release caches and
+have the watchdog sample every 100 ms, but raise none of the levels below. Never held back for memory are `SCRIPT`
+rules, `dns` scripts and, on a decrypted connection, rules that reject, redirect or answer without reading a body; the
+scripts among them still wait for the one slot, and a `SCRIPT` rule that gets none within its `timeout`, because a long
+`cron` script holds it, does not match. A body over a limit is logged as a warning here and listed in the capture as
+well.
 
 Besides those past `max-sessions`, two kinds of connection are relayed as they came for as long as they last, so that no
 rewrite, mock or HTTP script acts on them, those that reject included: a TLS connection opened while the bodies being
 worked on fill `body-buffer`, with a warning that names the host, and any connection opened at pressure level `3`. The
-watchdog raises that level at 38 MiB and closes the connections there are; those the apps open again are relayed so
-until the process is back under 32 MiB.
+watchdog raises that level at 44 MiB and closes the connections there are; those the apps open again are relayed so
+until the process is back under 38 MiB.
 
-MITM memory pressure levels, reported by the host through `core.setPressure` or raised by the memory watchdog; each
-level adds to the ones below it, and new work runs again once the level is back down. A level the host reports holds
-for 60 s from the last such report; a lower one, `0` included, does not lift it sooner.
+MITM memory pressure levels, reported by the host through `core.setPressure` or raised by the memory watchdog (in an iOS
+Packet Tunnel only level `3`, and only by the watchdog); each level adds to the ones below it, and new work runs again
+once the level is back down. A level the host reports holds for 60 s from the last such report; a lower one, `0`
+included, does not lift it sooner.
 
 - `1`: no HTTP, cron or event script starts, nor one run by hand. An HTTP request or response goes on unchanged, a
   cron or event run is skipped rather than put off, and a script run by hand answers with the reason. `SCRIPT` rules
   and `dns` scripts run at every level, since skipping one could route around what it rejects.
-- `2`: bodies are not rewritten, and capture keeps none, dropping those it holds.
+- `2`: bodies are not rewritten, and capture keeps none, dropping those it holds. The compiled patterns of the rules are
+  let go, and each is compiled again for every match until the level is back down.
 - `3`: new connections are not intercepted.

@@ -1,5 +1,5 @@
 use std::collections::BTreeMap;
-use std::net::SocketAddr;
+use std::net::{Ipv4Addr, SocketAddr};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
@@ -8,16 +8,19 @@ use std::time::Duration;
 use arc_swap::ArcSwap;
 use concord_common::mesh::{MeshClaims, MeshControl};
 use concord_common::sync::lock;
-use concord_common::{ClockOffset, CoreOptions, EventSink, Origin, RouteView, Tasks};
+use concord_common::{
+    Address, ClockOffset, CoreOptions, EventSink, Network, Origin, RouteView, Tasks,
+};
 use concord_config::Profile;
 use concord_dns::{QueryError, QueryView};
 use concord_group::{Outbounds, SelectionStore};
 use concord_net::{LoopbackGuard, Sockets};
 use concord_platform::{CallerScope, HomeDir, Platform};
+use concord_proxy::BuildCtx;
 use concord_rules::geo::GeoStore;
 use concord_tls::TrustStore;
 use concord_tun::{StackStats, StatsSnapshot};
-use concord_tunnel::{ConnTable, Tunnel, TunnelStatus};
+use concord_tunnel::{ConnTable, RouteMatch, Tunnel, TunnelStatus};
 use tokio::sync::watch;
 use tokio_util::sync::{CancellationToken, DropGuard};
 use tokio_util::task::TaskTracker;
@@ -43,6 +46,8 @@ mod dns_reload_tests;
 mod events;
 #[cfg(test)]
 mod fetch_tests;
+#[cfg(test)]
+mod idle_tests;
 mod install;
 mod life;
 mod lifecycle;
@@ -149,7 +154,8 @@ pub struct ProfileFile {
 #[derive(Debug)]
 pub struct Installed {
     pub warnings: Vec<crate::views::WarningView>,
-    pub digest: Option<String>,
+    /// What was picked in the config it replaced, up to where it did.
+    pub replaced: Option<concord_common::Picks>,
 }
 
 pub struct SetupRequest {
@@ -230,7 +236,10 @@ pub(crate) const SHUTDOWN_GRACE: Duration = Duration::from_secs(5);
 impl Engine {
     /// Call inside the runtime that should carry the flows.
     pub fn new(config: EngineConfig) -> Arc<Self> {
-        Self::build_with(config, None, concord_mesh::Mesh::new)
+        let tcp_buffers = config.host.resources.tcp_buffers;
+        Self::build_with(config, None, |platform, tasks| {
+            concord_mesh::Mesh::new(platform, tasks, tcp_buffers)
+        })
     }
 
     /// The device's mesh controller for `mesh.*` status, watch, and runtime controls.
@@ -287,7 +296,7 @@ impl Engine {
             mitm.clone(),
             own.clone(),
             life.clone(),
-            config.host.resources.startup_options(),
+            &config.host.resources,
         );
         let trust = TrustCache::new(clock.clone());
         let geo = GeoUpdater::new(geo_store, events.clone(), route.clone(), tasks.clone());
@@ -306,6 +315,7 @@ impl Engine {
             events,
             dns_endpoint: Default::default(),
             fake_ip_store: Arc::default(),
+            smart_store: Arc::default(),
             host: config.host,
             proxy_tasks,
             scripts: Arc::default(),
@@ -384,6 +394,18 @@ impl Engine {
     /// The file a reload that names none reads again; without one it reads the working profile.
     pub fn set_started_from(&self, file: Option<(CallerScope, PathBuf)>) {
         *lock(&self.config.started_from) = file;
+    }
+
+    /// Before the core has a home, nodes are only parsed: the files they name are relative to it.
+    pub async fn validate_proxies(
+        &self,
+        proxies: Vec<concord_config::Map>,
+    ) -> Result<Vec<crate::ValidationIssue>, Failure> {
+        let ctx = self.home().map(|home| {
+            let trust = TrustStore::from_parts(Vec::new(), &[], Vec::new());
+            BuildCtx::new(trust, self.env.proxy_tasks.tasks()).with_home(home)
+        });
+        ops::blocking(move || ops::validate_proxies(&proxies, ctx.as_ref())).await
     }
 
     /// The context a profile this engine applies is loaded in.
@@ -476,18 +498,21 @@ impl Engine {
     pub fn update_system_dns(self: &Arc<Self>, value: String) {
         let seq = self.dns_update_seq.fetch_add(1, Ordering::SeqCst) + 1;
         let engine = self.clone();
+        let servers: Vec<SocketAddr> = value
+            .split(',')
+            .filter(|server| !server.is_empty())
+            .filter_map(|server| {
+                let parsed = server.parse().ok();
+                if parsed.is_none() {
+                    tracing::warn!("[DNS] updateDns: invalid address {server}");
+                }
+                parsed
+            })
+            .collect();
+        // Here and not in the task: the network change this comes with tells networks apart by it.
+        let addresses = servers.iter().map(SocketAddr::ip).collect();
+        self.env.smart_store.set_dns(addresses);
         let update = async move {
-            let servers: Vec<SocketAddr> = value
-                .split(',')
-                .filter(|server| !server.is_empty())
-                .filter_map(|server| {
-                    let parsed = server.parse().ok();
-                    if parsed.is_none() {
-                        tracing::warn!("[DNS] updateDns: invalid address {server}");
-                    }
-                    parsed
-                })
-                .collect();
             let mut held = lock(&engine.runtime_settings);
             if engine.dns_update_seq.load(Ordering::SeqCst) != seq {
                 return;
@@ -528,6 +553,15 @@ impl Engine {
             })
     }
 
+    pub async fn match_route(
+        &self,
+        target: Address,
+        network: Network,
+    ) -> Result<RouteMatch, Failure> {
+        let found = self.env.tunnel.match_route(target, network).await;
+        found.map_err(Failure::Io)
+    }
+
     pub fn flush_fake_ip(&self) {
         if let Some(runtime) = self.runtime() {
             runtime.dns.flush_fake_ip();
@@ -553,12 +587,45 @@ impl Engine {
     /// A DNS connection opened over the network the device left may stay open and never answer,
     /// so the upstream connections go with the cached answers.
     pub fn network_changed(&self) {
+        self.forget_network();
+        if let Some(outbounds) = self.outbounds() {
+            outbounds.network_changed(self.network_name().as_deref());
+        }
+        self.resources.retry_first_loads();
+    }
+
+    fn forget_network(&self) {
         self.env.platform.network_changed();
         self.reset_resolver_connections();
         self.clear_dns_cache();
         self.mitm.network_changed();
+    }
+
+    fn network_name(&self) -> Option<String> {
+        let gateway = self.env.platform.gateway();
+        let gateway = gateway.map(|(router, _)| router);
+        self.env.smart_store.network(gateway)
+    }
+
+    /// Takes effect with the network update it comes with.
+    pub fn set_gateway(&self, gateway: Option<Ipv4Addr>) {
+        self.env.platform.set_gateway(gateway);
+    }
+
+    pub fn network_updated(&self, interface_changed: bool, link_changed: bool) {
+        if interface_changed {
+            return self.reset_network();
+        }
+        self.network_changed();
+        if link_changed && let Some(outbounds) = self.outbounds() {
+            outbounds.link_changed();
+        }
+    }
+
+    /// For a device about to sleep, whose radio their keepalives would wake.
+    pub fn close_idle(&self) {
         if let Some(outbounds) = self.outbounds() {
-            outbounds.network_changed();
+            outbounds.close_idle();
         }
     }
 
@@ -566,11 +633,11 @@ impl Engine {
     /// hang until TCP gives up on them, the probes among them, so the epoch moves.
     pub fn reset_network(&self) {
         self.close_all_connections();
-        self.network_changed();
+        self.forget_network();
         if let Some(outbounds) = self.outbounds() {
-            outbounds.reset_sessions();
-            outbounds.link_changed();
+            outbounds.reset_network(self.network_name().as_deref());
         }
+        self.resources.retry_first_loads();
         self.route.reset();
     }
 

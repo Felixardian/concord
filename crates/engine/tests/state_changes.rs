@@ -10,8 +10,8 @@ use std::time::Duration;
 
 use concord_common::sync::lock;
 use concord_common::{
-    Change, CoreEvent, CoreOptions, EventSink, FindProcessMode, LogLevel, Origin, StateChange,
-    TunnelMode,
+    Change, CoreEvent, CoreOptions, EventSink, FindProcessMode, GeneralView, LogLevel, Origin,
+    Picks, StateChange, TunnelMode,
 };
 use concord_engine::{
     Credential, Engine, EngineConfig, Failure, GeneralPatch, SetupRequest, TunPatch, UpdateRequest,
@@ -150,12 +150,16 @@ async fn changes_carry_their_origin_and_are_numbered_in_the_order_they_took_effe
                 change: Change::Selected {
                     group: "G".into(),
                     proxy: "REJECT".into(),
+                    picks: general.picks.clone().map(Box::new),
                 },
             },
             StateChange {
                 seq: start + 2,
                 origin: Origin::Host,
-                change: Change::General(Box::new(general.clone())),
+                change: Change::General(Box::new(GeneralView {
+                    picks: None,
+                    ..general.clone()
+                })),
             },
         ]
     );
@@ -277,6 +281,7 @@ rules:
             change: Change::Selected {
                 group: "F".into(),
                 proxy: "slow".into(),
+                picks: rig.engine.general().await.unwrap().picks.map(Box::new),
             },
         }],
         "the pick is published before the probe, as mihomo stores it before it tests"
@@ -334,6 +339,12 @@ rules:
         .await
         .unwrap();
     let changes = rig.wait_taken(2).await;
+    let dropped = Picks {
+        label: None,
+        seq: 2,
+        selection: BTreeMap::new(),
+        changed: BTreeMap::from([("F".into(), 2)]),
+    };
     assert_eq!(
         changes,
         [
@@ -343,6 +354,12 @@ rules:
                 change: Change::Selected {
                     group: "F".into(),
                     proxy: "gone".into(),
+                    picks: Some(Box::new(Picks {
+                        seq: 1,
+                        selection: BTreeMap::from([("F".into(), "gone".into())]),
+                        changed: BTreeMap::from([("F".into(), 1)]),
+                        ..Picks::default()
+                    })),
                 },
             },
             StateChange {
@@ -351,12 +368,15 @@ rules:
                 change: Change::Selected {
                     group: "F".into(),
                     proxy: String::new(),
+                    picks: Some(Box::new(dropped.clone())),
                 },
             },
         ]
     );
+    let general = rig.engine.general().await.unwrap();
+    assert_eq!(general.picks, Some(dropped));
     assert!(
-        rig.engine.general().await.unwrap().selections.is_empty(),
+        general.selections.is_empty(),
         "a host that mirrors the picks must not put the dead one back"
     );
     rig.engine.shutdown().await;
@@ -419,8 +439,9 @@ async fn every_setting_a_patch_moves_is_a_change_carrying_the_settings_in_force(
             .unwrap();
         seq += 1;
         assert_eq!(answered, seq, "{name} moved nothing");
-        let after = rig.engine.general().await.unwrap();
+        let mut after = rig.engine.general().await.unwrap();
         assert_ne!(before, after, "{name}");
+        assert!(after.picks.take().is_some(), "{name}");
         assert_eq!(
             rig.wait_taken(1).await,
             [StateChange {
@@ -585,7 +606,7 @@ proxy-groups: [{name: G, type: select, proxies: [DIRECT], use: [p]}]
         .find(|change| matches!(change.change, Change::Applied))
         .unwrap();
     let selected = changes.iter().find(|event| {
-        matches!(&event.change, Change::Selected { group, proxy } if group == "G" && proxy == "late")
+        matches!(&event.change, Change::Selected { group, proxy, .. } if group == "G" && proxy == "late")
     }).unwrap();
     assert_eq!(selected.origin, Origin::Core);
     assert!(selected.seq > applied.seq);

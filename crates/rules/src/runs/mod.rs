@@ -6,12 +6,13 @@ mod url;
 use std::net::IpAddr;
 
 use aho_corasick::{AhoCorasick, AhoCorasickKind, MatchKind};
+use concord_common::cidr::{mask_v4, mask_v6};
 use concord_config::domain::wildcard_match;
 use concord_config::filter::Matcher;
 
 use crate::eval::Ev;
 use crate::index::{HashIdx, SuffixHash, hash_key};
-use crate::table::{RuleTable, TableBuilder};
+use crate::table::RuleTable;
 
 pub(crate) use url::{CompiledUrl, UrlCache, UrlNode, UrlRun, UrlSet, UrlSlots};
 
@@ -20,11 +21,8 @@ pub(crate) enum DomainItem {
     Suffix,
     Keyword,
     Wildcard,
-    Regex(Box<Matcher>),
+    Regex(Matcher),
 }
-
-// A run holds one item per rule.
-const _: () = assert!(size_of::<DomainItem>() <= 16);
 
 enum Keywords {
     None,
@@ -48,6 +46,31 @@ pub(crate) struct DomainRun {
     regexes: Vec<(u32, Matcher)>,
 }
 
+impl Keywords {
+    fn heap_bytes(&self) -> usize {
+        match self {
+            Keywords::None => 0,
+            Keywords::Few(list) => list_bytes(list, |keyword| keyword.len()),
+            Keywords::Many { automaton, rules } => {
+                automaton.memory_usage() + size_of_val::<[u32]>(rules)
+            }
+        }
+    }
+}
+
+fn list_bytes<T>(list: &Vec<(u32, T)>, owned: impl Fn(&T) -> usize) -> usize {
+    list.capacity() * size_of::<(u32, T)>()
+        + list.iter().map(|(_, item)| owned(item)).sum::<usize>()
+}
+
+/// The pattern text alone: neither regex crate reports the size of what it compiled.
+fn pattern_bytes(matcher: &Matcher) -> usize {
+    match matcher {
+        Matcher::Plain(regex) => regex.as_str().len(),
+        Matcher::Fancy(regex) => regex.as_str().len(),
+    }
+}
+
 const KEYWORD_AUTOMATON_FROM: usize = 16;
 
 fn subdomain_literal(pattern: &str) -> Option<&str> {
@@ -55,33 +78,42 @@ fn subdomain_literal(pattern: &str) -> Option<&str> {
     (!rest.is_empty() && !rest.contains(['*', '?'])).then_some(rest)
 }
 
-impl DomainRun {
-    pub(crate) fn build(
-        start: u32,
-        end: u32,
-        extended: bool,
-        items: Vec<(u32, DomainItem)>,
-        table: &TableBuilder,
-    ) -> DomainRun {
-        let mut exact = Vec::new();
-        let mut suffix = Vec::new();
-        let mut subdomain = Vec::new();
-        let mut keywords: Vec<(u32, Box<str>)> = Vec::new();
-        let mut wildcards = Vec::new();
-        let mut regexes = Vec::new();
-        for (idx, item) in items {
-            let payload = table.payload(idx).unwrap_or_default();
-            match item {
-                DomainItem::Exact => exact.push((hash_key(payload), idx)),
-                DomainItem::Suffix => suffix.push((hash_key(payload), idx)),
-                DomainItem::Keyword => keywords.push((idx, payload.into())),
-                DomainItem::Wildcard => match subdomain_literal(payload) {
-                    Some(literal) => subdomain.push((hash_key(literal), idx)),
-                    None => wildcards.push((idx, payload.as_bytes().into())),
-                },
-                DomainItem::Regex(matcher) => regexes.push((idx, *matcher)),
-            }
+/// The items of a [`DomainRun`] still being read.
+#[derive(Default)]
+pub(crate) struct DomainItems {
+    exact: Vec<(u64, u32)>,
+    suffix: Vec<(u64, u32)>,
+    subdomain: Vec<(u64, u32)>,
+    keywords: Vec<(u32, Box<str>)>,
+    wildcards: Vec<(u32, Box<[u8]>)>,
+    regexes: Vec<(u32, Matcher)>,
+}
+
+impl DomainItems {
+    pub(crate) fn add(&mut self, idx: u32, item: DomainItem, payload: &str) {
+        match item {
+            DomainItem::Exact => self.exact.push((hash_key(payload), idx)),
+            DomainItem::Suffix => self.suffix.push((hash_key(payload), idx)),
+            DomainItem::Keyword => self.keywords.push((idx, payload.into())),
+            DomainItem::Wildcard => match subdomain_literal(payload) {
+                Some(literal) => self.subdomain.push((hash_key(literal), idx)),
+                None => self.wildcards.push((idx, payload.as_bytes().into())),
+            },
+            DomainItem::Regex(matcher) => self.regexes.push((idx, matcher)),
         }
+    }
+}
+
+impl DomainRun {
+    pub(crate) fn build(start: u32, end: u32, extended: bool, items: DomainItems) -> DomainRun {
+        let DomainItems {
+            exact,
+            suffix,
+            subdomain,
+            keywords,
+            wildcards,
+            regexes,
+        } = items;
         let keywords = if keywords.is_empty() {
             Keywords::None
         } else if keywords.len() < KEYWORD_AUTOMATON_FROM {
@@ -113,7 +145,12 @@ impl DomainRun {
     }
 
     pub(crate) fn heap_bytes(&self) -> usize {
-        self.exact.heap_bytes() + self.suffix.heap_bytes() + self.subdomain.heap_bytes()
+        self.exact.heap_bytes()
+            + self.suffix.heap_bytes()
+            + self.subdomain.heap_bytes()
+            + self.keywords.heap_bytes()
+            + list_bytes(&self.wildcards, |pattern| pattern.len())
+            + list_bytes(&self.regexes, pattern_bytes)
     }
 
     /// As [DomainRun::next_from] for the flow's name, and for its other names when the run's
@@ -221,20 +258,6 @@ pub(crate) struct IpRun {
 
 type Lane6 = (u8, Box<[(u128, u32)]>);
 
-fn mask4(len: u8) -> u32 {
-    match len {
-        0 => 0,
-        l => u32::MAX << (32 - u32::from(l.min(32))),
-    }
-}
-
-fn mask6(len: u8) -> u128 {
-    match len {
-        0 => 0,
-        l => u128::MAX << (128 - u32::from(l.min(128))),
-    }
-}
-
 impl IpRun {
     pub(crate) fn build(
         start: u32,
@@ -249,14 +272,14 @@ impl IpRun {
         for &(idx, addr, len) in nets {
             match addr {
                 IpAddr::V4(addr) => {
-                    let net = u32::from(addr) & mask4(len);
+                    let net = u32::from(addr) & mask_v4(len);
                     v4.push(((u64::from(len) << 32) | u64::from(net), idx));
                     if !lens4.contains(&len) {
                         lens4.push(len);
                     }
                 }
                 IpAddr::V6(addr) => {
-                    let net = u128::from(addr) & mask6(len);
+                    let net = u128::from(addr) & mask_v6(len);
                     match v6.iter_mut().find(|(l, _)| *l == len) {
                         Some((_, list)) => list.push((net, idx)),
                         None => v6.push((len, vec![(net, idx)])),
@@ -293,7 +316,7 @@ impl IpRun {
             IpAddr::V4(ip) => {
                 let bits = u32::from(ip);
                 for &len in self.lens4.iter() {
-                    let key = (u64::from(len) << 32) | u64::from(bits & mask4(len));
+                    let key = (u64::from(len) << 32) | u64::from(bits & mask_v4(len));
                     if let Some(idx) = self.v4.first_from(key, from, |_| true) {
                         best = best.min(idx);
                     }
@@ -302,7 +325,7 @@ impl IpRun {
             IpAddr::V6(ip) => {
                 let bits = u128::from(ip);
                 for (len, list) in &self.v6 {
-                    let net = bits & mask6(*len);
+                    let net = bits & mask_v6(*len);
                     let at = list.partition_point(|e| *e < (net, from));
                     if let Some(&(found, idx)) = list.get(at)
                         && found == net

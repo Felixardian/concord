@@ -1,14 +1,16 @@
 use std::cell::RefCell;
 use std::io;
 use std::pin::Pin;
-use std::sync::Mutex;
+use std::sync::{Mutex, OnceLock};
 use std::task::{Context, Poll, ready};
 
+use bytes::Bytes;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
 use crate::sync::lock;
 
 pub const COPY_BUFFER_SIZE: usize = 32 * 1024;
+const EXTENDED_COPY_CLASS: usize = COPY_BUFFER_SIZE + 64;
 const FIRST_CLASS: usize = 6;
 const CLASSES: usize = 11;
 /// What one relay write can release at once: `net::relay`'s batch of 8 buffers.
@@ -21,7 +23,7 @@ thread_local! {
 // Tasks can return a buffer on another worker; use PacketBuf's bounded overflow policy.
 static SHARED: Mutex<Vec<Box<[u8]>>> = Mutex::new(Vec::new());
 
-fn cached(size: usize) -> Option<Box<[u8]>> {
+pub fn cached(size: usize) -> Option<Box<[u8]>> {
     let take = |buffers: &mut Vec<Box<[u8]>>| {
         buffers
             .iter()
@@ -63,9 +65,20 @@ pub struct BufferRequirements {
     pub mtu: usize,
     pub front: usize,
     pub rear: usize,
+    /// The part of `front` a relay adds to its copy buffer rather than taking it out, so a
+    /// framing layer under the protocol leaves reads and frames the size they would be without it.
+    pub extra: usize,
 }
 
 impl BufferRequirements {
+    pub fn frame_head(front: usize) -> Self {
+        Self {
+            front,
+            extra: front,
+            ..Self::default()
+        }
+    }
+
     pub fn compose_writer(self, upstream: Self) -> Self {
         let mtu = match (self.mtu, upstream.mtu) {
             (0, mtu) | (mtu, 0) => mtu,
@@ -75,6 +88,7 @@ impl BufferRequirements {
             mtu,
             front: self.front.saturating_add(upstream.front),
             rear: self.rear.saturating_add(upstream.rear),
+            extra: self.extra.saturating_add(upstream.extra),
         }
     }
 }
@@ -180,6 +194,8 @@ impl ReadBufferOptions {
                 .ok_or(io::ErrorKind::InvalidInput)?
         } else {
             COPY_BUFFER_SIZE
+                .checked_add(writer.extra)
+                .ok_or(io::ErrorKind::InvalidInput)?
         };
         if writer
             .front
@@ -212,27 +228,75 @@ impl ReadBufferOptions {
         Ok(Self { capacity, ..self }.take())
     }
 
+    pub fn margins(&self) -> (usize, usize) {
+        (self.front, self.rear)
+    }
+
+    pub fn limit(&self) -> usize {
+        self.capacity - self.front - self.rear
+    }
+
+    /// Gives `storage` back when the writer cannot take all of `view` at once and in place.
+    pub fn adopt(
+        self,
+        storage: Box<[u8]>,
+        view: std::ops::Range<usize>,
+    ) -> Result<StreamBuffer, Box<[u8]>> {
+        let capacity = storage.len();
+        if view.len() > self.limit()
+            || view.start < self.front
+            || capacity
+                .checked_sub(view.end)
+                .is_none_or(|rear| rear < self.rear)
+        {
+            return Err(storage);
+        }
+        Ok(StreamBuffer {
+            shared: Bytes::new(),
+            held: 0,
+            class: Some(capacity),
+            start: view.start,
+            end: view.end,
+            read_limit: capacity - self.rear,
+            capacity,
+            storage: Some(storage),
+        })
+    }
+
     /// Whether a buffer read before these options were known leaves the writer its room.
     pub fn fits(&self, buffer: &StreamBuffer) -> bool {
         buffer.headroom() >= self.front && buffer.tailroom() >= self.rear
     }
 
+    pub fn hand_over(self, received: &mut StreamBuffer) -> io::Result<StreamBuffer> {
+        if received.len() <= COPY_BUFFER_SIZE && self.fits(received) {
+            return Ok(received.take_owned());
+        }
+        let mut buffer = self.take();
+        let mut copy = ReadBuf::new(buffer.spare_mut());
+        let count = copy.remaining().min(received.len());
+        copy.put_slice(received.as_slice().get(..count).unwrap_or_default());
+        buffer.advance(count)?;
+        received.consume(count)?;
+        Ok(buffer)
+    }
+
     pub fn take(self) -> StreamBuffer {
-        let rounded = self
-            .capacity
-            .max(1 << FIRST_CLASS)
-            .checked_next_power_of_two();
-        let class = rounded.and_then(|n| {
-            let class = n.trailing_zeros() as usize - FIRST_CLASS;
-            (class < CLASSES).then_some(class)
-        });
+        let class = if (COPY_BUFFER_SIZE + 1..=EXTENDED_COPY_CLASS).contains(&self.capacity) {
+            Some(EXTENDED_COPY_CLASS)
+        } else {
+            self.capacity
+                .max(1 << FIRST_CLASS)
+                .checked_next_power_of_two()
+                .filter(|size| *size < 1 << (FIRST_CLASS + CLASSES))
+        };
         let storage = class
-            .and_then(|class| cached(1 << (class + FIRST_CLASS)))
-            .unwrap_or_else(|| {
-                vec![0; class.map_or(self.capacity, |n| 1 << (n + FIRST_CLASS))].into_boxed_slice()
-            });
+            .and_then(cached)
+            .unwrap_or_else(|| vec![0; class.unwrap_or(self.capacity)].into_boxed_slice());
         StreamBuffer {
             storage: Some(storage),
+            shared: Bytes::new(),
+            held: 0,
             class,
             start: self.front,
             end: self.front,
@@ -242,9 +306,34 @@ impl ReadBufferOptions {
     }
 }
 
+/// The room every frame of a shared connection is read with: what the first stream to take a
+/// whole frame asked for. A frame it does not suit is copied.
+#[derive(Default)]
+pub struct ReadRoom(OnceLock<ReadBufferOptions>);
+
+impl ReadRoom {
+    pub fn note(&self, options: ReadBufferOptions) {
+        if self.0.get().is_none() {
+            let _ = self.0.set(options);
+        }
+    }
+
+    pub fn take(&self, len: usize) -> io::Result<StreamBuffer> {
+        let options = match self.0.get() {
+            Some(options) => *options,
+            None => ReadBufferOptions::for_copy(Default::default(), Default::default())?,
+        };
+        options.take_for_read(len, 0)
+    }
+}
+
 #[derive(Default)]
 pub struct StreamBuffer {
     storage: Option<Box<[u8]>>,
+    /// What [`split_to`](Self::split_to) left, in place of `storage`; `start` is then 0.
+    shared: Bytes,
+    /// The size of the storage `shared` keeps alive.
+    held: usize,
     class: Option<usize>,
     start: usize,
     end: usize,
@@ -271,16 +360,53 @@ impl StreamBuffer {
         lock(&SHARED).len()
     }
 
+    /// Pooled storage whose view is `len` bytes of whatever an earlier user left there.
+    pub fn stale(len: usize) -> Self {
+        let options = ReadBufferOptions {
+            capacity: len,
+            front: 0,
+            rear: 0,
+        };
+        let mut buffer = options.take();
+        buffer.end = len;
+        buffer
+    }
+
     /// Moves the storage and view without allocating; leaves an empty value with no storage.
     pub fn take_owned(&mut self) -> Self {
         std::mem::take(self)
     }
 
+    /// Hands over the first `count` bytes uncopied. The rest can be consumed but not written to.
+    pub fn split_to(&mut self, count: usize) -> io::Result<Bytes> {
+        if count > self.len() {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        let held = self.held();
+        let mut rest = if self.storage.is_some() {
+            Bytes::from_owner(Handed(self.take_owned()))
+        } else {
+            std::mem::take(&mut self.shared)
+        };
+        let front = rest.split_to(count);
+        *self = rest.into();
+        self.held = held;
+        Ok(front)
+    }
+
+    fn held(&self) -> usize {
+        self.storage.as_ref().map_or(self.held, |s| s.len())
+    }
+
+    pub fn half_full(&self) -> bool {
+        self.len().saturating_mul(2) >= self.held()
+    }
+
     pub fn as_slice(&self) -> &[u8] {
-        self.storage
-            .as_deref()
-            .and_then(|s| s.get(self.start..self.end))
-            .unwrap_or_default()
+        match &self.storage {
+            Some(storage) => storage.get(self.start..self.end).unwrap_or_default(),
+            None => &self.shared,
+        }
     }
 
     pub fn as_mut_slice(&mut self) -> &mut [u8] {
@@ -327,7 +453,11 @@ impl StreamBuffer {
         if count > self.len() {
             return Err(io::ErrorKind::InvalidData.into());
         }
-        self.start += count;
+        if self.storage.is_some() {
+            self.start += count;
+        } else {
+            self.split_to(count)?;
+        }
         Ok(())
     }
 
@@ -358,6 +488,29 @@ impl StreamBuffer {
     }
 }
 
+impl From<Bytes> for StreamBuffer {
+    fn from(shared: Bytes) -> Self {
+        StreamBuffer {
+            storage: None,
+            class: None,
+            start: 0,
+            end: shared.len(),
+            read_limit: shared.len(),
+            capacity: shared.len(),
+            held: shared.len(),
+            shared,
+        }
+    }
+}
+
+struct Handed(StreamBuffer);
+
+impl AsRef<[u8]> for Handed {
+    fn as_ref(&self) -> &[u8] {
+        self.0.as_slice()
+    }
+}
+
 impl Drop for StreamBuffer {
     fn drop(&mut self) {
         if let (Some(_), Some(storage)) = (self.class, self.storage.take()) {
@@ -378,6 +531,7 @@ mod tests {
                 mtu: 200,
                 front: 18,
                 rear: 16,
+                ..Default::default()
             },
         )
         .unwrap();
@@ -500,6 +654,57 @@ mod tests {
         );
     }
 
+    #[test]
+    fn a_short_tail_left_by_a_split_does_not_count_the_storage_as_its_own() {
+        let mut buffer = filled(&[7; 32 * 1024]);
+        let whole = buffer.split_to(12 * 1024).unwrap();
+        assert!(buffer.half_full());
+        buffer.consume(10 * 1024).unwrap();
+        assert_eq!(buffer.len(), 10 * 1024);
+        assert!(!buffer.half_full());
+        assert_eq!((buffer.headroom(), buffer.tailroom()), (0, 0));
+        assert!(buffer.append(1).is_err());
+        assert_eq!(whole, [7; 12 * 1024][..]);
+        assert!(StreamBuffer::from(whole).half_full());
+    }
+
+    #[test]
+    fn a_received_buffer_is_handed_over_when_it_suits_the_writer_and_copied_otherwise() {
+        let writer = |front| BufferRequirements {
+            front,
+            rear: 16,
+            ..Default::default()
+        };
+        let options = ReadBufferOptions::for_copy(Default::default(), writer(20)).unwrap();
+        let data: Vec<u8> = (0..COPY_BUFFER_SIZE + 5000)
+            .map(|n| (n % 251) as u8)
+            .collect();
+        let received = |len: usize| {
+            let mut buffer = options.take_for_read(len, 0).unwrap();
+            buffer.spare_mut().copy_from_slice(&data[..len]);
+            buffer.advance(len).unwrap();
+            buffer
+        };
+
+        let mut whole = received(COPY_BUFFER_SIZE);
+        let at = whole.as_slice().as_ptr();
+        let taken = options.hand_over(&mut whole).unwrap();
+        assert_eq!(taken.as_slice().as_ptr(), at);
+        assert!(whole.is_empty());
+
+        let wider = ReadBufferOptions::for_copy(Default::default(), writer(40)).unwrap();
+        for (options, len) in [(wider, 100), (options, data.len())] {
+            let mut left = received(len);
+            let mut got = Vec::new();
+            while !left.is_empty() {
+                let part = options.hand_over(&mut left).unwrap();
+                assert!(options.fits(&part) && part.len() <= COPY_BUFFER_SIZE);
+                got.extend_from_slice(part.as_slice());
+            }
+            assert_eq!(got, data[..len]);
+        }
+    }
+
     fn assert_empty(buffer: &mut StreamBuffer) {
         assert!(buffer.storage.is_none());
         assert!(buffer.class.is_none());
@@ -528,6 +733,7 @@ mod tests {
                 mtu: 100,
                 front: 18,
                 rear: 16,
+                ..Default::default()
             },
         )
         .unwrap()
@@ -657,6 +863,7 @@ mod tests {
             mtu: 16383,
             front: 18,
             rear: 16,
+            extra: 2,
         };
         assert_eq!(own.compose_writer(Default::default()), own);
         assert_eq!(BufferRequirements::default().compose_writer(own), own);
@@ -664,12 +871,14 @@ mod tests {
             own.compose_writer(BufferRequirements {
                 mtu: 1400,
                 front: 4,
-                rear: 8
+                rear: 8,
+                extra: 4,
             }),
             BufferRequirements {
                 mtu: 1400,
                 front: 22,
-                rear: 24
+                rear: 24,
+                extra: 6,
             }
         );
     }
@@ -707,12 +916,13 @@ mod tests {
             BufferRequirements {
                 mtu: 100,
                 front: 2,
-                rear: 0,
+                ..Default::default()
             },
             BufferRequirements {
                 mtu: 80,
                 front: 18,
                 rear: 16,
+                ..Default::default()
             },
         )
         .unwrap();
@@ -768,5 +978,46 @@ mod tests {
         let mut third = options.take();
         assert_eq!(first_pointer, third.spare_mut().as_ptr());
         assert_eq!(third.len(), 0);
+    }
+
+    #[test]
+    fn a_frame_head_under_the_protocol_leaves_the_read_as_large_as_without_it() {
+        let _pressure = lock(&crate::pressure::TEST_LOCK);
+        let head = BufferRequirements::frame_head(22);
+        let sealed = BufferRequirements {
+            mtu: 0xFFFF,
+            front: 18,
+            rear: 16,
+            ..Default::default()
+        };
+        for writer in [BufferRequirements::default(), sealed] {
+            let room = |writer| {
+                ReadBufferOptions::for_copy(Default::default(), writer)
+                    .unwrap()
+                    .take()
+            };
+            let without = room(writer).spare_mut().len();
+            let mut framed = room(writer.compose_writer(head));
+            assert_eq!(framed.spare_mut().len(), without);
+            assert_eq!(framed.headroom(), writer.front + 22);
+            assert_eq!(framed.class, Some(EXTENDED_COPY_CLASS));
+
+            let at = framed.spare_mut().as_ptr();
+            drop(framed);
+            let mut again = room(writer.compose_writer(head));
+            assert_eq!(again.spare_mut().as_ptr(), at, "the pool takes it back");
+        }
+    }
+
+    #[test]
+    fn stale_storage_is_wholly_in_view_and_comes_from_the_pool() {
+        let mut first = StreamBuffer::stale(16 * 1024);
+        assert_eq!(first.len(), 16 * 1024);
+        first.as_mut_slice().fill(7);
+        let at = first.as_slice().as_ptr();
+        drop(first);
+        let second = StreamBuffer::stale(16 * 1024);
+        assert_eq!(second.as_slice().as_ptr(), at);
+        assert_eq!(second.len(), 16 * 1024);
     }
 }

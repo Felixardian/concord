@@ -19,7 +19,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use crate::TlsError;
 use crate::client_auth::ClientAuth;
 use crate::policy::{CertPolicy, provider, rustls_error};
-use crate::record::{Keys, RecordStream};
+use crate::record::{Keys, MAX_WIRE_RECORD, RecordStream};
 use crate::record_io::RecordIo;
 use crate::trust::ConfigKey;
 
@@ -190,7 +190,6 @@ pub(crate) async fn accept(config: &Arc<ServerConfig>, io: BoxStream) -> io::Res
     Ok(records.serving())
 }
 
-const HANDSHAKE_READ: usize = 16 * 1024 + 2048 + 5;
 pub(crate) type RustlsStream = tokio_rustls::client::TlsStream<RecordIo<BoxStream>>;
 
 pub(crate) async fn connect_buffered(
@@ -205,7 +204,7 @@ pub(crate) async fn connect_buffered(
 
 /// rustls joins a handshake message split across records in the input buffer itself, and takes
 /// none above `MAX_HANDSHAKE_SIZE`: room for one such message, its header and the next record.
-const MAX_HANDSHAKE_BUFFER: usize = 0xffff + 4 + HANDSHAKE_READ;
+const MAX_HANDSHAKE_BUFFER: usize = 0xffff + 4 + MAX_WIRE_RECORD;
 
 fn tls_error(err: rustls::Error) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, err)
@@ -360,7 +359,7 @@ async fn handshake<C: Unbuffered>(
     mut conn: C,
     io: &mut RecordIo<BoxStream>,
 ) -> io::Result<Handover<C::Data>> {
-    let mut incoming = vec![0u8; HANDSHAKE_READ];
+    let mut incoming = vec![0u8; MAX_WIRE_RECORD];
     let mut used = 0;
     let mut outgoing: Vec<u8> = Vec::new();
     let mut encoded = 0;

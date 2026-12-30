@@ -381,7 +381,8 @@ pub(super) enum AcceptStream<R> {
     Rejected,
 }
 
-pub(super) type FinRequest = (u32, tokio::time::Instant, ControlEnd);
+/// The FIN to write, or none to end the session after those ahead.
+pub(super) type FinRequest = Option<(u32, tokio::time::Instant, ControlEnd)>;
 
 /// A server takes a stream only while the FIN channel has room for the FIN of every live one,
 /// so closing its streams never overflows the channel. A client's full channel ends the session.
@@ -480,7 +481,7 @@ impl StreamTable {
                 ControlEnd::KeepOpen
             };
             if let Ok(permit) = self.fin_tx.try_reserve() {
-                permit.send((sid, deadline, end));
+                permit.send(Some((sid, deadline, end)));
                 if retire {
                     release = ReleaseAction::None;
                 }
@@ -512,6 +513,11 @@ impl StreamTable {
         pool: Option<&Arc<Pool>>,
     ) -> Option<ClosePlan> {
         self.finish(sid, FlowClose::Remote(close), role, pool)
+    }
+
+    /// False when the session is to be closed at once.
+    pub(super) fn retire(&self) -> bool {
+        self.fin_tx.try_send(None).is_ok()
     }
 
     pub(super) fn close_all(&mut self) -> Vec<Entry> {

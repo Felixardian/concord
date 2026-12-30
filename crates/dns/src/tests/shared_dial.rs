@@ -283,7 +283,7 @@ impl crate::UpstreamDialer for CountingDialer {
     }
 }
 
-async fn serve_https(h2: bool, handler: Handler) -> SocketAddr {
+pub(super) async fn serve_https(h2: bool, handler: Handler) -> SocketAddr {
     use base64::Engine;
     let (mut tls, _) = concord_test_support::localhost_tls(rustls::DEFAULT_VERSIONS);
     tls.alpn_protocols = vec![if h2 {

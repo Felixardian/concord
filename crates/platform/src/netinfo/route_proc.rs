@@ -16,14 +16,18 @@ pub fn parse_route_v4(text: &str) -> Vec<Candidate> {
         .skip(1)
         .filter_map(|line| {
             let fields: Vec<&str> = line.split_whitespace().collect();
-            let [name, destination, _, flags, _, _, metric, mask, ..] = fields.as_slice() else {
+            let [name, destination, gateway, flags, _, _, metric, mask, ..] = fields.as_slice()
+            else {
                 return None;
             };
             let flags = u32::from_str_radix(flags, 16).ok()?;
             let default = u32::from_str_radix(destination, 16).ok()? == 0
                 && u32::from_str_radix(mask, 16).ok()? == 0;
+            // The kernel prints the address's bytes as a number of its own order.
+            let gateway = u32::from_str_radix(gateway, 16).ok();
             (default && flags & RTF_UP != 0).then(|| Candidate {
                 name: (*name).to_string(),
+                gateway: gateway.map(|gateway| gateway.to_ne_bytes().into()),
                 metric: metric.parse().unwrap_or(u32::MAX),
                 scoped: false,
             })
@@ -44,6 +48,7 @@ pub fn parse_route_v6(text: &str) -> Vec<Candidate> {
                 && u32::from_str_radix(prefix, 16).ok()? == 0;
             (default && flags & RTF_UP != 0 && flags & RTF_REJECT == 0).then(|| Candidate {
                 name: (*name).to_string(),
+                gateway: None,
                 metric: u32::from_str_radix(metric, 16).unwrap_or(u32::MAX),
                 scoped: false,
             })
@@ -51,9 +56,12 @@ pub fn parse_route_v6(text: &str) -> Vec<Candidate> {
         .collect()
 }
 
+pub fn candidates_v4() -> Vec<Candidate> {
+    parse_route_v4(&std::fs::read_to_string("/proc/net/route").unwrap_or_default())
+}
+
 pub fn default_interface_name(excluded: &[String]) -> Option<String> {
-    let v4 = std::fs::read_to_string("/proc/net/route").unwrap_or_default();
-    if let Some(found) = pick(&parse_route_v4(&v4), excluded) {
+    if let Some(found) = pick(&candidates_v4(), excluded) {
         return Some(found.name.clone());
     }
     let v6 = std::fs::read_to_string("/proc/net/ipv6_route").unwrap_or_default();
@@ -80,8 +88,12 @@ mod tests {
 
     #[test]
     fn only_up_default_routes_are_candidates() {
-        let names: Vec<_> = parse_route_v4(V4).into_iter().map(|c| c.name).collect();
+        let found = parse_route_v4(V4);
+        let names: Vec<_> = found.iter().map(|c| c.name.as_str()).collect();
         assert_eq!(names, ["tun0", "wlan0", "eth0"]);
+        if cfg!(target_endian = "little") {
+            assert_eq!(found[2].gateway, Some([192, 168, 1, 1].into()));
+        }
     }
 
     #[test]

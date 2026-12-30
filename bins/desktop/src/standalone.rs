@@ -187,6 +187,8 @@ async fn start(control: &Arc<Control>, options: &Options) -> Result<PathBuf, Str
                 dns_servers: None,
                 interface_changed: false,
                 network: Some(network.clone()),
+                default_interface: None,
+                gateway: None,
             })
             .await
             .map_err(|err| err.to_string())?;
@@ -513,6 +515,7 @@ mod tests {
         super::load(control, options, home).await
     }
 
+    #[cfg(unix)]
     fn run_options(home: &Path, config: Option<&str>) -> Options {
         Options {
             config: config.map(|name| home.join(name)),
@@ -525,6 +528,7 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
     async fn general(control: &Control) -> concord_proto::types::GeneralState {
         control.config_general(Default::default()).await.unwrap()
     }

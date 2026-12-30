@@ -45,16 +45,6 @@ impl MitmService {
     pub(crate) fn current_mitm(&self) -> Option<Arc<Mitm>> {
         self.active.load_full().map(|active| active.mitm.clone())
     }
-
-    pub(crate) fn capture_option(&self) -> bool {
-        concord_common::sync::lock(&self.settings).capture
-    }
-
-    pub(crate) fn trusted_ca_option(&self) -> Option<String> {
-        concord_common::sync::lock(&self.settings)
-            .trusted_ca
-            .clone()
-    }
 }
 
 #[tokio::test]
@@ -119,8 +109,12 @@ async fn aggregated_module_fetch_over_64_mib_emits_failed_keeps_old_file_and_cle
         None,
     );
     let service = Arc::new(MitmService::new(table, fetcher.clone(), ordered));
-    let pressure =
-        crate::oom::PressureArbiter::new(service.clone(), tasks.clone(), Default::default());
+    let pressure = Arc::new(crate::oom::PressureArbiter::new(
+        service.clone(),
+        tasks.clone(),
+        Default::default(),
+        false,
+    ));
     service
         .start(
             &home,
@@ -128,7 +122,11 @@ async fn aggregated_module_fetch_over_64_mib_emits_failed_keeps_old_file_and_cle
             tasks.clone(),
             &pressure,
             &Default::default(),
-            true,
+            HostSettings {
+                running: true,
+                capture: false,
+                trusted_ca: None,
+            },
         )
         .await;
 
@@ -162,10 +160,11 @@ async fn aggregated_module_fetch_over_64_mib_emits_failed_keeps_old_file_and_cle
             trust,
             Default::default(),
             tasks.clone(),
+            true,
         )
         .await
         .unwrap();
-    let post = service.commit_apply_locked(prepared, None);
+    let post = prepared.commit(None);
     service.finish_post_commit(post).await;
 
     let wait_idle = || async {
@@ -182,7 +181,7 @@ async fn aggregated_module_fetch_over_64_mib_emits_failed_keeps_old_file_and_cle
     assert_eq!(std::fs::read(&stored_path).unwrap(), b"kept-module-script");
 
     fetcher.0.store(true, Ordering::SeqCst);
-    service.fetch_module(None).unwrap();
+    service.fetch_module(None, None).unwrap();
     wait_idle().await;
     assert_eq!(store.stored(URL).as_deref(), Some(stored_name.as_str()));
     assert_eq!(std::fs::read(&stored_path).unwrap(), b"kept-module-script");

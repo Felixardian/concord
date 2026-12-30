@@ -40,6 +40,10 @@ glue, its class names and attaching core threads to the JVM are the host's. `bin
 Callbacks may run on any core thread; a `release` callback runs once the core lets go of its context. The doc comments
 on the exported functions are the contract.
 
+A host with a `mesh.tailscale` node, here and on HarmonyOS, reports a network change with `network.update`: with
+`interfaceChanged`, or naming the default network's interface (`defaultInterface`), the node opens its UDP sockets
+again. It also names that network's IPv4 router (`gateway`), which the node asks to map its port (NAT-PMP, PCP, UPnP).
+
 ## In-Process (HarmonyOS)
 
 `bins/ohos` builds the same kind of library for a VPN extension's process; the NAPI glue is the host's. Cargo names the
@@ -51,8 +55,8 @@ file `libconcord_ohos.so`, its soname is `libconcord.so`, and a host packages it
 | `concord_start()` | Build the core, once per process. Its own log lines go to hilog |
 | `concord_set_platform_host(host)` | Register the `ConcordOhosHost`, before listeners or TUN start; null clears it. With `protect` null the VPN itself must exclude the app's sockets (`blockedApplications`). With `protect` set the core calls it for every outbound socket and waits for the answer: it cannot interrupt the call, so a host that answers from its JS thread bounds its own wait and returns `false` past it. While no host is registered, and for a socket whose `protect` returns `false`, the core does not use the socket and the dial or listen fails |
 
-The core does not create the interface, change routes, bind to interfaces, look up the process behind a connection or
-load the Tailscale library here.
+The core does not create the interface, change routes, bind to interfaces or look up the process behind a connection
+here.
 
 ## In-Process (iOS)
 
@@ -61,11 +65,12 @@ functions above, those of its `listen` feature (In Another Process Of The App) a
 
 | Function | Purpose |
 |---|---|
-| `concord_start(options)` | Build the core, once per process. `ConcordIosOptions` sets the runtime's worker threads (2 by default) and the memory watchdog's limit and safety margin (44 MiB and 6 MiB by default, under the 50 MiB at which iOS kills the extension); a zero field or a null pointer keeps the default |
+| `concord_start(options)` | Build the core, once per process. `ConcordIosOptions` sets the runtime's worker threads (2 by default) and the memory watchdog's limit and safety margin (50 MiB, at which iOS kills the extension, and 6 MiB by default); a zero field or a null pointer keeps the default |
 | `concord_memory_pressure(level)` | Pass on the extension's memory pressure source, as `core.setPressure` takes it: 0 none, 2 warning, 3 critical |
 
 There is no `protect` callback: an extension's own sockets never enter its tunnel. The system resolver is the tunnel's
-while it is up, so the host sends the network's DNS servers with `network.update`. Lines that cannot reach a session's
+while it is up, so the host sends the network's DNS servers with `network.update`. As the device goes to sleep the host
+calls `network.closeIdle`, which closes the proxy connections nothing uses. Lines that cannot reach a session's
 `log.watch` go to unified logging.
 
 MITM and scripts run in the extension under the limits of the iOS host profile (`docs/usage.md`, MITM In An iOS Packet
@@ -129,7 +134,8 @@ applies a profile with `config.apply`, and opens listeners and TUN with `engine.
 each declares one policy (`latest`, `drop_oldest`, `resync`) and never blocks core work. A host that wants few wake-ups
 opens a stream with a long `maxBatchMs`. While the stream has credit, a `$/credit` with `n` 0 then has the core send at
 once what it holds, or the next event if it holds none, and a `connection.watch` sends by itself once its queue is half
-full. The `log` stream's lowest level is `debug`: release builds of `concord`, `libconcord.so` and `libconcord_ios.a` compile out `trace` records, Concord's and its dependencies'
+full. A full one first drops the connections that opened and closed unsent, whole and the first to end first, and counts
+them in `dropped`; it resyncs when there are none. The `log` stream's lowest level is `debug`: release builds of `concord`, `libconcord.so` and `libconcord_ios.a` compile out `trace` records, Concord's and its dependencies'
 (`tracing` and `log` with `release_max_level_debug`), and other builds send them as `debug`. A `log.watch` stops at
 the higher of its `level` and the profile's `log-level`, unless it sets `ignoreLogLevel`, as the controller's
 `/logs` does to match mihomo, whose subscribers get every entry. Engine state and the route
@@ -161,27 +167,26 @@ backed up, the refusal is dropped and the request times out on the host's side.
 
 ## Saved Apply
 
-Every `config.apply` names its `source`: `whole` (a file that is the whole config), `fallback` (the built-in empty config, with the `reason` the host had for it) or
-`replay`. A host that wrote the `whole` file itself gives its `sha256`, in lowercase hex: a core running elevated then
-takes only the bytes the host wrote, whatever another program of the same user puts in the file, and answers
-`conflict` with state `profile_changed`, the config in force staying. A core that does so says
-`features.checksProfileSha256` in its `core.hello` answer; an older one ignores the digest and applies the file.
-The first two carry, beside their own fields, the `selection`, `options`, `host` and `tailscaleInbound` of the
-apply; `replay` carries only `platform` and `legacy`, and any other field there, even an
-empty one, makes the request invalid. While a host drives the core, an apply that is accepted, or rejected and
-replaced by the fallback, is saved before it takes effect: `<home>/accepted.json` names a body under
-`<home>/accepted/` that holds the profile's file as the host gave it, the text of each module it loads by path and the
-local MITM resources those name, together with the `selection`, the `options` (not `mitmTrustedCa`), the
-`tailscaleInbound` table, the controller address and CORS, and every later `config.patch` and pick. The body keeps
-what the profile itself holds, proxy passwords, `authentication`, provider credentials and the tailnet auth key among
-it. The keys a host owns (`external-controller`, `secret`, `external-controller-cors`, `external-ui`,
-`external-ui-name`) are ignored in a profile and in what is saved of it, but the body keeps them, so a host takes them
-out of the file it writes. Nothing under `host` that grants access (`secret`, `hostCredential`) and no platform trust
-is written. A pick or patch that cannot be saved, or that would put one of the core's own listeners on a port
-`tailscaleInbound` opens, is refused and changes nothing. A fallback is saved with the patches made over it and
-replays with them. What is saved goes with the config in force: after `core.init` moves the core to another home, a
-patch or pick is checked against the running config and saved with it in the home it was saved in, until an apply or
-replay installs a config of the new home. `config.yaml` is neither written nor removed.
+Every `config.apply` names its `source`: `whole` (a file that is the whole config), `fallback` (the built-in empty
+config, with the `reason` the host had for it) or `replay`. A host that wrote the `whole` file itself gives its
+`sha256`, in lowercase hex: a core running elevated then takes only the bytes the host wrote, whatever another program
+of the same user puts in the file, and answers `conflict` with state `profile_changed`, the config in force staying. The
+first two carry, beside their own fields, the `selection`, `options`, `host`, `tailscaleInbound`, `selectionSeq` and
+`label` of the apply; `replay` carries only `platform` and `legacy`, and any other field there, even an empty one, makes
+the request invalid. While a host drives the core, an apply that is accepted, or rejected and replaced by the fallback,
+is saved before it takes effect: `<home>/accepted.json` names a body under `<home>/accepted/` that holds the profile's
+file as the host gave it, the text of each module it loads by path and the local MITM resources those name, together
+with the `selection`, the `options` (not `mitmTrustedCa`), the `tailscaleInbound` table, the `label`, the controller
+address and CORS, and every later `config.patch` and pick with its number. The body keeps what the profile itself holds,
+proxy passwords, `authentication`, provider credentials and the tailnet auth key among it. The keys a host owns
+(`external-controller`, `secret`, `external-controller-cors`, `external-ui`, `external-ui-name`) are ignored in a
+profile and in what is saved of it, but the body keeps them, so a host takes them out of the file it writes. Nothing
+under `host` that grants access (`secret`, `hostCredential`) and no platform trust is written. A pick or patch that
+cannot be saved, or that would put one of the core's own listeners on a port `tailscaleInbound` opens, is refused and
+changes nothing. A fallback is saved with the patches made over it and replays with them. What is saved goes with the
+config in force: after `core.init` moves the core to another home, a patch or pick is checked against the running config
+and saved with it in the home it was saved in, until an apply or replay installs a config of the new home. `config.yaml`
+is neither written nor removed.
 
 `replay` installs what was saved and writes nothing; `platform` holds what the host knows now and the saved state
 never carries (`secret`, `hostCredential`, `mitmTrustedCa`, and the controller address and CORS for `legacy`). The
@@ -199,12 +204,17 @@ given and `config.yaml` opens: then the working profile runs with the `selection
 saved apply that verifies runs whatever `legacy` holds. A host keeps the data it builds `legacy` from until it retires
 the old contract.
 
-The exit node is part of the config a host applies: under a host, `mesh.setExitNode` answers `unsupported` with
-capability `exit_node_live`.
+`label` is the host's own name for what the config is of, which the core only compares. The picks of a config go with it
+as `Picks`: the `label`, the whole `selection`, the number of the last pick (`seq`) and that of the last one in each
+group since the host's own (`changed`; a group that is there and not in `selection` was cleared). `config.general`, a
+`selected` change and, as `replaced`, the answer of `config.apply` carry them, and `accepted.json` holds the same
+fields, saved before a pick that was asked for is in force or answered, and after one the core drops itself, so a host
+may read them there whether a core runs or not. The numbers go on through every apply, a replay and a fallback, and
+start from `selectionSeq` where that is higher, so for one label a later pick always has a higher number. A replay keeps
+the label and the fallback has none. Concord 0.1.1 answers `accepted_damaged` for a header with these fields until the
+next apply.
 
-Under a host the result of an apply gives `digest`, the SHA-256 of the profile it saved, which is that of the file.
-It covers the profile's text only, not the apply's settings or the files the profile names, so a host that skips an
-apply on an equal digest also compares those.
+The exit node is part of the config a host applies: another one takes another apply.
 
 Concord makes no profile itself: a file with a top-level `compose` key, a recipe before, is rejected whoever names it.
 A host that makes one from a source, a script and a patch can use the `concord-compose` crate.
@@ -212,14 +222,15 @@ A host that makes one from a source, a script and a patch can use the `concord-c
 ## Memory Views
 
 `core.stats` without a view returns only `rss`, the resident bytes of the process hosting the core (the working set
-on Windows). It returns zero if the query fails. Extended views fall back to this shape outside an initialized
-engine lifetime. An absent field means unavailable, including a busy cache or an incomplete aggregate. Zero is a
-measurement. Samples across components can span an update.
+on Windows, the physical footprint on iOS). Zero there means the system gave no figure, and a warning says why, once per
+process. Extended views fall back to this shape outside an initialized engine lifetime. An absent field means
+unavailable, including a busy cache or an incomplete aggregate. Zero in any other field is a measurement. Samples across
+components can span an update.
 
 - `summary` and `detail` report the same component estimates. Use `rules.programEstimatedBytes` **or** its legacy
   subset `mainTableBytes`. The program estimate includes sub-rules, compiled operations and indexes, estimated
   name storage and currently allocated statistics arrays. The other estimates are `mitm.captureBytes.used`
-  (retained captures), `sharedIdleBytes` (idle shared buffers) and `tailscale.goBytes` (the loaded Go runtime).
+  (retained captures) and `sharedIdleBytes` (idle shared buffers).
   These values can include nonresident memory. The difference from RSS includes unmeasured core allocations.
 - Only `detail` includes `process`. Linux and Android report anonymous, file and shared RSS from the same status
   read. Android reports the allocator's approximate in-use bytes. macOS reports physical footprint and malloc
@@ -263,11 +274,18 @@ that lets a dashboard in keeps its own copy in step:
    `seq` to drop stale events, but do not adopt the fallback's general settings or selections over the host's own.
 2. Apply every later `stateChanged` in order, whatever its `origin`: a `selected` sets or clears one pick, a
    `general` carries every general setting as it stands after the change, in the shape `config.general` answers
-   and under step 1's `fellBack` rule, an `applied` means a `config.apply` replaced the picks with its `selection`.
+   and under step 1's `fellBack` rule, an `applied` means a `config.apply` replaced the picks with its `selection`, but for
+   those step 4 keeps.
    Changes the host made itself come back too, with `origin: host`. A fallback group that drops a pick because its
    node died sends `selected` with an empty `proxy` and `origin: core`, once, as mihomo forgets such a pick.
 3. On `Resync`, start again from step 1.
 4. Build the next `config.apply` (`selection`) and `config.patch` from that copy; otherwise they undo the dashboard.
+   Give a `label` with the config and, as `selectionSeq`, the number up to which the copy has the picks of that label,
+   read together with the `selection`: a group with a higher number in a config of the same label, until the new one is
+   in force, stays as it was left. Another label takes the `selection` whole.
+5. Keep that number for each label beside the copy. From any `Picks`, take the groups whose number in `changed` is
+   higher into the copy of its `label`, then move the number on to `seq`. The order the `Picks` arrive in does not
+   matter, and a lost one is made up by the next.
 
 The latest change wins by `seq`, not by clock. `proxy.select` and `config.patch` answer with the `seq` of the change
 they made (or the last one when they made none), so a host that shows its own change at once can ignore an older
@@ -295,6 +313,9 @@ payloads and fallbacks, and those of a file or HTTP provider's content appear on
 before them on every change, and leave with the provider. A host reads the list again on a proxy provider's
 `updated`.
 
+A profile may give a proxy provider and a rule provider one name. The event's `kind` and the `type` in `provider.list`
+tell them apart, and `provider.get`, `provider.update` and `provider.sideLoad` take that `type`.
+
 A host that handled `providerLoaded` and `geoUpdate` moves to this one event: on `updated` or `unchanged` of a
 provider it reads the provider again (its `updatedAt` and subscription numbers change on every fetch, not only the
 first); a geo database's `updating` and outcome replace `geoUpdate`'s `updating` and `skipped`/`error`. The two old
@@ -305,12 +326,9 @@ events are gone, so the host change lands in the same commit as the core it embe
 | Variable | When | Effect |
 |---|---|---|
 | `CONCORD_PRODUCT_NAME` | Build | The name end users see: the generated MITM CA's subject and organisation (`<name> CA XXXXXXXX`) and the Android TUN device. Default `Concord`. Read with `option_env!`, so changing it rebuilds |
-| `CONCORD_TSNET_REQUIRED` | Build | `1` fails the build when the Tailscale library (`crates/tsnet/go`) cannot be built, and outside Android pins the core to the library built. `cargo xtask dist` asks for the same with `CONCORD_DIST_RELEASE` |
-| `GO`, `CC_<target>` | Build | The go command, and the C compiler cgo uses where it is not fixed by the platform (`commands.md`) |
-| `CONCORD_DIST_RELEASE` | Build | Set by `cargo xtask dist` alone. Present, it makes the build a release one that requires the library, as `CONCORD_TSNET_REQUIRED=1` does, and its value is the `Info.plist` path (empty: none); the two public variables are then not read |
-| `MACOSX_DEPLOYMENT_TARGET` | macOS build | The oldest macOS the core, its C dependencies and the Tailscale library declare. `cargo xtask dist` sets `13.0`, the oldest macOS the pinned Go supports, when it is unset or empty and keeps a host's value |
+| `CONCORD_DIST_RELEASE` | Build | Set by `cargo xtask dist` alone. Present, its value is the `Info.plist` path (empty: none), and `CONCORD_MACOS_INFO_PLIST` is not read |
+| `MACOSX_DEPLOYMENT_TARGET` | macOS build | The oldest macOS the core and its C dependencies declare. `cargo xtask dist` sets `13.0` when it is unset or empty and keeps a host's value |
 | `CONCORD_MACOS_INFO_PLIST` | macOS build | The absolute path of an `Info.plist` linked into the desktop executable (empty: none): a non-root core sees other processes' sockets on macOS 27 only under a dotted `CFBundleIdentifier` |
-| `CONCORD_TSNET_SHA256` | Build | Pins the Tailscale library to this SHA-256. A required build sets it itself, to nothing on Android; another build takes the host's, and refuses an empty one. A core started with privileges loads the library into that process, so it is pinned: the core checks the bytes and loads them from an anonymous memfd on Linux, elsewhere from a directory it creates for itself (0700, or on Windows a protected DACL for SYSTEM, Administrators and the owner) and clears at the next start. That directory goes in the temporary directory (for the SYSTEM account a Windows Helper runs the core as, `C:\Windows\SystemTemp` whatever the environment says), except in a core running as root for another user (setuid root, FlClash's TUN mode on macOS), whose `TMPDIR` its caller chose: there it goes in root's own temporary directory (on macOS under `/var/folders`), the library does not load unless that directory and every one above it belong to root and nobody else may write them, and only the library beside the executable (on macOS also in `../Frameworks`) is a candidate, not `CONCORD_TSNET_LIB` or the bare name. Those can still be the caller's on macOS, through a writable bundle or a link to the core, so a candidate must be a regular file and a mismatch there does not report the hash found. A library that does not match fails every tailscale dial; no other candidate is tried. Unset, the library loads unchecked |
 | `CONCORD_DEBUG` | Run | Any value also writes errors to standard error |
 | `CONCORD_HOME_OWNER_SID` | Run (Windows) | Interactive user SID (`S-1-5-21-...` or Entra ID `S-1-12-1-...`, never a service or well-known privileged SID) of the host user when an elevated Windows service starts the core. With it set, `HomeDir::validate_root` accepts only a real directory owned by that SID (or owned by `BUILTIN\Administrators` with an explicit Allow ACE naming that SID with directory write and no matching Deny ACE) and refuses foreign-owned files for in-place modification |
 | `DISABLE_NFTABLES` | Run (Linux) | `1`, `t`, `T`, `TRUE`, `true` or `True`, as mihomo reads it: `tun.auto-redirect` installs its rules with iptables even where nftables is available |
@@ -322,10 +340,9 @@ events are gone, so the host change lands in the same commit as the core it embe
 
 An executable that links `c++_static` on Android also needs `-C link-arg=-lc++abi`.
 
-`crates/tsnet/build.rs` passes the same `-march` to cgo when it builds for Linux amd64. A C compiler given no `-march`
-takes its distribution's default, which was x86-64-v3 for the v0.1.0+3 Linux x86_64 core: that core dies of `SIGILL`
-before `main` on a CPU without AVX. The release workflow's x86_64 GNU row starts the core and preloads the Tailscale
-library under qemu on such a CPU.
+A C compiler given no `-march` takes its distribution's default, which was x86-64-v3 for the v0.1.0+3 Linux x86_64
+core: that core dies of `SIGILL` before `main` on a CPU without AVX. The release workflow's x86_64 GNU row starts the
+core under qemu on such a CPU.
 
 A release build defines `NDEBUG` for the C dependencies, as BoringSSL, AWS-LC and quickjs-ng do in their own release
 builds. Nothing does it for the host: AWS-LC (`aws-lc-sys`'s default cc build) and quickjs (`rquickjs-sys`) never
@@ -338,5 +355,5 @@ process's first random request, including the first TLS connection. This setting
 BoringSSL is separate. The DRBG is still seeded by the operating system and uses hardware randomness for
 personalization when available. Without it, the extra input also comes from the OS, so upstream's two independent
 entropy sources are no longer guaranteed. This is an entropy-source policy choice, not a FIPS configuration. With
-the collector on, TLS-based protocols took about 53 ms to start; with it off, about 16 ms (Go: 34 ms).
-Recheck that the setting still takes effect when `aws-lc-sys` is upgraded.
+the collector on, TLS-based protocols took about 53 ms to start; with it off, about 16 ms. Recheck that
+the setting still takes effect when `aws-lc-sys` is upgraded.

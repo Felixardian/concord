@@ -4,8 +4,10 @@ mod delays;
 mod dialing;
 mod etag;
 mod groups;
+mod idle;
 mod providers;
 mod public_suffix;
+mod retest;
 mod selection_alg;
 mod smart;
 mod smart_clock;
@@ -24,9 +26,9 @@ use std::time::Duration;
 use async_trait::async_trait;
 use concord_common::sync::lock;
 use concord_common::{
-    Address, BoxStream, CoreEvent, DialCx, DialEnv, EventSink, FlowMeta, HostResolver, InboundInfo,
-    InboundKind, Initiator, IpVersion, LookupIps, Network, Outbound, OutboundInfo, OutboundKind,
-    PacketSession, ResourcePhase, SockOpts, SocketFactory,
+    Address, BoxStream, CoreEvent, DialCx, DialEnv, EventSink, Excerpt, FlowMeta, HostResolver,
+    InboundInfo, InboundKind, Initiator, IpVersion, LookupIps, Network, Outbound, OutboundInfo,
+    OutboundKind, PacketSession, ResourcePhase, SockOpts, SocketFactory,
 };
 use concord_config::proxy::{Capabilities, ProxyDef, ProxyParse, parse_proxy};
 use concord_config::{LoadOptions, Profile, load_str};
@@ -37,9 +39,34 @@ use serde_json::{Map, Value};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 use crate::{
-    BuildFailure, Built, Builtin, GroupDeps, NodeFactory, Outbounds, Resolved, Route, RouteMoved,
-    SelectionStore, TestDefaults, Touch,
+    BuildFailure, Built, Builtin, GroupDeps, NodeFactory, Outbounds, ProviderError, ProxyProvider,
+    Resolved, Route, RouteMoved, SelectError, SelectionStore, Staged, TestDefaults, Touch,
 };
+
+impl Outbounds {
+    pub async fn select(&self, group: &str, proxy: &str) -> Result<bool, SelectError> {
+        let staged = self.stage_selection(group, proxy)?;
+        self.probe_selection(&staged).await;
+        Ok(self.settle_selection(staged))
+    }
+
+    pub fn stage_selection(&self, group: &str, proxy: &str) -> Result<Staged, SelectError> {
+        Ok(self.publish_selection(self.prepare_selection(group, proxy)?))
+    }
+}
+
+impl ProxyProvider {
+    pub async fn definition(
+        &self,
+        name: &str,
+    ) -> Result<Option<Map<String, Value>>, ProviderError> {
+        let snapshot = self.nodes();
+        let Some(index) = snapshot.winner(name) else {
+            return Ok(None);
+        };
+        self.definition_at(snapshot, index).await.map(Some)
+    }
+}
 
 pub struct Behavior {
     pub delay: Mutex<Duration>,
@@ -50,6 +77,7 @@ pub struct Behavior {
     pub requests: AtomicUsize,
     pub last_request: Mutex<String>,
     pub dialer: Mutex<Option<String>>,
+    pub on_reset: Mutex<Option<Box<dyn Fn() + Send>>>,
 }
 
 impl Default for Behavior {
@@ -63,6 +91,7 @@ impl Default for Behavior {
             requests: AtomicUsize::new(0),
             last_request: Mutex::new(String::new()),
             dialer: Mutex::new(None),
+            on_reset: Mutex::new(None),
         }
     }
 }
@@ -112,6 +141,12 @@ impl FakeNode {
 impl Outbound for FakeNode {
     fn info(&self) -> &OutboundInfo {
         &self.info
+    }
+
+    fn reset_sessions(&self) {
+        if let Some(hook) = lock(&self.behavior.on_reset).as_ref() {
+            hook();
+        }
     }
 
     fn link_changed(&self) {
@@ -652,6 +687,7 @@ impl Rig {
             extra_builtins: mesh.collect(),
             tasks,
             etag_support: profile.general.etag_support,
+            memory: keep.map_or_else(Arc::default, |rig| rig.out.shared.memory.clone()),
         };
         let out = Outbounds::build(&mut profile.clone(), deps)?;
         Ok(Rig {
@@ -664,6 +700,49 @@ impl Rig {
             defaults,
             _dir: dir,
         })
+    }
+
+    /// The names as the members of these outbounds carry them, which is how a dial names them.
+    pub fn dialed(&self, names: &[impl AsRef<str>]) -> Vec<Arc<str>> {
+        let own = |name: &str| Some(self.out.node(name)?.name().clone());
+        let names = names.iter().map(AsRef::as_ref);
+        names
+            .map(|name| own(name).unwrap_or_else(|| Arc::from(name)))
+            .collect()
+    }
+
+    /// A failure of a flow to `host`, or of one without a site.
+    pub fn smart_failed(
+        &self,
+        chain: &[Arc<str>],
+        host: Option<&str>,
+        err: &io::Error,
+        elapsed: Duration,
+        corroborated: bool,
+    ) {
+        let traffic = host.map_or(
+            crate::Traffic {
+                network: Network::Tcp,
+                site: None,
+            },
+            |host| self.traffic(host),
+        );
+        let failure = crate::DialFailure {
+            err,
+            elapsed,
+            cut: crate::Cut::No,
+            corroborated,
+        };
+        self.out.smart_dial_failed(
+            self.out.network_epoch(),
+            &self.dialed(chain),
+            traffic,
+            &failure,
+        );
+    }
+
+    pub fn traffic(&self, host: &str) -> crate::Traffic {
+        self.out.smart_traffic(&Rig::flow(host), None)
     }
 
     pub fn flow(host: &str) -> FlowMeta {
@@ -686,7 +765,15 @@ impl Rig {
     }
 
     pub fn leaf_at(&self, name: &str, host: &str) -> String {
-        match self.out.resolve(name, &Rig::flow(host), None, Touch::Yes) {
+        self.leaf_touching(name, host, Touch::Yes)
+    }
+
+    pub fn peek(&self, name: &str, host: &str) -> String {
+        self.leaf_touching(name, host, Touch::Peek)
+    }
+
+    fn leaf_touching(&self, name: &str, host: &str, touch: Touch) -> String {
+        match self.out.resolve(name, &Rig::flow(host), None, touch) {
             Resolved::Route(route) | Resolved::Rematch(route) => route.leaf.info().name.to_string(),
             Resolved::Pass => "<pass>".into(),
             Resolved::PassRule => "<pass-rule>".into(),

@@ -5,7 +5,7 @@ use std::time::Duration;
 
 use concord_common::addr::unmap;
 use concord_common::cidr::{IpCidr, IpCidrSet};
-use concord_platform::{KEEP_ALIVE_IDLE, KEEP_ALIVE_INTERVAL};
+use concord_platform::{KEEP_ALIVE_IDLE, KEEP_ALIVE_INTERVAL, keep_alive_or};
 
 #[derive(Clone, Debug)]
 pub struct ListenSpec {
@@ -126,28 +126,6 @@ impl Authenticated {
     }
 }
 
-#[derive(Clone, Copy)]
-pub(crate) enum AuthMode<'a> {
-    Open,
-    Required(&'a Authenticator),
-}
-
-impl<'a> AuthMode<'a> {
-    pub(crate) fn authenticate(self, credentials: Option<(&[u8], &[u8])>) -> Option<Authenticated> {
-        let user_of = |raw: &[u8]| crate::ctx::user_of(&String::from_utf8_lossy(raw));
-        match self {
-            Self::Open => Some(Authenticated::Unverified(
-                credentials.and_then(|(u, _)| user_of(u)),
-            )),
-            Self::Required(auth) => {
-                let (user, pass) = credentials?;
-                auth.verify(user, pass)
-                    .then(|| Authenticated::VerifiedUser(user_of(user)))
-            }
-        }
-    }
-}
-
 /// What a proxy handshake asks of the logins it checks a client against.
 pub(crate) trait Asks: Copy {
     /// Whether a client has to log in at all.
@@ -157,7 +135,7 @@ pub(crate) trait Asks: Copy {
 
 impl Asks for CredentialPolicy<'_> {
     fn requires(self) -> bool {
-        matches!(self.mode, AuthMode::Required(_))
+        self.auth.is_some()
     }
 
     fn authenticate(self, credentials: Option<(&[u8], &[u8])>) -> Option<Authenticated> {
@@ -168,7 +146,7 @@ impl Asks for CredentialPolicy<'_> {
 /// Authentication policy shared by HTTP and SOCKS inbounds.
 #[derive(Clone, Copy)]
 pub(crate) struct CredentialPolicy<'a> {
-    mode: AuthMode<'a>,
+    auth: Option<&'a Authenticator>,
     host: Option<&'a HostCredential>,
 }
 
@@ -177,19 +155,23 @@ impl<'a> CredentialPolicy<'a> {
         auth: Option<&'a Authenticator>,
         host: Option<&'a HostCredential>,
     ) -> Self {
-        Self {
-            mode: auth.map_or(AuthMode::Open, AuthMode::Required),
-            host,
-        }
+        Self { auth, host }
     }
 
     pub(crate) fn authenticate(self, credentials: Option<(&[u8], &[u8])>) -> Option<Authenticated> {
-        match self.host {
-            Some(host) if credentials.is_some_and(|(u, p)| host.matches(u, p)) => {
-                Some(Authenticated::Host)
-            }
-            _ => self.mode.authenticate(credentials),
+        if let Some(host) = self.host
+            && credentials.is_some_and(|(user, pass)| host.matches(user, pass))
+        {
+            return Some(Authenticated::Host);
         }
+        let user_of = |raw: &[u8]| crate::ctx::user_of(&String::from_utf8_lossy(raw));
+        let Some(auth) = self.auth else {
+            let user = credentials.and_then(|(user, _)| user_of(user));
+            return Some(Authenticated::Unverified(user));
+        };
+        let (user, pass) = credentials?;
+        auth.verify(user, pass)
+            .then(|| Authenticated::VerifiedUser(user_of(user)))
     }
 }
 
@@ -215,14 +197,6 @@ pub(crate) struct Keepalive {
     pub(crate) interval: Duration,
 }
 
-fn keepalive_secs(secs: u32, default: Duration) -> Duration {
-    if secs == 0 {
-        default
-    } else {
-        Duration::from_secs(u64::from(secs))
-    }
-}
-
 impl Policy {
     pub(crate) fn from_spec(spec: &ListenSpec) -> Self {
         Policy {
@@ -236,8 +210,8 @@ impl Policy {
             allowed: cidr_set(&spec.lan_allowed_ips),
             disallowed: cidr_set(&spec.lan_disallowed_ips),
             keepalive: spec.tcp_keepalive.then(|| Keepalive {
-                idle: keepalive_secs(spec.keepalive_idle_secs, KEEP_ALIVE_IDLE),
-                interval: keepalive_secs(spec.keepalive_interval_secs, KEEP_ALIVE_INTERVAL),
+                idle: keep_alive_or(spec.keepalive_idle_secs, KEEP_ALIVE_IDLE),
+                interval: keep_alive_or(spec.keepalive_interval_secs, KEEP_ALIVE_INTERVAL),
             }),
         }
     }

@@ -2,7 +2,7 @@ use std::sync::Arc;
 
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
-use concord_config::proxy::MasqueOpts;
+use concord_config::proxy::{MasqueNetwork, MasqueOpts};
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName, UnixTime};
 use rustls::{DigitallySignedStruct, SignatureScheme};
@@ -114,7 +114,7 @@ pub(super) fn config(
     params.not_before = time::OffsetDateTime::from((ctx.clock)());
     params.not_after = params.not_before + time::Duration::days(1);
     let cert = params.self_signed(&key).map_err(|e| invalid(&e))?;
-    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+    let provider = concord_tls::provider();
     let mut config = rustls::ClientConfig::builder_with_provider(provider.clone())
         .with_protocol_versions(&[&rustls::version::TLS13, &rustls::version::TLS12])
         .map_err(|e| invalid(&e))?
@@ -126,7 +126,7 @@ pub(super) fn config(
         }))
         .with_client_auth_cert(vec![cert.der().clone()], private)
         .map_err(|e| invalid(&e))?;
-    config.alpn_protocols = vec![if opts.network == "h2" {
+    config.alpn_protocols = vec![if opts.network == MasqueNetwork::H2 {
         b"h2".to_vec()
     } else {
         b"h3".to_vec()

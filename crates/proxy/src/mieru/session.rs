@@ -40,13 +40,12 @@ const BURST: usize = 128;
 
 pub(crate) enum OutAction {
     First { data: Vec<u8>, separate_open: bool },
-    Data(Vec<u8>),
+    Data(Bytes),
 }
 
 /// Role-specific framing and transport hooks for the shared mieru UDP ARQ session.
 pub(crate) trait SessionRole: Send {
     const KINDS: &'static Kinds;
-    const DEFER_DATA: bool;
     const REPLY_OPEN_ON_IN: bool;
 
     fn die(&self) -> &CancellationToken;
@@ -63,7 +62,6 @@ pub(crate) trait SessionRole: Send {
 
 impl SessionRole for Arc<PacketUnderlay> {
     const KINDS: &'static Kinds = &meta::CLIENT;
-    const DEFER_DATA: bool = true;
     const REPLY_OPEN_ON_IN: bool = false;
 
     fn die(&self) -> &CancellationToken {
@@ -509,7 +507,7 @@ impl<R: SessionRole> Session<R> {
     }
 
     fn defer_data(&self) -> bool {
-        R::DEFER_DATA
+        !R::REPLY_OPEN_ON_IN
             && !self.established
             && self
                 .send_queue
@@ -774,7 +772,7 @@ impl<R: SessionRole> Session<R> {
             }
             if !segment.payload.is_empty() {
                 self.ready
-                    .push_back(Event::Data(Bytes::from(segment.payload)));
+                    .push_back(Event::Data(Bytes::from(segment.payload).into()));
             }
         }
         self.advance_peer_close(seq, before)

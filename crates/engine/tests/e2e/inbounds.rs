@@ -192,6 +192,44 @@ async fn a_listener_routes_by_its_proxy_and_by_its_name() {
     rig.engine.shutdown().await;
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_client_from_before_a_listener_changed_its_route_opens_no_more_flows_by_the_old_one() {
+    let (first, second) = (http_tiny_origin().await, http_tiny_origin().await);
+    let (upstream, seen) = upstream_socks().await;
+    let get = |to: SocketAddr| {
+        format!("GET http://{to}/ HTTP/1.1\r\nHost: {to}\r\nProxy-Connection: keep-alive\r\n\r\n")
+    };
+    for (old, new) in [
+        ("proxy: up", "proxy: DIRECT"),
+        ("rule: by-up", "rule: by-none"),
+    ] {
+        let side = port_to_bind_later();
+        let profile = |route: &str| {
+            format!(
+                "proxies:\n  - {{name: up, type: socks5, server: 127.0.0.1, port: {upstream}}}\nlisteners:\n  - {{name: side, type: http, listen: 127.0.0.1, port: {side}, {route}}}\nsub-rules:\n  by-up:\n    - MATCH,up\n  by-none:\n    - MATCH,DIRECT\nrules:\n  - MATCH,DIRECT\n"
+            )
+        };
+        lock(&seen).clear();
+        let rig = Rig::new();
+        rig.apply(&profile(old)).await.unwrap();
+        rig.engine.start_listeners().await;
+        let mut client = TcpStream::connect((Ipv4Addr::LOCALHOST, side))
+            .await
+            .unwrap();
+        client.write_all(get(first).as_bytes()).await.unwrap();
+        read_http_head_and_body(&mut client).await;
+        assert_eq!(*lock(&seen), [first.to_string()]);
+
+        rig.apply(&profile(new)).await.unwrap();
+        let _ = client.write_all(get(second).as_bytes()).await;
+        let mut rest = Vec::new();
+        let ended = timeout(Duration::from_secs(2), client.read_to_end(&mut rest)).await;
+        assert_eq!(*lock(&seen), [first.to_string()], "{old} still routes");
+        assert!(ended.is_ok() && rest.is_empty(), "{old} is still served");
+        rig.engine.shutdown().await;
+    }
+}
+
 const UUID: &str = "b831381d-6324-4d53-ad4f-8cda48b30811";
 const VLESS_X25519_PRIVATE: &str = "dwdtCnMYpX08FsFyUbJmRd9ML4frwJkqsXf7pR25LCo";
 const VLESS_X25519_PUBLIC: &str = "hSDwCYkwp1R0i33ctD73Wg2_Og0mOBr066SpjqqbTmo";
@@ -415,6 +453,99 @@ async fn protocol_listeners_serve_concord_clients_over_tcp_and_udp() {
         )
         .await
         .unwrap_or_else(|_| panic!("{listener}: timed out"));
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_client_of_each_protocol_outlives_a_reload_and_ends_once_its_listener_changes() {
+    let (tcp, udp) = (tcp_echo().await, udp_echo().await);
+    let mut covered = std::collections::HashSet::new();
+    let port = port_to_bind_later();
+    let shadowquic = (
+        format!(
+            "{{name: in, type: shadowquic, listen: 127.0.0.1, port: {port}, users: [{{username: u, password: p}}], alpn: [h3], jls-upstream: {{addr: '127.0.0.1:1', sni: sq.test}}}}"
+        ),
+        format!(
+            "{{name: out, type: shadowquic, server: 127.0.0.1, port: {port}, username: u, password: p, sni: sq.test, alpn: [h3], udp: true}}"
+        ),
+        None,
+    );
+    for (listener, client, _) in protocol_cases(port).into_iter().chain([shadowquic]) {
+        let kind = listener.split(',').nth(1).unwrap().to_owned();
+        let over_udp = ["network: [udp]", "transport: UDP"].map(|udp| listener.contains(udp));
+        if covered.insert((kind, over_udp)) {
+            let case = ends_with_its_listener(&listener, &client, tcp, udp);
+            let limit = Duration::from_secs(30);
+            timeout(limit, case)
+                .await
+                .unwrap_or_else(|_| panic!("{listener}: timed out"));
+        }
+    }
+}
+
+async fn ends_with_its_listener(listener: &str, client: &str, tcp: SocketAddr, udp: SocketAddr) {
+    let (server, dialer) = (Rig::new(), Rig::new());
+    let served = |listener: &str| format!("listeners:\n  - {listener}\nrules:\n  - MATCH,DIRECT\n");
+    server.apply(&served(listener)).await.unwrap();
+    server.engine.start_listeners().await;
+    dialer
+        .apply(&format!("proxies:\n  - {client}\nrules:\n  - MATCH,out\n"))
+        .await
+        .unwrap();
+    dialer.engine.start_listeners().await;
+    let mut stream = socks_connect(dialer.mixed, tcp).await.unwrap();
+    round_trip(&mut stream).await;
+    let session = associate(dialer.mixed).await;
+    assert!(session.echoes(udp).await, "{listener}: no UDP echo");
+
+    server.apply(&served(listener)).await.unwrap();
+    round_trip(&mut stream).await;
+    assert!(session.echoes(udp).await, "{listener}: a reload cut it off");
+
+    let changed = listener.replacen("name: in,", "name: in, proxy: DIRECT,", 1);
+    server.apply(&served(&changed)).await.unwrap();
+    // An idle client over UDP hears that its session is gone only as it sends.
+    let _ = stream.write_all(b"ping").await;
+    let ended = timeout(PATIENCE, stream.read(&mut [0])).await;
+    assert!(matches!(ended, Ok(Ok(0) | Err(_))), "{listener}: {ended:?}");
+    // Shadowsocks' own UDP stays in the NAT until it idles out.
+    let plain_udp = listener.contains("type: shadowsocks");
+    let left = || {
+        let records = server.engine.connections();
+        let left = records.iter().filter(|record| {
+            &*record.meta.inbound.name == "in"
+                && !(plain_udp && record.meta.network == concord_common::Network::Udp)
+        });
+        left.count()
+    };
+    assert!(eventually(|| left() == 0).await, "{listener}: flows remain");
+    dialer.engine.shutdown().await;
+    server.engine.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_client_outlives_a_stop_until_the_users_it_came_in_by_change() {
+    const USERS: &str = "authentication: ['u:p']\nrules:\n  - MATCH,DIRECT\n";
+    let echo = tcp_echo().await;
+    for stopped_as_they_change in [false, true] {
+        let rig = Rig::new();
+        rig.apply("rules:\n  - MATCH,DIRECT\n").await.unwrap();
+        rig.engine.start_listeners().await;
+        let mut client = socks_connect(rig.mixed, echo).await.unwrap();
+        rig.engine.stop_listeners().await;
+        round_trip(&mut client).await;
+        rig.engine.start_listeners().await;
+        round_trip(&mut client).await;
+        if stopped_as_they_change {
+            rig.engine.stop_listeners().await;
+        }
+        rig.apply(USERS).await.unwrap();
+        if stopped_as_they_change {
+            rig.engine.start_listeners().await;
+        }
+        let ended = timeout(PATIENCE, client.read(&mut [0])).await;
+        assert!(matches!(ended, Ok(Ok(0) | Err(_))), "{ended:?}");
+        rig.engine.shutdown().await;
     }
 }
 

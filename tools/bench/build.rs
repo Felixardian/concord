@@ -1,5 +1,5 @@
 //! Embeds a corpus of modules, so `mitm-modules` runs from a harness copied to another machine,
-//! with the remote files each module reads as its `.expect.json` lists them: the private corpus
+//! with the remote files each module reads as its `.expect.json` lists them: the corpus
 //! `CONCORD_MODULE_CORPUS` names at build time, or the config crate's samples without one.
 
 use std::error::Error;

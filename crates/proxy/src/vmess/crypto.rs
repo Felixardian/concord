@@ -7,12 +7,13 @@ use concord_common::stream_buffer::{BufferRequirements, StreamBuffer};
 use md5::{Digest as _, Md5};
 use rand::RngExt;
 use shake::{ExtendableOutput, Shake128, Shake128Reader, XofReader};
+use tokio::io::ReadBuf;
 
 use super::cfb::{CfbDecryptor, CfbEncryptor};
 use super::header::Request;
 #[cfg(test)]
 pub(crate) use super::one_shot::one_shot_seal;
-use crate::util::invalid_data;
+use crate::util::{invalid_data, open_into, seal_append};
 
 pub(crate) const VERSION: u8 = 1;
 pub(crate) const CHUNK: usize = 15_000;
@@ -335,6 +336,7 @@ impl BodyEncoder {
                 } else {
                     0
                 },
+            ..BufferRequirements::default()
         })
     }
 
@@ -404,18 +406,12 @@ impl BodyEncoder {
         if self.security == Security::Legacy {
             out.extend_from_slice(&fnv1a(payload).to_be_bytes());
         }
-        let payload_start = out.len();
-        out.extend_from_slice(payload);
         if let Some(data) = self.data.as_mut() {
             let nonce = data.next_nonce();
-            let region = out
-                .get_mut(payload_start..)
-                .ok_or_else(|| invalid_data("buffer"))?;
-            let tag = data
-                .key
-                .seal_in_place_separate_tag(nonce, Aad::empty(), region)
+            seal_append(&data.key, nonce, &[], payload, out)
                 .map_err(|_| invalid_data("seal failed"))?;
-            out.extend_from_slice(tag.as_ref());
+        } else {
+            out.extend_from_slice(payload);
         }
         let sealed = out.len() - body_start;
         let pad_at = out.len();
@@ -510,6 +506,28 @@ impl BodyDecoder {
             .checked_sub(padding)
             .ok_or_else(|| invalid_data("bad length chunk"))?;
         Ok(Frame { sealed, padding })
+    }
+
+    /// Returns `false`, with no nonce used, for a frame that [`open`](Self::open) has to take.
+    pub(crate) fn open_to(&mut self, sealed: &[u8], out: &mut ReadBuf<'_>) -> io::Result<bool> {
+        let len = sealed.len().saturating_sub(OVERHEAD);
+        let Some(data) = self.data.as_mut() else {
+            return Ok(false);
+        };
+        if len == 0 || len > out.remaining() {
+            return Ok(false);
+        }
+        let nonce = data.next_nonce();
+        open_into(
+            &data.key,
+            nonce,
+            &[],
+            sealed,
+            out.initialize_unfilled_to(len),
+        )
+        .map_err(|_| invalid_data("vmess chunk authentication failed"))?;
+        out.advance(len);
+        Ok(true)
     }
 
     /// Decrypts the sealed part of a frame in place.

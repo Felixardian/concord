@@ -36,6 +36,25 @@ pub async fn in_test_process(name: &str, body: impl std::future::Future<Output =
     );
 }
 
+/// A payload that shows when its memory is let go: the receiver closes with it.
+pub struct Watched {
+    data: Vec<u8>,
+    _held: tokio::sync::oneshot::Sender<()>,
+}
+
+impl Watched {
+    pub fn new(data: Vec<u8>) -> (Self, tokio::sync::oneshot::Receiver<()>) {
+        let (held, released) = tokio::sync::oneshot::channel();
+        (Self { data, _held: held }, released)
+    }
+}
+
+impl AsRef<[u8]> for Watched {
+    fn as_ref(&self) -> &[u8] {
+        &self.data
+    }
+}
+
 /// Drives blocking joins without polling the tested future past the last completed join.
 /// Run on an otherwise idle test runtime with one blocking worker.
 pub async fn finish_blocking_steps(

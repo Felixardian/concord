@@ -175,7 +175,7 @@ impl<S: Stream> AsyncWrite for GunStream<S> {
     fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         let this = self.get_mut();
         ready!(this.poll_pending(cx))?;
-        Pin::new(&mut this.io).poll_flush(cx)
+        this.write.out.poll_flush(&mut this.io, cx)
     }
 
     fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
@@ -196,6 +196,7 @@ impl<S: Stream> GunStream<S> {
 
 impl<S: Stream> Stream for GunStream<S> {
     concord_common::stream_policy!(io;
+        forward: write_closed;
         own: into_split, write_requirements, poll_write_buffer;
         default: read_requirements, poll_read_buffer, tcp, peer_addr, needs_handshake, direct, into_tcp);
 
@@ -391,7 +392,7 @@ impl WriteLayer for GunWrite {
         ready!(self.poll_drain_pending(io, cx, |io, cx, buf| {
             stream_buffer::poll_write_buffer(io, cx, buf)
         }))?;
-        Pin::new(io).poll_flush(cx)
+        self.out.poll_flush(io, cx)
     }
 
     fn poll_shutdown<W: AsyncWrite + Unpin + ?Sized>(
@@ -703,6 +704,7 @@ mod tests {
             write.poll_flush(&mut io, &mut cx),
             Poll::Ready(Ok(()))
         ));
+        assert_eq!(write.out.capacity(), 0);
 
         let mut want = Vec::new();
         encode_message(&mut want, b"FIRST-LONG");
@@ -855,5 +857,24 @@ mod tests {
         encode_message(&mut want, b"FIRST-LONG");
         encode_message(&mut want, b"HI");
         assert_eq!(wire, want);
+    }
+
+    #[test]
+    fn a_flushed_gun_stream_holds_no_message() {
+        let mut cx = Context::from_waker(std::task::Waker::noop());
+        let mut sender = GunStream {
+            io: GateStream(crate::outgoing::GateWriter::new(6)),
+            read: Read::header(),
+            write: GunWrite::new(),
+        };
+        let first = Pin::new(&mut sender).poll_write(&mut cx, b"FIRST-LONG");
+        assert!(matches!(first, Poll::Ready(Ok(10))), "got {first:?}");
+        assert!(Pin::new(&mut sender).poll_flush(&mut cx).is_pending());
+        sender.io.0.budget = usize::MAX;
+        assert!(Pin::new(&mut sender).poll_flush(&mut cx).is_ready());
+        assert_eq!(sender.write.out.capacity(), 0);
+        let mut want = Vec::new();
+        encode_message(&mut want, b"FIRST-LONG");
+        assert_eq!(sender.io.0.written, want);
     }
 }

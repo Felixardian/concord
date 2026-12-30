@@ -196,19 +196,25 @@ fn read(
 }
 
 pub fn encode(count: u64, payload: &MrsPayload) -> Vec<u8> {
+    match payload {
+        MrsPayload::Domain(set) => encode_domains(count, set),
+        MrsPayload::IpCidr(set) => encode_as(MrsBehavior::IpCidr, count, |raw| {
+            cidr_set::write_bin(set, raw);
+        }),
+    }
+}
+
+pub(crate) fn encode_domains(count: u64, set: &DomainSet) -> Vec<u8> {
+    encode_as(MrsBehavior::Domain, count, |raw| set.write_bin(raw))
+}
+
+fn encode_as(behavior: MrsBehavior, count: u64, write: impl FnOnce(&mut Vec<u8>)) -> Vec<u8> {
     let mut raw = Vec::new();
     raw.extend_from_slice(&MAGIC);
-    let behavior = match payload {
-        MrsPayload::Domain(_) => MrsBehavior::Domain,
-        MrsPayload::IpCidr(_) => MrsBehavior::IpCidr,
-    };
     raw.push(behavior.byte());
     raw.extend_from_slice(&(count as i64).to_be_bytes());
     raw.extend_from_slice(&0i64.to_be_bytes());
-    match payload {
-        MrsPayload::Domain(set) => set.write_bin(&mut raw),
-        MrsPayload::IpCidr(set) => cidr_set::write_bin(set, &mut raw),
-    }
+    write(&mut raw);
     compress_to_vec(raw.as_slice(), CompressionLevel::Fastest)
 }
 

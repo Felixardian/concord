@@ -16,8 +16,17 @@ const INBOX_LIMIT: usize = 512;
 
 type Key = (SocketAddr, SocketAddr);
 
+/// What other queues handed to one queue since it last took it.
+#[derive(Default)]
+pub(crate) struct Handoffs {
+    pub packets: VecDeque<Vec<u8>>,
+    /// A packet found the inbox full. If it was a SYN, its reservation has no connection to
+    /// release it.
+    pub refused: bool,
+}
+
 struct Inbox {
-    packets: Mutex<VecDeque<Vec<u8>>>,
+    handoffs: Mutex<Handoffs>,
     waker: AtomicWaker,
 }
 
@@ -106,7 +115,7 @@ impl Queues {
             }),
             inboxes: (0..count)
                 .map(|_| Inbox {
-                    packets: Mutex::new(VecDeque::new()),
+                    handoffs: Mutex::default(),
                     waker: AtomicWaker::new(),
                 })
                 .collect(),
@@ -154,11 +163,12 @@ impl Queues {
             return false;
         };
         {
-            let mut packets = lock(&inbox.packets);
-            if packets.len() >= INBOX_LIMIT {
+            let mut handoffs = lock(&inbox.handoffs);
+            if handoffs.packets.len() >= INBOX_LIMIT {
+                handoffs.refused = true;
                 return false;
             }
-            packets.push_back(packet.to_vec());
+            handoffs.packets.push_back(packet.to_vec());
         }
         inbox.waker.wake();
         true
@@ -170,10 +180,10 @@ impl Queues {
         }
     }
 
-    pub fn take(&self, me: usize) -> VecDeque<Vec<u8>> {
+    pub fn take(&self, me: usize) -> Handoffs {
         self.inboxes
             .get(me)
-            .map(|inbox| std::mem::take(&mut *lock(&inbox.packets)))
+            .map(|inbox| std::mem::take(&mut *lock(&inbox.handoffs)))
             .unwrap_or_default()
     }
 
@@ -200,7 +210,7 @@ mod tests {
         assert_eq!(queues.claim(key, 1), 1);
         assert_eq!(queues.claim(key, 0), 1);
         assert!(queues.forward(1, b"segment"));
-        assert_eq!(queues.take(1), [b"segment".to_vec()]);
+        assert_eq!(queues.take(1).packets, [b"segment".to_vec()]);
         queues.retain(0, |_| false);
         assert_eq!(queues.owner(&key), Some(1));
         queues.retain(1, |_| false);
@@ -262,7 +272,7 @@ mod tests {
         queues.release_unopened(&key, 0);
         assert_eq!(queues.owner(&key), Some(1));
         assert!(queues.forward(1, b"retried SYN"));
-        assert_eq!(queues.take(1), [b"retried SYN".to_vec()]);
+        assert_eq!(queues.take(1).packets, [b"retried SYN".to_vec()]);
         drop(replacement);
         assert_eq!(queues.owner(&key), None);
     }

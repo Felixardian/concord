@@ -1,65 +1,17 @@
 use std::collections::HashMap;
 use std::path::Path;
 
+use concord_common::http_text::canonical_header;
+pub use concord_proto::types::{MitmDataType as DataType, MitmUrlAction as UrlAction};
 use http::StatusCode;
 use http::header::{HeaderMap, HeaderName, HeaderValue};
 
 use super::heads::HeadConditionsDef;
 use super::issue::LineError;
 use super::pattern::{check_multiline, check_pattern};
-use super::text::{Field, canonical_header, decode_base64, quote, remainder, split_fields, texts};
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum UrlAction {
-    Header,
-    Redirect302,
-    Redirect307,
-    Reject,
-    Reject200,
-    RejectImg,
-    RejectDict,
-    RejectArray,
-}
-
-impl UrlAction {
-    fn named(text: &str) -> Option<UrlAction> {
-        Some(match text {
-            "header" => UrlAction::Header,
-            "302" => UrlAction::Redirect302,
-            "307" => UrlAction::Redirect307,
-            "reject" => UrlAction::Reject,
-            "reject-200" => UrlAction::Reject200,
-            "reject-img" | "reject-tinygif" => UrlAction::RejectImg,
-            "reject-dict" => UrlAction::RejectDict,
-            "reject-array" => UrlAction::RejectArray,
-            _ => return None,
-        })
-    }
-
-    pub fn name(self) -> &'static str {
-        match self {
-            UrlAction::Header => "header",
-            UrlAction::Redirect302 => "302",
-            UrlAction::Redirect307 => "307",
-            UrlAction::Reject => "reject",
-            UrlAction::Reject200 => "reject-200",
-            UrlAction::RejectImg => "reject-img",
-            UrlAction::RejectDict => "reject-dict",
-            UrlAction::RejectArray => "reject-array",
-        }
-    }
-
-    pub fn rejects(self) -> bool {
-        matches!(
-            self,
-            UrlAction::Reject
-                | UrlAction::Reject200
-                | UrlAction::RejectImg
-                | UrlAction::RejectDict
-                | UrlAction::RejectArray
-        )
-    }
-}
+use super::text::{
+    Field, decode_base64, key_value, quote, remainder, split_fields, texts, unquote,
+};
 
 /// A `url-rewrite` line; its patterns are regexes that compile.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -117,26 +69,6 @@ pub enum MapLocalBody {
     TinyGif,
     Base64(Vec<u8>),
     File { base64: bool },
-}
-
-/// How a `map-local` line names where its body comes from.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum DataType {
-    Text,
-    TinyGif,
-    Base64,
-    File,
-}
-
-impl DataType {
-    pub fn name(self) -> &'static str {
-        match self {
-            DataType::Text => "text",
-            DataType::TinyGif => "tiny-gif",
-            DataType::Base64 => "base64",
-            DataType::File => "file",
-        }
-    }
 }
 
 impl MapLocalBody {
@@ -257,8 +189,17 @@ pub(crate) fn rewritable_header(name: &str) -> Result<HeaderName, LineError> {
             "{name} frames the message and cannot be rewritten"
         )));
     }
-    HeaderName::from_bytes(name.as_bytes())
-        .map_err(|_| LineError::invalid(format!("invalid header name {}", quote(&name))))
+    header_name(&name)
+}
+
+pub(crate) fn header_name(text: &str) -> Result<HeaderName, LineError> {
+    HeaderName::from_bytes(text.as_bytes())
+        .map_err(|_| LineError::invalid(format!("invalid header name {}", quote(text))))
+}
+
+pub(crate) fn header_value(text: &str) -> Result<HeaderValue, LineError> {
+    HeaderValue::from_str(text)
+        .map_err(|_| LineError::invalid(format!("invalid header value {}", quote(text))))
 }
 
 /// 1xx ends no exchange.
@@ -308,11 +249,7 @@ pub fn parse_header_rewrite(line: &str) -> Result<HeaderRewriteDef, LineError> {
     };
     let name = rewritable_header(&name_field.text)?;
     let args = rest.get(1..).unwrap_or_default();
-    let value = || {
-        let text = remainder(line, name_field);
-        HeaderValue::from_str(&text)
-            .map_err(|_| LineError::invalid(format!("invalid header value {}", quote(&text))))
-    };
+    let value = || header_value(&remainder(line, name_field));
     let edit = match action_text.as_str() {
         "header-add" => HeaderEditDef::Add(name, value()?),
         "header-replace" => HeaderEditDef::Replace(name, value()?),
@@ -358,7 +295,7 @@ pub fn parse_body_rewrite(line: &str) -> Result<BodyRewriteDef, LineError> {
         {
             expression = after;
         }
-        let expression = unwrap_quotes(expression.trim());
+        let expression = unquote(expression.trim());
         if pattern.is_empty() || expression.is_empty() {
             return Err(LineError::syntax("expected a pattern and a jq expression"));
         }
@@ -436,15 +373,6 @@ fn leading_field(text: &str) -> Option<(String, &str)> {
     None
 }
 
-fn unwrap_quotes(text: &str) -> &str {
-    for mark in ['\'', '"'] {
-        if text.len() >= 2 && text.starts_with(mark) && text.ends_with(mark) {
-            return text.get(1..text.len() - 1).unwrap_or_default();
-        }
-    }
-    text
-}
-
 pub(crate) fn mime_by_extension(name: &str) -> Option<&'static str> {
     let ext = Path::new(name).extension()?.to_str()?.to_ascii_lowercase();
     Some(match ext.as_str() {
@@ -479,10 +407,8 @@ pub fn parse_map_local(line: &str, request: bool) -> Result<MapLocalDef, LineErr
     }
     let mut params = HashMap::new();
     for field in args {
-        let (key, value) = field.text.split_once('=').ok_or_else(|| {
-            LineError::syntax(format!("expected key=value, got {}", quote(&field.text)))
-        })?;
-        params.insert(key.to_ascii_lowercase(), value.to_string());
+        let (key, value) = key_value(&field.text)?;
+        params.insert(key, value.to_string());
     }
     let get = |key: &str| params.get(key).map(String::as_str).unwrap_or_default();
     let data = get("data");
@@ -548,13 +474,7 @@ fn parse_map_local_header(text: &str, header: &mut HeaderMap) -> Result<(), Line
         let (name, value) = line
             .split_once(':')
             .ok_or_else(|| LineError::syntax(format!("header {} has no value", quote(line))))?;
-        let name = HeaderName::from_bytes(name.trim().as_bytes()).map_err(|_| {
-            LineError::invalid(format!("invalid header name {}", quote(name.trim())))
-        })?;
-        let value = HeaderValue::from_str(value.trim()).map_err(|_| {
-            LineError::invalid(format!("invalid header value {}", quote(value.trim())))
-        })?;
-        header.append(name, value);
+        header.append(header_name(name.trim())?, header_value(value.trim())?);
     }
     Ok(())
 }

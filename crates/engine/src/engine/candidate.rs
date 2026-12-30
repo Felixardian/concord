@@ -17,7 +17,6 @@ pub(super) struct Candidate {
     pub(super) limits: concord_mitm::Limits,
     pub(super) save: Option<apply::ToSave>,
     pub(super) fallback: Option<Fallback>,
-    pub(super) digest: Option<String>,
 }
 
 /// The built-in default standing in for a profile.
@@ -69,24 +68,23 @@ impl Engine {
                 mut profile,
                 limits,
                 save,
-                digest,
             }) => {
                 set_over(base.patch, &mut profile);
-                Ok((limits, profile, (save, digest)))
+                Ok((limits, profile, save))
             }
             Err(err) => Err(err),
         };
         self.ensure_bootstrap(home).await?;
-        let loaded = loaded.and_then(|(limits, profile, read)| {
+        let loaded = loaded.and_then(|(limits, profile, save)| {
             let external_ui = match base.standalone {
                 true => apply::external_ui::check(home, &profile.general)?,
                 false => None,
             };
             let peers = (ports.ports(&profile)?, ports.ignored(&profile));
-            Ok((limits, profile, read, external_ui, peers))
+            Ok((limits, profile, save, external_ui, peers))
         });
         let err = match loaded {
-            Ok((limits, profile, (save, digest), external_ui, (peer_ports, ignored))) => {
+            Ok((limits, profile, save, external_ui, (peer_ports, ignored))) => {
                 match self.build_over(home, base, profile).await {
                     Ok(mut built) => {
                         built.applied.external_ui = external_ui;
@@ -97,7 +95,6 @@ impl Engine {
                             limits,
                             save,
                             fallback: None,
-                            digest,
                         });
                     }
                     Err(err) => err,
@@ -154,7 +151,6 @@ impl Engine {
             limits: concord_mitm::Limits::defaults(),
             save: None,
             fallback: Some(Fallback { reason, rejected }),
-            digest: None,
         })
     }
 }

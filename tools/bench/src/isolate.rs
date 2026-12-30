@@ -5,6 +5,7 @@ use std::collections::BTreeMap;
 use std::ffi::OsStr;
 use std::net::IpAddr;
 use std::path::Path;
+use std::process::Stdio;
 
 use serde::Serialize;
 
@@ -328,6 +329,20 @@ pub fn spawn(
     #[cfg(not(windows))]
     let _ = placement;
     Ok(child)
+}
+
+/// As `spawn`, reading nothing and writing both outputs to `log`.
+pub fn spawn_logged(
+    command: &mut tokio::process::Command,
+    log: &Path,
+    placement: &Placement,
+) -> std::io::Result<tokio::process::Child> {
+    let log = std::fs::File::create(log)?;
+    command
+        .stdin(Stdio::null())
+        .stdout(log.try_clone()?)
+        .stderr(log);
+    spawn(command, placement)
 }
 
 pub fn command(program: &Path, placement: &Placement) -> tokio::process::Command {

@@ -14,7 +14,7 @@ use shadowsocks::relay::socks5::Address as SsAddress;
 use shadowsocks::relay::tcprelay::crypto_io::{
     CryptoRead, CryptoReadHalf, CryptoStream, CryptoWrite, CryptoWriteHalf, StreamType,
 };
-use shadowsocks::relay::tcprelay::proxy_stream::ProxyClientWriteHalf;
+use shadowsocks::relay::tcprelay::proxy_stream::{ProxyClientWriteHalf, ProxyServerStream};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
 use super::chunk::Tail;
@@ -97,22 +97,17 @@ pub(crate) fn client_context(kind: CipherKind) -> SharedContext {
 }
 
 /// The shadowsocks stream cipher alone, without the target-address header.
-pub(crate) struct CryptoIo<S> {
+pub(crate) type CryptoIo<S> = Framed<Headless<S>>;
+
+pub(crate) struct Headless<S> {
     inner: CryptoStream<S>,
     context: SharedContext,
-    tail: Tail,
-    requirements: BufferRequirements,
 }
 
-impl<S: AsyncRead + AsyncWrite + Unpin> CryptoIo<S> {
+impl<S> CryptoIo<S> {
     fn with_type(stream: S, stream_type: StreamType, key: &SsKey, context: SharedContext) -> Self {
-        let requirements = buffer_requirements(key.kind);
-        CryptoIo {
-            inner: CryptoStream::from_stream(&context, stream, stream_type, key.kind, key.key()),
-            context,
-            tail: Tail::new(requirements.mtu),
-            requirements,
-        }
+        let inner = CryptoStream::from_stream(&context, stream, stream_type, key.kind, key.key());
+        Self::from_inner(Headless { inner, context }, key.kind)
     }
 
     pub(crate) fn new(stream: S, key: &SsKey, context: SharedContext) -> Self {
@@ -125,7 +120,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> CryptoIo<S> {
     }
 }
 
-impl<S: AsyncRead + AsyncWrite + Unpin> AsyncRead for CryptoIo<S> {
+impl<S: AsyncRead + AsyncWrite + Unpin> AsyncRead for Headless<S> {
     fn poll_read(
         self: Pin<&mut Self>,
         cx: &mut Context<'_>,
@@ -138,58 +133,61 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncRead for CryptoIo<S> {
     }
 }
 
-impl<S: AsyncRead + AsyncWrite + Unpin> AsyncWrite for CryptoIo<S> {
+impl<S: AsyncRead + AsyncWrite + Unpin> AsyncWrite for Headless<S> {
     fn poll_write(
-        self: Pin<&mut Self>,
+        mut self: Pin<&mut Self>,
         cx: &mut Context<'_>,
         data: &[u8],
     ) -> Poll<io::Result<usize>> {
-        let this = self.get_mut();
-        this.tail
-            .poll_write(cx, &mut CryptoSink(&mut this.inner), data)
+        Pin::new(&mut self.inner)
+            .poll_write_encrypted(cx, data)
+            .map_err(Into::into)
     }
 
-    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        let this = self.get_mut();
-        this.tail.poll_flush(cx, &mut CryptoSink(&mut this.inner))
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        self.inner.poll_flush(cx).map_err(Into::into)
     }
 
-    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        let this = self.get_mut();
-        this.tail
-            .poll_shutdown(cx, &mut CryptoSink(&mut this.inner))
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        self.inner.poll_shutdown(cx).map_err(Into::into)
     }
 }
 
-impl<S: Stream> Stream for CryptoIo<S> {
-    concord_common::stream_policy!(
-        own: into_split, write_requirements, peer_addr;
-        default: read_requirements, poll_read_buffer, poll_write_buffer, tcp,
-            needs_handshake, direct, into_tcp);
-
-    fn write_requirements(&self) -> BufferRequirements {
-        self.requirements
-            .compose_writer(self.inner.get_ref().write_requirements())
+impl<S: Stream> SealedStream for Headless<S> {
+    type Transport = S;
+    fn transport_ref(&self) -> &S {
+        self.inner.get_ref()
     }
-
-    fn peer_addr(&self) -> Option<SocketAddr> {
-        self.inner.get_ref().peer_addr()
+    fn transport_mut(&mut self) -> &mut S {
+        self.inner.get_mut()
     }
-
-    fn into_split(self: Box<Self>) -> (BoxRead, BoxWrite) {
-        let CryptoIo {
-            inner,
-            context,
+    fn can_encrypt_in_place(&self) -> bool {
+        self.inner.can_encrypt_in_place()
+    }
+    fn encrypt_in_place(&mut self, packet: &mut [u8]) -> bool {
+        self.inner.encrypt_in_place(packet)
+    }
+    fn transport_write_closed(&self) -> bool {
+        self.inner.get_ref().write_closed()
+    }
+    fn split(framed: Box<Framed<Self>>) -> (BoxRead, BoxWrite) {
+        let Framed {
+            inner: Headless { inner, context },
             tail,
+            owned_write,
             ..
-        } = *self;
+        } = *framed;
         let (read, write) = inner.into_split(|stream| Box::new(stream).into_split());
         (
             Box::new(CryptoIoRead {
                 inner: read,
                 context,
             }),
-            Box::new(CryptoIoWrite { inner: write, tail }),
+            Box::new(SplitWrite {
+                inner: HeadlessWrite(write),
+                tail,
+                owned_write,
+            }),
         )
     }
 }
@@ -212,38 +210,9 @@ impl AsyncRead for CryptoIoRead {
     }
 }
 
-struct CryptoIoWrite {
-    inner: CryptoWriteHalf<BoxWrite>,
-    tail: Tail,
-}
+struct HeadlessWrite(CryptoWriteHalf<BoxWrite>);
 
-impl AsyncWrite for CryptoIoWrite {
-    fn poll_write(
-        self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-        data: &[u8],
-    ) -> Poll<io::Result<usize>> {
-        let this = self.get_mut();
-        this.tail
-            .poll_write(cx, &mut CryptoHalfSink(&mut this.inner), data)
-    }
-
-    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        let this = self.get_mut();
-        this.tail
-            .poll_flush(cx, &mut CryptoHalfSink(&mut this.inner))
-    }
-
-    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        let this = self.get_mut();
-        this.tail
-            .poll_shutdown(cx, &mut CryptoHalfSink(&mut this.inner))
-    }
-}
-
-struct CryptoHalfSink<'a>(&'a mut CryptoWriteHalf<BoxWrite>);
-
-impl AsyncWrite for CryptoHalfSink<'_> {
+impl AsyncWrite for HeadlessWrite {
     fn poll_write(
         mut self: Pin<&mut Self>,
         cx: &mut Context<'_>,
@@ -261,35 +230,86 @@ impl AsyncWrite for CryptoHalfSink<'_> {
     }
 }
 
-struct CryptoSink<'a, S>(&'a mut CryptoStream<S>);
+pub(crate) trait SealedStream: AsyncRead + AsyncWrite + Unpin + Send + 'static {
+    type Transport: Stream;
 
-impl<S: AsyncRead + AsyncWrite + Unpin> AsyncWrite for CryptoSink<'_, S> {
-    fn poll_write(
-        mut self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-        data: &[u8],
-    ) -> Poll<io::Result<usize>> {
-        Pin::new(&mut *self.0)
-            .poll_write_encrypted(cx, data)
-            .map_err(Into::into)
+    fn transport_ref(&self) -> &Self::Transport;
+    fn transport_mut(&mut self) -> &mut Self::Transport;
+    fn can_encrypt_in_place(&self) -> bool;
+    fn encrypt_in_place(&mut self, packet: &mut [u8]) -> bool;
+    fn transport_write_closed(&self) -> bool {
+        false
     }
+    fn split(framed: Box<Framed<Self>>) -> (BoxRead, BoxWrite)
+    where
+        Self: Sized;
+}
 
-    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        self.0.poll_flush(cx).map_err(Into::into)
+impl<S: Stream> SealedStream for ProxyClientStream<S> {
+    type Transport = S;
+    fn transport_ref(&self) -> &S {
+        self.get_ref()
     }
-
-    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        self.0.poll_shutdown(cx).map_err(Into::into)
+    fn transport_mut(&mut self) -> &mut S {
+        self.get_mut()
+    }
+    fn can_encrypt_in_place(&self) -> bool {
+        ProxyClientStream::can_encrypt_in_place(self)
+    }
+    fn encrypt_in_place(&mut self, packet: &mut [u8]) -> bool {
+        ProxyClientStream::encrypt_in_place(self, packet)
+    }
+    fn split(framed: Box<Framed<Self>>) -> (BoxRead, BoxWrite) {
+        let Framed {
+            inner,
+            tail,
+            owned_write,
+            ..
+        } = *framed;
+        let (read, write) = inner.into_split(|stream| Box::new(stream).into_split());
+        (
+            Box::new(read),
+            Box::new(SplitWrite {
+                inner: write,
+                tail,
+                owned_write,
+            }),
+        )
     }
 }
 
-/// A shadowsocks client stream: the target address leaves with the first write.
-pub(crate) struct ClientStream<S> {
-    inner: ProxyClientStream<S>,
+impl<S: Stream> SealedStream for ProxyServerStream<S> {
+    type Transport = S;
+    fn transport_ref(&self) -> &S {
+        self.get_ref()
+    }
+    fn transport_mut(&mut self) -> &mut S {
+        self.get_mut()
+    }
+    fn can_encrypt_in_place(&self) -> bool {
+        ProxyServerStream::can_encrypt_in_place(self)
+    }
+    fn encrypt_in_place(&mut self, packet: &mut [u8]) -> bool {
+        ProxyServerStream::encrypt_in_place(self, packet)
+    }
+    fn split(framed: Box<Framed<Self>>) -> (BoxRead, BoxWrite) {
+        let (read, write) = tokio::io::split(*framed);
+        (Box::new(read), Box::new(write))
+    }
+}
+
+pub(crate) struct Framed<I> {
+    inner: I,
     tail: Tail,
     requirements: BufferRequirements,
     owned_write: OwnedDrain,
 }
+
+/// A shadowsocks client stream: the target address leaves with the first write.
+pub(crate) type ClientStream<S> = Framed<ProxyClientStream<S>>;
+
+#[cfg(feature = "server")]
+pub(crate) type ServerStream<S> = Framed<ProxyServerStream<S>>;
 
 /// The `MAX_PACKET_SIZE` of the crate's AEAD and AEAD-2022 writers, which cut each write
 /// to chunks of at most this much; `shadowsocks` does not export it.
@@ -313,25 +333,15 @@ fn buffer_requirements(kind: CipherKind) -> BufferRequirements {
         mtu,
         front: 2 + tag,
         rear: tag,
+        ..BufferRequirements::default()
     }
 }
 
-impl<S: AsyncRead + AsyncWrite + Unpin> ClientStream<S> {
-    pub(crate) fn new(stream: S, context: SharedContext, key: &SsKey, target: &Address) -> Self {
-        let requirements = buffer_requirements(key.kind);
-        let target = match target {
-            Address::Socket(addr) => SsAddress::SocketAddress(*addr),
-            Address::Domain(host, port) => SsAddress::DomainNameAddress(host.to_string(), *port),
-        };
-        ClientStream {
-            inner: ProxyClientStream::from_stream_with_key(
-                context,
-                stream,
-                key.kind,
-                key.key(),
-                key.identity_keys(),
-                target,
-            ),
+impl<I> Framed<I> {
+    pub(crate) fn from_inner(inner: I, kind: CipherKind) -> Self {
+        let requirements = buffer_requirements(kind);
+        Framed {
+            inner,
             tail: Tail::new(requirements.mtu),
             requirements,
             owned_write: OwnedDrain::default(),
@@ -339,7 +349,27 @@ impl<S: AsyncRead + AsyncWrite + Unpin> ClientStream<S> {
     }
 }
 
-impl<S: AsyncRead + AsyncWrite + Unpin> AsyncRead for ClientStream<S> {
+impl<S: AsyncRead + AsyncWrite + Unpin> ClientStream<S> {
+    pub(crate) fn new(stream: S, context: SharedContext, key: &SsKey, target: &Address) -> Self {
+        let target = match target {
+            Address::Socket(addr) => SsAddress::SocketAddress(*addr),
+            Address::Domain(host, port) => SsAddress::DomainNameAddress(host.to_string(), *port),
+        };
+        Self::from_inner(
+            ProxyClientStream::from_stream_with_key(
+                context,
+                stream,
+                key.kind,
+                key.key(),
+                key.identity_keys(),
+                target,
+            ),
+            key.kind,
+        )
+    }
+}
+
+impl<I: AsyncRead + Unpin> AsyncRead for Framed<I> {
     fn poll_read(
         self: Pin<&mut Self>,
         cx: &mut Context<'_>,
@@ -349,15 +379,15 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncRead for ClientStream<S> {
     }
 }
 
-impl<S: Stream> ClientStream<S> {
+impl<I: SealedStream> Framed<I> {
     fn poll_drain_owned(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        let inner = self.inner.get_mut();
+        let inner = self.inner.transport_mut();
         self.owned_write
             .poll_drain(|buffer| inner.poll_write_buffer(cx, buffer))
     }
 }
 
-impl<S: Stream> AsyncWrite for ClientStream<S> {
+impl<I: SealedStream> AsyncWrite for Framed<I> {
     fn poll_write(
         self: Pin<&mut Self>,
         cx: &mut Context<'_>,
@@ -381,14 +411,14 @@ impl<S: Stream> AsyncWrite for ClientStream<S> {
     }
 }
 
-impl<S: Stream> Stream for ClientStream<S> {
+impl<I: SealedStream> Stream for Framed<I> {
     concord_common::stream_policy!(
-        own: into_split, write_requirements, poll_write_buffer, peer_addr;
+        own: into_split, write_requirements, poll_write_buffer, peer_addr, write_closed;
         default: read_requirements, poll_read_buffer, tcp, needs_handshake, direct, into_tcp);
 
     fn write_requirements(&self) -> BufferRequirements {
         self.requirements
-            .compose_writer(self.inner.get_ref().write_requirements())
+            .compose_writer(self.inner.transport_ref().write_requirements())
     }
 
     fn poll_write_buffer(
@@ -401,7 +431,7 @@ impl<S: Stream> Stream for ClientStream<S> {
         let requirements = self.write_requirements();
         if self.inner.can_encrypt_in_place()
             && length > 0
-            && length <= self.requirements.mtu
+            && (self.requirements.mtu == 0 || length <= self.requirements.mtu)
             && buffer.headroom() >= requirements.front
             && buffer.tailroom() >= requirements.rear
             && ready!(self.tail.poll_forward(cx, &mut self.inner, length))?
@@ -422,43 +452,49 @@ impl<S: Stream> Stream for ClientStream<S> {
     }
 
     fn peer_addr(&self) -> Option<SocketAddr> {
-        self.inner.get_ref().peer_addr()
+        self.inner.transport_ref().peer_addr()
+    }
+
+    fn write_closed(&self) -> bool {
+        self.inner.transport_write_closed()
     }
 
     fn into_split(self: Box<Self>) -> (BoxRead, BoxWrite) {
-        let ClientStream {
-            inner,
-            tail,
-            owned_write,
-            ..
-        } = *self;
-        let (read, write) = inner.into_split(|stream| Box::new(stream).into_split());
-        (
-            Box::new(read),
-            Box::new(ClientWrite {
-                inner: write,
-                tail,
-                owned_write,
-            }),
-        )
+        I::split(self)
     }
 }
 
-struct ClientWrite {
-    inner: ProxyClientWriteHalf<BoxWrite>,
+trait SealedWrite: AsyncWrite + Unpin {
+    fn transport_mut(&mut self) -> &mut BoxWrite;
+}
+
+impl SealedWrite for ProxyClientWriteHalf<BoxWrite> {
+    fn transport_mut(&mut self) -> &mut BoxWrite {
+        self.get_mut()
+    }
+}
+
+impl SealedWrite for HeadlessWrite {
+    fn transport_mut(&mut self) -> &mut BoxWrite {
+        self.0.get_mut()
+    }
+}
+
+struct SplitWrite<W> {
+    inner: W,
     tail: Tail,
     owned_write: OwnedDrain,
 }
 
-impl ClientWrite {
+impl<W: SealedWrite> SplitWrite<W> {
     fn poll_drain_owned(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        let inner = self.inner.get_mut();
+        let inner = self.inner.transport_mut();
         self.owned_write
             .poll_drain(|buffer| stream_buffer::poll_write_buffer(inner, cx, buffer))
     }
 }
 
-impl AsyncWrite for ClientWrite {
+impl<W: SealedWrite> AsyncWrite for SplitWrite<W> {
     fn poll_write(
         self: Pin<&mut Self>,
         cx: &mut Context<'_>,
@@ -481,6 +517,10 @@ impl AsyncWrite for ClientWrite {
         this.tail.poll_shutdown(cx, &mut this.inner)
     }
 }
+
+#[cfg(test)]
+#[path = "crypto_open_tests.rs"]
+mod open_tests;
 
 #[cfg(test)]
 #[path = "crypto_owned_tests.rs"]

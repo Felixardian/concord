@@ -13,7 +13,7 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
 use crate::addr_codec::SOCKS;
 use crate::ctx::{BuildCtx, BuildError};
-use crate::dgram::{Encoder, Opener, ReadHeader, UdpRelay, Watch};
+use crate::dgram::{Encoder, Opener, Prefix, ReadHeader, UdpRelay, Unframe, Watch};
 use crate::link::simple_link;
 use crate::node::Link;
 
@@ -169,13 +169,21 @@ impl Encoder for Socks5Udp {
         3 + crate::addr_codec::MAX_ADDR_LEN
     }
 
+    fn headroom_to(&self, dst: &Address) -> usize {
+        3 + SOCKS.len(dst)
+    }
+
     fn encode(&self, pkt: &mut PacketBuf, dst: &Address) -> io::Result<()> {
         write_udp_header(dst, pkt.prepend(3 + SOCKS.len(dst)))?;
         Ok(())
     }
 
-    fn prefix(&self, dst: &Address, head: &mut [u8]) -> Option<io::Result<usize>> {
-        Some(write_udp_header(dst, head))
+    fn prefix(&self) -> Option<Prefix> {
+        Some(write_udp_header)
+    }
+
+    fn unframe(&self) -> Option<Unframe<Self>> {
+        Some(|codec, pkt| codec.open(pkt).map(drop))
     }
 }
 
@@ -246,6 +254,24 @@ mod tests {
     use crate::testing::{outbound, send_round, test_env};
     use concord_common::PacketSessionExt as _;
     use concord_common::{RecvBatch, recv_packet};
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_datagram_the_socket_refuses_is_framed_again_in_place() {
+        crate::dgram::assert_sealed_anew_in_place(Socks5Udp, 0).await;
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn shadowsocks_datagrams_through_a_socks5_node_keep_their_order_in_one_buffer() {
+        use shadowsocks::crypto::CipherKind;
+
+        let shadowsocks = [(); 2].map(|()| {
+            let clock = Arc::new(std::time::SystemTime::now);
+            crate::ss::udp::SsUdp::new(CipherKind::AES_128_GCM, &[7; 16], &[], clock).unwrap()
+        });
+        crate::dgram::assert_two_layers_keep_order(shadowsocks, [Socks5Udp, Socks5Udp]);
+    }
 
     async fn fake_server(mut io: tokio::io::DuplexStream, expect_auth: bool) -> Vec<u8> {
         let mut head = [0u8; 2];
@@ -721,7 +747,7 @@ mod tests {
             let mut whole = PacketBuf::from_slice(b"payload");
             Socks5Udp.encode(&mut whole, &dst).unwrap();
             let mut head = [0xff; 64];
-            let len = Socks5Udp.prefix(&dst, &mut head).unwrap().unwrap();
+            let len = Socks5Udp.prefix().unwrap()(&dst, &mut head).unwrap();
             assert_eq!([&head[..len], b"payload"].concat(), whole.as_slice());
         }
     }

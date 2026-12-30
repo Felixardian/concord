@@ -2,14 +2,14 @@
 //! `[task_local]`, which a snippet also writes outside any section.
 
 use http::header::CONTENT_TYPE;
-use http::{HeaderMap, HeaderName, HeaderValue, StatusCode};
+use http::{HeaderMap, StatusCode};
 
 use super::IgnoreReason;
-use super::loon::{Out, unreadable};
+use super::loon::{Out, refused, unreadable};
 use super::rule::Refusal;
-use super::source::unquote;
+use crate::mitm::rules::{header_name, header_value};
 use crate::mitm::script::EVENT_NETWORK_CHANGED;
-use crate::mitm::text::quote;
+use crate::mitm::text::{quote, unquote};
 use crate::mitm::{
     BodyActionDef, BodyRewriteDef, HeadConditionsDef, HeaderEditDef, HeaderRewriteDef,
     MapLocalBody, MapLocalDef, ScriptBodyMode, ScriptDef, ScriptKind, UrlAction, UrlRewriteDef,
@@ -156,21 +156,17 @@ pub(super) fn rewrite(line: &str) -> Result<Out, Refusal> {
     if let Some((_, script_kind, body)) = SCRIPTS.iter().find(|(name, ..)| *name == kind) {
         return rule.script(rest, *script_kind, *body);
     }
+    let action = match kind.as_str() {
+        "header" | "reject-tinygif" => None,
+        name => UrlAction::named(name),
+    };
     match kind.as_str() {
-        "reject" | "reject-200" | "reject-img" | "reject-dict" | "reject-array"
-            if rest.is_empty() =>
+        _ if let Some(action) = action
+            && (!action.rejects() || rest.is_empty()) =>
         {
-            Ok(rule.url(head, String::new(), reject(&kind)))
-        }
-        "302" | "307" if rest.is_empty() || rest.contains(char::is_whitespace) => {
-            Err(unreadable(format!("{kind} takes one target")))
-        }
-        "302" | "307" => {
-            let action = if kind == "302" {
-                UrlAction::Redirect302
-            } else {
-                UrlAction::Redirect307
-            };
+            if !action.rejects() && (rest.is_empty() || rest.contains(char::is_whitespace)) {
+                return Err(unreadable(format!("{kind} takes one target")));
+            }
             Ok(rule.url(head, rest.to_string(), action))
         }
         "request-header" | "response-header" => {
@@ -192,16 +188,6 @@ pub(super) fn rewrite(line: &str) -> Result<Out, Refusal> {
         }
         "echo-response" => rule.echo(rest),
         _ => Err(unreadable(format!("unknown rewrite type {kind}"))),
-    }
-}
-
-fn reject(kind: &str) -> UrlAction {
-    match kind {
-        "reject-200" => UrlAction::Reject200,
-        "reject-img" => UrlAction::RejectImg,
-        "reject-dict" => UrlAction::RejectDict,
-        "reject-array" => UrlAction::RejectArray,
-        _ => UrlAction::Reject,
     }
 }
 
@@ -262,17 +248,13 @@ impl Rule {
         let mut lines = head.split("\\r\\n");
         let mut header = HeaderMap::new();
         let content_type = lines.next().unwrap_or_default().trim();
-        let value = |text: &str| {
-            HeaderValue::from_str(text)
-                .map_err(|_| unreadable(format!("invalid header value {}", quote(text))))
-        };
+        let value = |text: &str| header_value(text).map_err(refused);
         header.insert(CONTENT_TYPE, value(content_type)?);
         for line in lines {
             let (name, text) = line
                 .split_once(':')
                 .ok_or_else(|| unreadable(format!("expected Name: value, not {}", quote(line))))?;
-            let name = HeaderName::from_bytes(name.trim().as_bytes())
-                .map_err(|_| unreadable(format!("invalid header name {}", quote(name))))?;
+            let name = header_name(name.trim()).map_err(refused)?;
             header.append(name, value(text.trim())?);
         }
         Ok(Out::MapLocal(Ok(MapLocalDef {

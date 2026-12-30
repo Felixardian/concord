@@ -14,7 +14,11 @@ pub struct Leaf {
 }
 
 impl Leaf {
+    /// The node keeps no idle connection until `Outbounds::refer_to` reaches it.
     pub fn new(outbound: Arc<dyn Outbound>, provider: Option<Arc<str>>) -> Arc<Leaf> {
+        if let Some(idle) = outbound.idle() {
+            idle.keep(false);
+        }
         Arc::new(Leaf {
             outbound,
             provider,

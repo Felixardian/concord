@@ -2,7 +2,7 @@ use std::io::Write;
 use std::sync::Arc;
 use std::time::Duration;
 
-use crate::capture::{ContentKind, ExchangeQuery, StatusClass};
+use crate::capture::{BodyPart, ContentKind, ExchangeQuery, StatusClass};
 use bytes::Bytes;
 use concord_common::sync::lock;
 use http_body_util::{BodyExt, StreamBody};
@@ -484,16 +484,26 @@ async fn the_body_of_each_side_is_kept() {
     let request = client.request("POST", "/echo", &[], "payload");
     client.send(request).await.unwrap();
     let id = settled(&rig, "conn-1", 1).await[0].id;
-    let request = rig.mitm.body(id, false).unwrap();
+    let request = rig.mitm.body(id, false, BodyPart::WHOLE).unwrap().unwrap();
     assert_eq!(
         (request.data.as_slice(), request.truncated),
         (&b"payload"[..], false)
     );
     assert_eq!(
-        rig.mitm.body(id, true).unwrap().data,
+        rig.mitm
+            .body(id, true, BodyPart::WHOLE)
+            .unwrap()
+            .unwrap()
+            .data,
         b"example.test|/echo||payload"
     );
-    assert!(rig.mitm.body(id + 1, true).is_none(), "a body of no record");
+    assert!(
+        rig.mitm
+            .body(id + 1, true, BodyPart::WHOLE)
+            .unwrap()
+            .is_none(),
+        "a body of no record"
+    );
 }
 
 #[tokio::test]
@@ -506,7 +516,7 @@ async fn bodies_are_decoded_from_their_content_encoding() {
     )
     .await;
     for (path, id) in ids {
-        let body = rig.mitm.body(id, true).unwrap();
+        let body = rig.mitm.body(id, true, BodyPart::WHOLE).unwrap().unwrap();
         let (data, encoding): (&[u8], &str) = match path.as_str() {
             "/br" => (b"brotli body", ""),
             "/zstd" => (b"zstd body", ""),
@@ -532,7 +542,7 @@ async fn a_body_is_kept_up_to_the_size_limit() {
     let mut client = rig.client().await;
     assert_eq!(client.get("/plain").await.text(), BODY_TEXT);
     let id = settled(&rig, "conn-1", 1).await[0].id;
-    let body = rig.mitm.body(id, true).unwrap();
+    let body = rig.mitm.body(id, true, BodyPart::WHOLE).unwrap().unwrap();
     assert_eq!(
         (body.data.as_slice(), body.truncated),
         (&BODY_TEXT.as_bytes()[..16], true)
@@ -547,20 +557,28 @@ async fn bodies_are_left_out_and_let_go_under_memory_pressure() {
     client.get("/plain").await;
     let kept = settled(&rig, "conn-1", 1).await[0].id;
     assert_eq!(
-        rig.mitm.body(kept, true).unwrap().data,
+        rig.mitm
+            .body(kept, true, BodyPart::WHOLE)
+            .unwrap()
+            .unwrap()
+            .data,
         BODY_TEXT.as_bytes()
     );
     let captures = rig.mitm.engine().unwrap().core.shared.captures.clone();
     let held = captures.tracked_bytes();
 
     rig.mitm.set_pressure(PRESSURE_NO_BODIES);
-    let body = rig.mitm.body(kept, true).unwrap();
+    let body = rig.mitm.body(kept, true, BodyPart::WHOLE).unwrap().unwrap();
     assert!(body.data.is_empty() && body.truncated);
     assert!(captures.tracked_bytes() <= held - BODY_TEXT.len() as i64);
 
     client.get("/plain").await;
     let summaries = settled(&rig, "conn-1", 2).await;
-    let body = rig.mitm.body(summaries[1].id, true).unwrap();
+    let body = rig
+        .mitm
+        .body(summaries[1].id, true, BodyPart::WHOLE)
+        .unwrap()
+        .unwrap();
     assert!(body.data.is_empty() && body.truncated, "{body:?}");
 }
 
@@ -596,7 +614,15 @@ async fn the_memory_a_body_holds_is_counted() {
     for (index, path) in ["/declared", "/chunked"].into_iter().enumerate() {
         assert_eq!(client.get(path).await.body.len(), SIZE);
         let id = settled(&rig, "conn-1", index + 1).await[index].id;
-        assert_eq!(rig.mitm.body(id, true).unwrap().data.len(), SIZE);
+        assert_eq!(
+            rig.mitm
+                .body(id, true, BodyPart::WHOLE)
+                .unwrap()
+                .unwrap()
+                .data
+                .len(),
+            SIZE
+        );
         let grew = captures.tracked_bytes() - before;
         assert!(grew >= SIZE as i64, "{path} counted {grew}");
         if path == "/declared" {
@@ -707,7 +733,11 @@ async fn a_status_rewrite_is_framed_by_what_the_answer_carries_over_http2() {
     assert_eq!(head.headers["content-length"], "123");
     let listed = settled(&rig, "conn-1", 4).await;
     assert_eq!(
-        rig.mitm.body(listed[2].id, true).unwrap().data,
+        rig.mitm
+            .body(listed[2].id, true, BodyPart::WHOLE)
+            .unwrap()
+            .unwrap()
+            .data,
         &b"made"[..]
     );
     for (exchange, length) in listed.iter().zip(["0", ""]) {
@@ -743,7 +773,11 @@ async fn a_body_given_to_a_request_without_one_is_captured() {
     client.get("/p").await;
     let listed = settled(&rig, "conn-1", 1).await;
     assert_eq!(
-        rig.mitm.body(listed[0].id, false).unwrap().data,
+        rig.mitm
+            .body(listed[0].id, false, BodyPart::WHOLE)
+            .unwrap()
+            .unwrap()
+            .data,
         &b"given"[..]
     );
 }
@@ -1151,7 +1185,7 @@ async fn each_action_names_its_line_and_the_module_it_came_from() {
     let tasks = concord_common::Tasks::current(Default::default(), Default::default());
     let target = crate::testing::target_from_def(def, rig.mitm.current_trust());
     let prepared = rig.mitm.prepare(target, &tasks).await.unwrap();
-    assert!(rig.mitm.commit(prepared, tasks).errors.is_empty());
+    assert!(rig.mitm.commit(prepared, tasks).is_empty());
     rig.mitm.set_capture(true);
     let mut client = rig.client().await;
     assert_eq!(

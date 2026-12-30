@@ -8,11 +8,11 @@ use std::task::{Context, Poll, ready};
 
 use concord_common::stream::split_with_lock;
 use concord_common::stream_buffer::{ReadBufferOptions, StreamBuffer};
-use concord_common::{Address, Answer, BoxRead, BoxStream, BoxWrite, Joined, OwnedTcp, Stream};
+use concord_common::{Answer, BoxRead, BoxStream, BoxWrite, IoSide, Joined, OwnedTcp, Stream};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::TcpStream;
 
-use super::{ATYP_IPV4, REP_GENERAL_FAILURE, REP_NOT_ALLOWED, Writer, addr_len, write_addr};
+use super::{ATYP_IPV4, REP_GENERAL_FAILURE, REP_NOT_ALLOWED, write_head};
 
 const REP_SUCCEEDED: u8 = 0;
 const REP_NETWORK_UNREACHABLE: u8 = 3;
@@ -99,12 +99,8 @@ pub(crate) struct Answering {
 impl Answering {
     /// `bound` is the listener's own address, which mihomo's reply carries.
     pub(crate) fn new(tcp: TcpStream, bound: SocketAddr) -> (Self, Refusal) {
-        let bound = Address::Socket(bound);
         let mut reply = [0u8; 3 + 1 + 16 + 2];
-        let len = 3 + addr_len(&bound).unwrap_or_default();
-        let mut out = Writer::new(&mut reply);
-        out.put(&[5, REP_SUCCEEDED, 0]);
-        write_addr(&mut out, &bound);
+        let len = write_head(&mut reply, [5, REP_SUCCEEDED, 0], &bound.into()).unwrap_or_default();
         let refusal = Arc::new(AtomicU8::new(REP_SUCCEEDED));
         let answering = Answering {
             tcp: Some(tcp),
@@ -203,7 +199,7 @@ impl Stream for Answering {
     concord_common::stream_policy!(tcp;
         own: poll_read_buffer, tcp, into_tcp, into_split;
         default: read_requirements, write_requirements, poll_write_buffer, peer_addr,
-            needs_handshake, direct);
+            needs_handshake, direct, write_closed);
 
     fn poll_read_buffer(
         &mut self,
@@ -214,7 +210,7 @@ impl Stream for Answering {
         self.socket()?.poll_read_buffer(cx, options)
     }
 
-    fn tcp(&self) -> Option<&TcpStream> {
+    fn tcp(&self, _: IoSide) -> Option<&TcpStream> {
         self.tcp.as_ref().filter(|_| self.answered())
     }
 
@@ -314,12 +310,12 @@ mod tests {
     #[tokio::test]
     async fn the_first_read_answers_success_before_it_reads() {
         let (mut client, mut answering, _refusal) = open().await;
-        assert!(answering.tcp().is_none());
+        assert!(answering.tcp(IoSide::Read).is_none());
         client.write_all(b"hi").await.unwrap();
         let mut got = [0; 2];
         answering.read_exact(&mut got).await.unwrap();
         assert_eq!(&got, b"hi");
-        assert!(answering.tcp().is_some());
+        assert!(answering.tcp(IoSide::Read).is_some());
         drop(answering);
         assert_eq!(received(client).await, SUCCESS);
     }

@@ -14,7 +14,7 @@ use crate::metered::Metered;
 use crate::route::Decision;
 use crate::runtime::{Inner, Runtime};
 use crate::table::{ConnTable, Tracked, closed_while_dialing};
-use crate::tcp::{FailedDial, dial_decided, record_of, route_traced};
+use crate::tcp::{FailedDial, dial_decided, failed_record, record_of, route_traced};
 
 /// `dialMITM`. It holds the tunnel weakly, because the tunnel's interceptor holds this.
 pub(crate) struct TunnelUpstream {
@@ -39,6 +39,7 @@ impl From<FailedDial> for DialFailure {
             chain: outermost.into_iter().collect(),
             rule: failed.decision.as_deref().and_then(label_of),
             error: failed.error,
+            record: None,
         }
     }
 }
@@ -108,13 +109,25 @@ impl RoutePlan for Plan {
         let inner = inner
             .upgrade()
             .ok_or_else(|| io_error("the tunnel is gone"))?;
-        let (remote, decision, _) = dial_decided(&inner, &runtime, &mut flow, decision).await?;
+        let dialed = dial_decided(&inner, &runtime, &mut flow, decision).await;
+        let (remote, decision, _) = match dialed {
+            Ok(dialed) => dialed,
+            Err(failed) => {
+                let decision = failed.decision.as_ref().filter(|_| request.hold);
+                let record = decision.map(|decision| failed_record(&flow, decision, &failed.error));
+                return Err(DialFailure {
+                    record,
+                    ..failed.into()
+                });
+            }
+        };
         tracing::info!("{}", decision.match_text(&flow, &runtime.live()));
         let record = record_of(&flow, &decision, &remote);
         let all_closed = || DialFailure {
             chain: decision.chain.to_vec(),
             rule: label_of(&decision),
             error: closed_while_dialing(),
+            record: None,
         };
         if request.hold {
             if closing.is_cancelled() {
@@ -160,6 +173,7 @@ impl UpstreamDialer for TunnelUpstream {
             .ok_or_else(|| io_error("the core is not running"))?;
         let mut flow = FlowState::of_intercept(&request.flow);
         flow.http = request.http.clone();
+        flow.retry = request.retry;
         let decision = route_traced(&runtime, &mut flow, &runtime.live()).await?;
         let chain = Arc::from(decision.chain.clone());
         let rule = label_of(&decision);
@@ -206,6 +220,12 @@ impl UpstreamDialer for TunnelUpstream {
         drop(inner.table.register(record, 0));
         Some(conn)
     }
+
+    fn list_failed(&self, record: Arc<ConnRecord>) {
+        if let Some(inner) = self.inner.upgrade() {
+            inner.table.failed(|| record);
+        }
+    }
 }
 
 #[cfg(test)]
@@ -234,6 +254,7 @@ mod tests {
             let request = UpstreamRequest {
                 flow: flow.clone(),
                 hold: false,
+                retry: false,
                 http: None,
             };
             let _ = self.0.dial(request).await;

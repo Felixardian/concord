@@ -216,7 +216,7 @@ async fn a_file_that_failed_to_fetch_takes_effect_once_fetched_again() {
     files.status.store(200, Ordering::SeqCst);
     rig.engine
         .mitm()
-        .fetch_module(Some("local".into()))
+        .fetch_module(Some("local".into()), None)
         .unwrap();
     until(&rig, ResourceState::Ok).await;
     answered_locally(&rig, origin).await;
@@ -553,7 +553,7 @@ async fn shared_module_resource_refreshes_independently_per_module_and_retries_n
     }
 
     files.status.store(200, Ordering::SeqCst);
-    rig.engine.mitm().fetch_module(None).unwrap();
+    rig.engine.mitm().fetch_module(None, None).unwrap();
     assert!(
         rig.events
             .wait_for(PATIENCE, || phases_of("m0").len() >= 4
@@ -576,7 +576,7 @@ async fn shared_module_resource_refreshes_independently_per_module_and_retries_n
         );
     }
 
-    rig.engine.mitm().fetch_module(None).unwrap();
+    rig.engine.mitm().fetch_module(None, None).unwrap();
     assert!(
         rig.events
             .wait_for(PATIENCE, || phases_of("m0").len() >= 6

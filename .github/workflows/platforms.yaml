@@ -149,12 +149,7 @@ jobs:
         uses: ./.github/actions/ca-bundle
 
       - name: Build release libconcord.so
-        env:
-          CFLAGS: -DNDEBUG
-          CXXFLAGS: -DNDEBUG
-        run: cargo build --release --locked --target ${{ matrix.target }} -p concord-android
+        run: cargo run --locked -p xtask -- dist --target ${{ matrix.target }} --out target/dist
 
       - name: Check library size
-        run: >-
-          cargo run --locked -p xtask --
-          check-size target/${{ matrix.target }}/release/libconcord.so ${{ matrix.budget }}
+        run: cargo run --locked -p xtask -- check-size target/dist/libconcord.so ${{ matrix.budget }}

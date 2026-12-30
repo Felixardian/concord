@@ -6,14 +6,15 @@ use std::pin::pin;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use concord_common::dns_relay::{framed, read_framed};
 use concord_common::sync::lock;
 use concord_common::{CoreError, LookupIps};
-use concord_config::proxy::wireguard_dns;
+use concord_config::proxy::{DnsTransport, wireguard_dns};
 use futures_util::StreamExt;
 use futures_util::future::maybe_done;
 use futures_util::stream::FuturesUnordered;
 use hickory_proto::rr::RecordType;
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
 use tokio::time::{Instant, timeout};
 
 use super::Stack;
@@ -25,24 +26,13 @@ const SECOND_ANSWER_GRACE: Duration = Duration::from_millis(100);
 const MAX_CACHE: usize = 4096;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) enum DnsTransport {
-    Udp,
-    Tcp,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct DnsServer {
     pub(crate) addr: SocketAddr,
     pub(crate) transport: DnsTransport,
 }
 
 pub(crate) fn dns_server(text: &str) -> Option<DnsServer> {
-    let (addr, tcp) = wireguard_dns(text)?;
-    let transport = if tcp {
-        DnsTransport::Tcp
-    } else {
-        DnsTransport::Udp
-    };
+    let (addr, transport) = wireguard_dns(text)?;
     Some(DnsServer { addr, transport })
 }
 
@@ -78,15 +68,10 @@ async fn over_stream(
     id: u16,
     wire: &[u8],
 ) -> io::Result<Answer> {
-    let len = u16::try_from(wire.len()).map_err(|_| io::Error::other("query too long"))?;
-    let mut framed = len.to_be_bytes().to_vec();
-    framed.extend_from_slice(wire);
-    conn.write_all(&framed).await?;
+    let query = framed(wire).ok_or_else(|| io::Error::other("query too long"))?;
+    conn.write_all(&query).await?;
     conn.flush().await?;
-    let mut size = [0u8; 2];
-    conn.read_exact(&mut size).await?;
-    let mut reply = vec![0u8; usize::from(u16::from_be_bytes(size))];
-    conn.read_exact(&mut reply).await?;
+    let reply = read_framed(conn).await?;
     parse(&reply, id).ok_or_else(|| io::Error::from(io::ErrorKind::InvalidData))
 }
 
@@ -98,10 +83,9 @@ async fn over_udp(
 ) -> io::Result<Answer> {
     let port = stack.bind_udp()?;
     port.send_to(wire, server).await?;
-    let mut buf = vec![0u8; 4096];
     loop {
-        let (n, _from) = poll_fn(|cx| port.poll_recv_from(cx, &mut buf)).await?;
-        if let Some(answer) = buf.get(..n).and_then(|reply| parse(reply, id)) {
+        let (_from, reply) = poll_fn(|cx| port.poll_recv(cx)).await?;
+        if let Some(answer) = parse(&reply, id) {
             return Ok(answer);
         }
     }
@@ -184,6 +168,7 @@ impl RemoteDns {
         if let Some(hit) = self.cached(&key) {
             return Ok(hit);
         }
+        let ipv6 = stack.map_or(self.ipv6, |stack| stack.has_ipv6());
         let connect = &connect;
         let exchange = async |server: &DnsServer, rtype| {
             let (id, wire) = query(host, rtype)?;
@@ -200,7 +185,7 @@ impl RemoteDns {
             timeout(QUERY_TIMEOUT, answered).await?
         };
         let ask = async |server: &DnsServer| {
-            if !self.ipv6 {
+            if !ipv6 {
                 let v4 = exchange(server, RecordType::A).await?;
                 return Ok((
                     LookupIps {
@@ -245,6 +230,7 @@ mod tests {
     use hickory_proto::op::Message;
     use hickory_proto::rr::rdata::{A, AAAA};
     use hickory_proto::rr::{RData, Record};
+    use tokio::io::AsyncReadExt;
 
     use super::*;
 

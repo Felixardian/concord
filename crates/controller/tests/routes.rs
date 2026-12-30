@@ -29,6 +29,7 @@ const PATIENCE: Duration = Duration::from_secs(10);
 const PROFILE: &str = "mixed-port: 0
 proxies:
   - {name: local, type: socks5, server: 127.0.0.1, port: 1}
+  - {name: behind, type: socks5, server: 127.0.0.1, port: 1, dialer-proxy: local}
 proxy-groups:
   - {name: G, type: select, proxies: [DIRECT, local, REJECT]}
   - {name: auto, type: url-test, proxies: [DIRECT, local], url: 'http://127.0.0.1:1/', lazy: true}
@@ -129,8 +130,11 @@ impl Rig {
     async fn listen(&self, port: u16) {
         self.control
             .config_patch(ConfigPatchParams {
-                external_controller: Some(format!("127.0.0.1:{port}")),
-                secret: Some(self.secret.to_string()),
+                host: HostSettings {
+                    external_controller: Some(format!("127.0.0.1:{port}")),
+                    secret: Some(self.secret.to_string()),
+                    ..HostSettings::default()
+                },
                 ..ConfigPatchParams::default()
             })
             .await
@@ -316,10 +320,13 @@ async fn a_host_that_lists_origins_lets_only_those_call_from_a_browser() {
     let mut held = TcpStream::connect(("127.0.0.1", rig.port)).await.unwrap();
     rig.control
         .config_patch(ConfigPatchParams {
-            external_controller_cors: Some(ControllerCorsPatch {
-                allow_origins: Some(vec!["http://board".into()]),
-                allow_private_network: None,
-            }),
+            host: HostSettings {
+                external_controller_cors: Some(ControllerCorsPatch {
+                    allow_origins: Some(vec!["http://board".into()]),
+                    allow_private_network: None,
+                }),
+                ..HostSettings::default()
+            },
             ..ConfigPatchParams::default()
         })
         .await
@@ -393,6 +400,9 @@ async fn proxies_list_groups_and_nodes_and_a_pick_reaches_the_host_as_a_change()
     assert_eq!(group["all"], json!(["DIRECT", "local", "REJECT"]));
     assert_eq!(proxies["proxies"]["local"]["type"], "Socks5");
     assert!(proxies["proxies"]["local"]["history"].is_array());
+    for (name, dialer) in [("local", ""), ("behind", "local"), ("G", "")] {
+        assert_eq!(proxies["proxies"][name]["dialer-proxy"], dialer, "{name}");
+    }
     assert!(proxies["proxies"]["GLOBAL"].is_object());
     assert_eq!(rig.call("GET", "/proxies/nope", None).await.status, 404);
 
@@ -407,7 +417,8 @@ async fn proxies_list_groups_and_nodes_and_a_pick_reaches_the_host_as_a_change()
             ChangeOrigin::Controller,
             StateChangeKind::Selected {
                 group: "G".into(),
-                proxy: "REJECT".into()
+                proxy: "REJECT".into(),
+                picks: rig.control.config_general(Empty {}).await.unwrap().picks,
             }
         )
     );
@@ -738,7 +749,10 @@ async fn a_new_address_moves_the_controller_and_an_empty_one_closes_it() {
     assert!(TcpStream::connect(("127.0.0.1", rig.port)).await.is_err());
     rig.control
         .config_patch(ConfigPatchParams {
-            external_controller: Some(String::new()),
+            host: HostSettings {
+                external_controller: Some(String::new()),
+                ..HostSettings::default()
+            },
             ..ConfigPatchParams::default()
         })
         .await
@@ -1197,7 +1211,11 @@ rules:
     )
     .await;
     for _ in 0..200 {
-        let groups = rig.control.proxy_groups(Empty {}).await.unwrap();
+        let groups = rig
+            .control
+            .proxy_groups(ProxyGroupsParams::default())
+            .await
+            .unwrap();
         if provider_nodes(&groups) == ["one"] {
             break;
         }
@@ -1230,7 +1248,11 @@ rules:
     };
     assert!(delta.nodes.iter().any(|node| node.name == "two"));
     assert!(delta.removed.iter().any(|name| name == "one"));
-    let groups = rig.control.proxy_groups(Empty {}).await.unwrap();
+    let groups = rig
+        .control
+        .proxy_groups(ProxyGroupsParams::default())
+        .await
+        .unwrap();
     assert_eq!(provider_nodes(&groups), ["two"]);
     let provider = rig.call("GET", "/providers/proxies/sub", None).await.json();
     assert_eq!(provider["proxies"][0]["name"], "two");
@@ -2213,7 +2235,7 @@ rules:
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn the_default_provider_keeps_a_profile_node_that_a_provider_node_hides() {
+async fn the_default_provider_keeps_a_profile_node_that_shares_a_provider_nodes_name() {
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
     let node = listener.local_addr().unwrap().port();
     tokio::spawn(async move {
@@ -2346,7 +2368,11 @@ rules:
     )
     .await;
     for _ in 0..200 {
-        let groups = rig.control.proxy_groups(Empty {}).await.unwrap();
+        let groups = rig
+            .control
+            .proxy_groups(ProxyGroupsParams::default())
+            .await
+            .unwrap();
         if provider_nodes(&groups) == ["one"] {
             break;
         }

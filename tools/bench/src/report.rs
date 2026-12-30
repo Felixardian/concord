@@ -1,7 +1,7 @@
 //! Results on disk (JSON with every trial, so later tools can recompute) and the
 //! Markdown and terminal views of them.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write;
 use std::path::Path;
 
@@ -9,7 +9,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::load::{Metrics, Workload};
-use crate::stats::{self, Verdict};
+use crate::reference::Reference;
+use crate::stats::{self, Comparison, Verdict};
 
 pub const SCHEMA: u32 = 1;
 
@@ -34,16 +35,33 @@ pub struct Results {
     /// The order cores were given in; the first is the subject the others are compared to.
     pub core_order: Vec<String>,
     pub cells: Vec<Cell>,
+    /// The arm each case is judged against.
+    #[serde(default)]
+    pub references: BTreeMap<String, Reference>,
 }
 
 impl Results {
-    /// Whether `core` was measured without being what the run is judged against.
-    fn is_diagnostic(&self, core: &str) -> bool {
-        self.cores.as_array().is_some_and(|cores| {
+    /// `ratio` against `core`, marked where that core is not what the figure is judged against. Every
+    /// comparison goes through here.
+    fn marked(&self, case: &str, workload: &str, core: &str, ratio: String) -> String {
+        let item = if workload == Workload::Large.name() {
+            workload
+        } else {
+            case
+        };
+        let foreign = self.cores.as_array().is_some_and(|cores| {
             cores
                 .iter()
-                .any(|c| c["name"] == core && c["role"] == "diagnostic")
-        })
+                .any(|c| c["name"] == core && c["kind"] != "concord")
+        });
+        match self.references.get(item) {
+            Some(reference)
+                if foreign && ratio != "–" && reference.core.as_deref() != Some(core) =>
+            {
+                ratio + " †"
+            }
+            _ => ratio,
+        }
     }
 
     pub fn verdict(&self) -> bool {
@@ -364,27 +382,18 @@ fn row(results: &Results, case: &str, workload: &str, metric: &str) -> Option<St
     let base = results.samples(case, workload, subject, metric);
     for other in order.iter().skip(1) {
         let reference = results.samples(case, workload, other, metric);
-        if base.is_empty() || reference.is_empty() || meta.better == Better::Neither {
-            cells.push(if base.is_empty() || reference.is_empty() {
-                "–".into()
-            } else {
-                ratio_text(
-                    &base,
-                    &reference,
-                    true,
-                    seed(&[case, workload, metric, other]),
-                    false,
-                )
-            });
-            continue;
-        }
-        cells.push(ratio_text(
-            &base,
-            &reference,
-            meta.better == Better::Higher,
-            seed(&[case, workload, metric, other]),
-            true,
-        ));
+        let ratio = if base.is_empty() || reference.is_empty() {
+            "–".into()
+        } else {
+            ratio_text(
+                &base,
+                &reference,
+                meta.better != Better::Lower,
+                seed(&[case, workload, metric, other]),
+                meta.better != Better::Neither,
+            )
+        };
+        cells.push(results.marked(case, workload, other, ratio));
     }
     let name = if meta.label.is_empty() {
         metric.to_string()
@@ -396,16 +405,25 @@ fn row(results: &Results, case: &str, workload: &str, metric: &str) -> Option<St
 
 fn ratio_text(subject: &[f64], reference: &[f64], higher: bool, seed: u64, judged: bool) -> String {
     let c = stats::compare(subject, reference, higher, seed);
-    if !c.ratio.is_finite() {
-        return "–".into();
-    }
-    let pct = (c.ratio - 1.0) * 100.0;
     let marker = if judged { mark(c.verdict) } else { "" };
-    format!(
-        "{marker}{pct:+.1}% [{:+.0},{:+.0}]",
-        (c.ci[0] - 1.0) * 100.0,
-        (c.ci[1] - 1.0) * 100.0
-    )
+    format!("{marker}{} {}", change(&c), interval(&c))
+}
+
+fn change(c: &Comparison) -> String {
+    if c.by_difference {
+        format!("{:+.3}", c.change)
+    } else {
+        format!("{:+.1}%", c.change * 100.0)
+    }
+}
+
+fn interval(c: &Comparison) -> String {
+    let [low, high] = c.ci;
+    if c.by_difference {
+        format!("[{low:+.3},{high:+.3}]")
+    } else {
+        format!("[{:+.0},{:+.0}]", low * 100.0, high * 100.0)
+    }
 }
 
 /// Far-leg segment state of one trial. Over loopback a client that reads faster than the server writes leaves the
@@ -441,9 +459,8 @@ fn far_states(results: &Results) -> String {
         }
         for (state, trials) in groups {
             let median = |key: &str| {
-                let mut v: Vec<f64> = trials.iter().filter_map(|t| t.get(key).copied()).collect();
-                v.sort_by(f64::total_cmp);
-                stats::quantile(&v, 0.5)
+                let values: Vec<f64> = trials.iter().filter_map(|t| t.get(key).copied()).collect();
+                stats::median_of(&values)
             };
             let _ = writeln!(
                 out,
@@ -480,11 +497,26 @@ pub fn markdown(results: &Results) -> String {
     let _ = writeln!(
         out,
         "Each cell is the median over rounds with the half-width of its 95% bootstrap interval. \
-         Comparison columns are `{subject}` relative to that core with the 95% interval of the ratio; \
+         Comparison columns are `{subject}` relative to that core with the 95% interval of the difference; \
          ▲ better, ▼ worse, ≈ no significant difference (Mann-Whitney p ≥ 0.05, interval spans 0, \
          or under {:.0}%).\n",
         stats::NOISE_FLOOR * 100.0
     );
+    if !results.references.is_empty() {
+        let _ = writeln!(
+            out,
+            "## Reference arms\n\n† marks a comparison with an arm that is not the case's reference; it decides \
+             nothing.\n\n| case | reference | why |\n|---|---|---|"
+        );
+        for (case, Reference { core, why }) in &results.references {
+            let _ = writeln!(
+                out,
+                "| {case} | {} | {why} |",
+                core.as_deref().unwrap_or("none")
+            );
+        }
+        out.push('\n');
+    }
     let mut header = String::from("| case | metric |");
     let mut rule = String::from("|---|---|");
     for core in &results.core_order {
@@ -492,12 +524,7 @@ pub fn markdown(results: &Results) -> String {
         rule.push_str("---:|");
     }
     for other in results.core_order.iter().skip(1) {
-        let note = if results.is_diagnostic(other) {
-            ", not the reference"
-        } else {
-            ""
-        };
-        let _ = write!(header, " {subject} vs {other}{note} |");
+        let _ = write!(header, " {subject} vs {other} |");
         rule.push_str("---:|");
     }
     for workload in Workload::ALL {
@@ -600,10 +627,12 @@ pub fn terminal(results: &Results) -> String {
                 let _ = write!(out, "\n{name:<12} {case:<14} {metric:<22}");
                 for m in &medians {
                     let cell = m.as_ref().map_or("–".to_string(), |s| {
-                        let half =
-                            (s.ci[1] - s.ci[0]) / 2.0 / s.median.abs().max(f64::MIN_POSITIVE)
-                                * 100.0;
-                        format!("{} ±{half:.0}%", number(s.median))
+                        let half = (s.ci[1] - s.ci[0]) / 2.0;
+                        if s.median > 0.0 {
+                            format!("{} ±{:.0}%", number(s.median), half / s.median * 100.0)
+                        } else {
+                            format!("{} ±{}", number(s.median), number(half))
+                        }
                     });
                     let _ = write!(out, " {cell:>16}");
                 }
@@ -611,58 +640,87 @@ pub fn terminal(results: &Results) -> String {
                 let base = results.samples(&case, name, subject, metric);
                 for other in order.iter().skip(1) {
                     let reference = results.samples(&case, name, other, metric);
-                    let c = stats::compare(
-                        &base,
-                        &reference,
-                        better == Better::Higher,
-                        seed(&[&case, name, metric, other]),
-                    );
-                    let cell = if c.ratio.is_finite() {
+                    let cell = if base.is_empty() || reference.is_empty() {
+                        "–".to_string()
+                    } else {
+                        let c = stats::compare(
+                            &base,
+                            &reference,
+                            better == Better::Higher,
+                            seed(&[&case, name, metric, other]),
+                        );
                         let marker = if better == Better::Neither {
                             " "
                         } else {
                             mark(c.verdict)
                         };
-                        format!("{marker}{:+.1}%", (c.ratio - 1.0) * 100.0)
-                    } else {
-                        "–".to_string()
+                        format!("{marker}{}", change(&c))
                     };
+                    let cell = results.marked(&case, name, other, cell);
                     let _ = write!(out, " {cell:>18}");
                 }
             }
         }
     }
     out.push('\n');
+    let mut judged: BTreeMap<&Reference, Vec<&str>> = BTreeMap::new();
+    for (case, reference) in &results.references {
+        judged.entry(reference).or_default().push(case);
+    }
+    for (Reference { core, why }, cases) in judged {
+        let core = core.as_deref().unwrap_or("none");
+        let _ = writeln!(out, "reference {core} ({why}): {}", cases.join(", "));
+    }
     out
 }
 
-/// `new` against `base`, matching cells by case, workload and the chosen core
-/// names. Returns the report and whether a headline metric regressed beyond
-/// `threshold` with significance.
+/// `new` against `base`, matching cells by case, workload and the chosen core names. Returns the
+/// report and what fails it: a headline metric that regressed beyond `threshold` with
+/// significance, or a cell without one that both runs measured.
 pub fn compare(
     base: &Results,
     new: &Results,
     base_core: &str,
     new_core: &str,
     threshold: f64,
-) -> (String, bool) {
+) -> (String, Vec<String>) {
     let mut out = String::new();
-    let mut regressed = false;
+    let mut failures = Vec::new();
     let _ = writeln!(
         out,
         "| case | workload | metric | base `{base_core}` | new `{new_core}` | change | p | |\n|---|---|---|---:|---:|---:|---:|---|"
     );
-    let mut keys: BTreeMap<(String, String), ()> = BTreeMap::new();
-    for c in new.cells.iter().filter(|c| c.core == new_core) {
-        keys.insert((c.case.clone(), c.workload.clone()), ());
+    let cells = |results: &Results, core: &str| -> Vec<(String, String)> {
+        let cells = results.cells.iter().filter(|c| c.core == core);
+        cells
+            .map(|c| (c.case.clone(), c.workload.clone()))
+            .collect()
+    };
+    let mut keys = BTreeSet::from_iter(cells(base, base_core));
+    keys.extend(cells(new, new_core));
+    if keys.is_empty() {
+        failures.push(format!(
+            "no cell to compare: neither `{base_core}` in the base run nor `{new_core}` in the new one"
+        ));
     }
-    for (case, workload) in keys.keys() {
+    for (case, workload) in &keys {
+        let mut shared = Vec::new();
         for metric in primary(workload) {
             let a = base.samples(case, workload, base_core, metric);
             let b = new.samples(case, workload, new_core, metric);
-            if a.is_empty() || b.is_empty() {
-                continue;
+            if !a.is_empty() && !b.is_empty() {
+                shared.push((metric, a, b));
             }
+        }
+        if !shared
+            .iter()
+            .any(|(metric, ..)| meta(metric).better != Better::Neither)
+        {
+            failures.push(format!(
+                "{case} {workload}: no headline metric to judge was measured in both runs"
+            ));
+        }
+        for (metric, a, b) in shared {
             let better = meta(metric).better;
             let c = stats::compare(
                 &b,
@@ -670,20 +728,22 @@ pub fn compare(
                 better == Better::Higher,
                 seed(&[case, workload, metric]),
             );
-            let median = |v: &[f64]| stats::summarize(v, 1).map_or(f64::NAN, |s| s.median);
-            let change = c.ratio - 1.0;
             let bad = better != Better::Neither
                 && c.verdict == Verdict::Worse
-                && change.abs() > threshold;
-            regressed |= bad;
+                && (c.by_difference || c.change.abs() > threshold);
+            if bad {
+                failures.push(format!(
+                    "{case} {workload}: {metric} regressed with significance, {}",
+                    change(&c)
+                ));
+            }
             let _ = writeln!(
                 out,
-                "| {case} | {workload} | {metric} | {} | {} | {:+.1}% [{:+.0},{:+.0}] | {:.3} | {}{} |",
-                number(median(&a)),
-                number(median(&b)),
-                change * 100.0,
-                (c.ci[0] - 1.0) * 100.0,
-                (c.ci[1] - 1.0) * 100.0,
+                "| {case} | {workload} | {metric} | {} | {} | {} {} | {:.3} | {}{} |",
+                number(stats::median_of(&a)),
+                number(stats::median_of(&b)),
+                change(&c),
+                interval(&c),
                 c.p,
                 if better == Better::Neither {
                     ""
@@ -694,7 +754,7 @@ pub fn compare(
             );
         }
     }
-    (out, regressed)
+    (out, failures)
 }
 
 #[cfg(test)]
@@ -741,5 +801,112 @@ mod tests {
         assert!(far_states(&results).contains("| trojan-tls | main | small | 1 |"));
         results.env = serde_json::json!({"link": {"rtt_ms": 0.0, "usec_ts": true}});
         assert!(far_states(&results).is_empty());
+    }
+
+    fn gate(base: &[(&str, &[f64])], new: &[(&str, &[f64])], workload: &str) -> Vec<String> {
+        let run = |metrics: &[(&str, &[f64])]| {
+            let rounds = metrics.first().map_or(0, |(_, values)| values.len());
+            let trial = |i: usize| metrics.iter().map(|(k, v)| (k.to_string(), v[i])).collect();
+            Results {
+                cells: vec![Cell {
+                    case: "direct".into(),
+                    workload: workload.into(),
+                    core: "main".into(),
+                    trials: (0..rounds).map(trial).collect(),
+                    errors: Vec::new(),
+                }],
+                ..Results::default()
+            }
+        };
+        compare(&run(base), &run(new), "main", "main", 0.05).1
+    }
+
+    #[test]
+    fn a_loss_rate_that_leaves_zero_fails_the_comparison() {
+        let failures = gate(
+            &[("loss_pct", &[0.0; 4])],
+            &[("loss_pct", &[1.0, 1.1, 0.9, 1.05])],
+            "udp-rr",
+        );
+        assert_eq!(
+            failures,
+            ["direct udp-rr: loss_pct regressed with significance, +1.025"]
+        );
+        let same = [("loss_pct", [0.0; 4].as_slice())];
+        assert!(gate(&same, &same, "udp-rr").is_empty());
+    }
+
+    #[test]
+    fn a_comparison_with_nothing_to_judge_fails() {
+        let neither: [(&str, &[f64]); 2] = [("cores", &[0.1; 4]), ("sys_futex_per_min", &[3.0; 4])];
+        for (base, new) in [
+            (neither.as_slice(), neither.as_slice()),
+            (&[("ctx_per_min", &[9.0; 4])], neither.as_slice()),
+            (&[("ctx_per_min", &[9.0; 4])], &[]),
+        ] {
+            let failures = gate(base, new, "quiet");
+            assert_eq!(failures.len(), 1, "{failures:?}");
+            assert!(failures[0].contains("no headline metric"), "{failures:?}");
+        }
+        let empty = Results::default();
+        let failures = compare(&empty, &empty, "main", "main", 0.05).1;
+        assert!(failures[0].contains("no cell to compare"), "{failures:?}");
+    }
+
+    fn measured(references: serde_json::Value) -> Results {
+        let cell = |workload: &str, core: &str| {
+            serde_json::json!({"case": "direct", "workload": workload, "core": core, "errors": [],
+                "trials": vec![serde_json::json!({"gbps": 1.0, "server_cpu_s_per_gb": 2.0, "ready_ms": 3.0}); 5]})
+        };
+        let mut old = serde_json::to_value(Results::default()).unwrap();
+        old.as_object_mut().unwrap().remove("references");
+        old["cores"] = serde_json::json!([
+            {"name": "concord", "kind": "concord", "role": "subject"},
+            {"name": "sing-box", "kind": "singbox", "role": "reference"},
+            {"name": "go", "kind": "mihomo", "role": "reference"},
+            {"name": "base", "kind": "concord", "role": "subject"},
+        ]);
+        old["core_order"] = serde_json::json!(["concord", "sing-box", "go", "base"]);
+        old["cells"] = ["concord", "sing-box", "go", "base"]
+            .iter()
+            .map(|core| cell("tcp-down", core))
+            .chain(["concord", "go"].iter().map(|core| cell("large", core)))
+            .collect();
+        if !references.is_null() {
+            old["references"] = references;
+        }
+        serde_json::from_value(old).unwrap()
+    }
+
+    fn marks(results: &Results, workload: &str, metric: &str) -> Vec<bool> {
+        let row = row(results, "direct", workload, metric).unwrap();
+        let columns: Vec<&str> = row.trim_matches(['|', ' ']).split(" | ").collect();
+        columns[6..]
+            .iter()
+            .map(|ratio| ratio.contains('†'))
+            .collect()
+    }
+
+    #[test]
+    fn a_figure_is_marked_where_its_core_is_not_what_the_item_is_judged_against() {
+        let results = measured(serde_json::json!({
+            "direct": {"core": "sing-box", "why": ""}, "large": {"core": "go", "why": ""},
+        }));
+        for metric in ["gbps", "server_cpu_s_per_gb"] {
+            assert_eq!(marks(&results, "tcp-down", metric), [false, true, false]);
+        }
+        assert_eq!(marks(&results, "large", "ready_ms"), [false, false, false]);
+        let owed = measured(serde_json::json!({"direct": {"core": null, "why": ""}}));
+        assert_eq!(marks(&owed, "tcp-down", "gbps"), [true, true, false]);
+        assert!(terminal(&results).contains('†'));
+    }
+
+    #[test]
+    fn results_from_before_the_references_still_read() {
+        let results = measured(serde_json::Value::Null);
+        assert!(results.references.is_empty());
+        assert!(!markdown(&results).contains('†'));
+        assert!(!markdown(&results).contains("## Reference arms"));
+        assert!(!terminal(&results).contains('†'));
     }
 }

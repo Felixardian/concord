@@ -28,6 +28,9 @@ pub(crate) struct NtpSettings {
 
 type SystemClockWriter = Box<dyn Fn(SystemTime) -> io::Result<()> + Send + Sync>;
 
+/// The environment in force when it is asked: `config.patch` replaces it under a running service.
+pub(crate) type CurrentEnv = Box<dyn Fn() -> Arc<DialEnv> + Send + Sync>;
+
 struct Reply {
     server_time: SystemTime,
     offset_nanos: i128,
@@ -160,7 +163,7 @@ async fn through(env: &DialEnv, via: &str, target: &Address, packet: &[u8]) -> i
 
 struct Service {
     settings: NtpSettings,
-    env: Arc<DialEnv>,
+    env: CurrentEnv,
     clock: Arc<ClockOffset>,
     write: SystemClockWriter,
     stop: CancellationToken,
@@ -170,9 +173,10 @@ impl Service {
     async fn update(&mut self) -> io::Result<()> {
         let mut last = io::Error::other("ntp: no attempt made");
         for _ in 0..ATTEMPTS {
+            let env = (self.env)();
             let result = tokio::select! {
                 () = self.stop.cancelled() => return Ok(()),
-                result = timeout(EXCHANGE_TIMEOUT, query(&self.env, &self.settings)) => result,
+                result = timeout(EXCHANGE_TIMEOUT, query(&env, &self.settings)) => result,
             };
             let reply = match result {
                 Ok(Ok(reply)) => reply,
@@ -233,7 +237,7 @@ impl Service {
 pub(crate) fn start(
     tasks: &Tasks,
     settings: NtpSettings,
-    env: Arc<DialEnv>,
+    env: CurrentEnv,
     clock: Arc<ClockOffset>,
     stop: CancellationToken,
 ) {
@@ -269,7 +273,7 @@ mod tests {
     fn start_with(
         handle: &tokio::runtime::Handle,
         settings: NtpSettings,
-        env: Arc<DialEnv>,
+        env: CurrentEnv,
         clock: Arc<ClockOffset>,
         write: SystemClockWriter,
         stop: CancellationToken,
@@ -365,8 +369,8 @@ mod tests {
         reply
     }
 
-    fn env(nodes: Arc<dyn NodeDialer>) -> Arc<DialEnv> {
-        Arc::new(DialEnv {
+    fn env(nodes: Arc<dyn NodeDialer>) -> CurrentEnv {
+        let env = Arc::new(DialEnv {
             sockets: Arc::new(Sockets::new(Arc::new(NativePlatform::new()))),
             resolver: Arc::new(NoResolver),
             nodes,
@@ -375,7 +379,8 @@ mod tests {
             tcp_concurrent: false,
             ipv6: true,
             mesh: None,
-        })
+        });
+        Box::new(move || env.clone())
     }
 
     fn settings(server: &str, port: u16, via: &str, write: bool) -> NtpSettings {
@@ -428,6 +433,32 @@ mod tests {
 
     fn near(nanos: i64, want: i64) -> bool {
         (nanos - want).abs() < 2_000_000_000
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_running_service_asks_through_the_environment_in_force() {
+        let via = |skew| {
+            env(Arc::new(ViaSkewed {
+                skew,
+                asked: Mutex::default(),
+            }))()
+        };
+        let current = Arc::new(Mutex::new(via(HOUR)));
+        let clock = Arc::new(ClockOffset::default());
+        let stop = CancellationToken::new();
+        let read = current.clone();
+        start_with(
+            &tokio::runtime::Handle::current(),
+            settings("ntp.test", 123, "hop", false),
+            Box::new(move || lock(&read).clone()),
+            clock.clone(),
+            recorder().0,
+            stop.clone(),
+        );
+        assert!(settled(&clock, |nanos| near(nanos, HOUR)).await);
+        *lock(&current) = via(-HOUR);
+        assert!(settled(&clock, |nanos| near(nanos, -HOUR)).await);
+        stop.cancel();
     }
 
     #[test]

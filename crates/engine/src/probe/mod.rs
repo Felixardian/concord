@@ -104,31 +104,16 @@ impl Prober {
     }
 }
 
-fn timeout_from_millis(millis: i64, fallback: Duration) -> Duration {
-    u64::try_from(millis)
-        .ok()
-        .filter(|millis| *millis > 0)
-        .map_or(fallback, Duration::from_millis)
+/// A zero timeout counts as none given.
+fn timeout_or_default(timeout: Option<Duration>) -> Duration {
+    timeout
+        .filter(|timeout| !timeout.is_zero())
+        .unwrap_or(DEFAULT_PROBE_TIMEOUT)
 }
 
 #[cfg(test)]
 mod unit {
     use super::*;
-
-    #[test]
-    fn timeouts_fall_back_when_not_positive() {
-        let fallback = Duration::from_secs(10);
-        assert_eq!(timeout_from_millis(0, fallback), fallback);
-        assert_eq!(timeout_from_millis(-5, fallback), fallback);
-        assert_eq!(
-            timeout_from_millis(250, fallback),
-            Duration::from_millis(250)
-        );
-        assert_eq!(
-            timeout_from_millis(i64::MAX, fallback),
-            Duration::from_millis(i64::MAX.unsigned_abs())
-        );
-    }
 
     #[test]
     fn the_registry_lists_the_services_in_the_order_dart_expects() {

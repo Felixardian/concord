@@ -23,7 +23,7 @@ use self::obfs::ObfsFactory;
 use self::protocol::{PacketProtocol, ProtocolFactory};
 use crate::addr_codec::{MAX_ADDR_LEN, SOCKS};
 use crate::ctx::{BuildCtx, BuildError};
-use crate::dgram::{Encoder, Opener, UdpRelay};
+use crate::dgram::{Encoder, Opener, UdpRelay, Unframe};
 use crate::node::Link;
 
 struct ShadowsocksR {
@@ -91,26 +91,47 @@ pub(crate) fn stream_udp(cipher: SsrCipher) -> SsrUdp {
 
 impl Encoder for SsrUdp {
     fn headroom(&self) -> usize {
-        MAX_ADDR_LEN + self.cipher.headroom()
+        MAX_ADDR_LEN + self.cipher.iv_len()
+    }
+
+    fn headroom_to(&self, dst: &Address) -> usize {
+        SOCKS.len(dst) + self.cipher.iv_len()
     }
 
     fn encode(&self, pkt: &mut PacketBuf, dst: &Address) -> io::Result<()> {
         let len = SOCKS.len(dst);
         SOCKS.write_into(dst, pkt.prepend(len))?;
+        if pkt.spare_mut().len() < self.protocol.sealed_tail().unwrap_or_default() {
+            return Err(crate::util::invalid_data("udp packet too large"));
+        }
         self.protocol.seal(pkt);
         self.cipher.seal_packet(pkt)
     }
+
+    fn unframe(&self) -> Option<Unframe<Self>> {
+        self.protocol.sealed_tail()?;
+        Some(|codec, pkt| {
+            codec.cipher.open_packet(pkt)?;
+            let tail = codec.protocol.sealed_tail().unwrap_or_default();
+            pkt.truncate(pkt.len().saturating_sub(tail));
+            strip_addr(pkt).map(drop)
+        })
+    }
+}
+
+fn strip_addr(pkt: &mut PacketBuf) -> io::Result<Address> {
+    let (addr, used) = SOCKS.parse(pkt.as_slice())?.ok_or_else(|| {
+        io::Error::new(io::ErrorKind::InvalidData, "short shadowsocksr udp packet")
+    })?;
+    pkt.consume(used);
+    Ok(addr)
 }
 
 impl Opener for SsrUdp {
     fn open(&self, pkt: &mut PacketBuf) -> io::Result<Address> {
         self.cipher.open_packet(pkt)?;
         self.protocol.open(pkt)?;
-        let (addr, used) = SOCKS.parse(pkt.as_slice())?.ok_or_else(|| {
-            io::Error::new(io::ErrorKind::InvalidData, "short shadowsocksr udp packet")
-        })?;
-        pkt.consume(used);
-        Ok(addr)
+        strip_addr(pkt)
     }
 }
 

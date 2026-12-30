@@ -30,7 +30,7 @@ The exact edges are in `xtask/src/layers.rs`. From the bottom up:
 | OS | `platform` | The `Platform` trait a host implements (`protect`, process lookup, default interface) and native system calls (sockopts, splice, tproxy, rlimits, owned mmap buffers) |
 | Sockets and crypto | `net`, `tls`, `netstack` | Socket factory, dialing, loopback guard, the relay; rustls and BoringSSL backends, fingerprints, REALITY, ECH; the user-space TCP/IP stack shared by TUN and WireGuard |
 | Links | `transport`, `quic`, `proxy` | ws, gRPC, h2, xhttp, obfs, ShadowTLS, sing-mux; QUIC for the outbounds and DNS: the quinn runtime on the engine's tasks, QUIC over a `PacketSession`, socket obfuscation and port hopping, congestion controllers, shared connections and streams; the outbound protocols and how a node's link is composed; behind `server`, the protocol servers a listener runs |
-| Mesh | `tsnet`, `mesh` | The Tailscale library, which `dylib` loads where it ships beside the core, and its C interface; the networks a device joins, their names, addresses and dials, over `proxy`'s stack |
+| Mesh | `tailscale`, `mesh` | A Tailscale node on the caller's packet stack and sockets: its control client, its paths to peers and its packet filter; the networks a device joins, their names, addresses and dials, over `proxy`'s stack |
 | Services | `download`, `dns`, `group` | HTTP client and bounded resource downloads; resolver, upstreams, fake-ip, cache; groups, providers, health checks |
 | Pipeline | `tunnel` | Pre-handle, sniff, route, dial, track, relay; UDP NAT; connection table |
 | Edges | `inbound`, `tun`, `mitm` | mixed/http/socks/redir/tproxy listeners, a profile's named listeners and tunnels, and the sockets protocol servers run on; TUN device, routes and stack driver; MITM, scripts, capture |
@@ -68,21 +68,30 @@ The control crates take what they need below `api` from the crate that owns it: 
    under a 5 s deadline. Within it, `net/src/dial.rs` tries each resolved address of the target or server (in order,
    all at once with `tcp-concurrent`; with both families the preferred one has 300 ms to win) and stops at a
    `no_retry` error or descriptor exhaustion. A failed dial is not retried; it is reported to the url-test, fallback
-   and load-balance groups on the chain. A chain through a smart group is the exception (`tunnel/src/smart.rs`):
+   and load-balance groups on the chain. MITM (`mitm/src/session/connect.rs`) dials again for a client it is to
+   decrypt, and only its first try may report a failed dial. A chain through a smart group is the exception
+   (`tunnel/src/smart.rs` connects, `group/src/outbounds/smart/dial.rs` says through which member and for how long):
    after a node-level failure (a timeout, a refused connect or another node error, not a target refusal) the
    group's next member is dialed, at most four more within the same 5 s, ejected members last. An attempt that a
-   member not yet tried, not ejected and with a route could still follow is bounded by the RTO of its member's
-   connect time (at least 1 s); a member that ran out of that bound while another then connected is reported as
-   failed. A group a selection holds on one member is not
+   member not yet tried, not ejected and with a route could still follow is bounded by what its member's connects
+   usually take, never above their RTO (at least 1 s); a member that ran out of that bound while another then
+   connected in its usual time is reported as failed. What a member left of its RTO is kept for it: the last other
+   member gets the time beyond that, and then the dial goes back to those it left early
+   (`group/src/smart/redial.rs`). Two of a dial that ran out, one of them before its RTO, mean a slow local network:
+   none is reported, and those left early get a longer bound next time. A group a selection holds on one member is not
    redialed.
 6. Track: the connection is registered in `ConnTable`, which owns metering and cancellation; dropping the
    registration removes it.
 7. Relay: `net/src/relay.rs` drives both directions in one task. Each ordinary read borrows a pooled buffer with a
    32 KiB fallback, reader/writer MTU sizing and writer headroom; the owner returns after the write. A bare TCP sink
    can batch eight owned reads without copying their payloads, draining on source Pending, EOF or error. Two bare
-   TCP sockets use `splice` from the first byte on Linux; a netstack connection to a direct socket is attached so the
-   stack moves bytes itself with no relay task. After one side's EOF the relay shuts the other's write side and runs
-   until the open direction ends on its own, with no timer.
+   TCP sockets use `splice` from the first byte on Linux, and on Windows move batches of up to 512 KiB once a
+   direction has carried 512,000 bytes (`net/src/relay/gather.rs`); a netstack connection to a direct socket is attached so the
+   stack moves bytes itself with no relay task. A layer that only puts a header in front (`HeadFirst`, `Kick`, a
+   `HeadRead` over `ReplyHead`) gives up the socket under it through `Stream::tcp`, each direction once its own header
+   is done, so plain VLESS over TCP then moves like a direct connection. After one side's EOF the relay shuts the
+   other's write side and runs until the open direction ends on its own, with no timer. A first stream that reports
+   `Stream::write_closed` (an HTTP/2 request whose client left before the answer) leaves no open direction to wait for.
 
 A config apply builds a new `tunnel::Runtime` and swaps it in. A TCP flow routes, dials and retries with its original
 runtime. After setting up the smart group tap, if any, the flow releases the runtime before relaying. DNS
@@ -98,21 +107,35 @@ The route decision and the outbound socket are two tables (`tunnel/src/udp/`): f
 destination) are routed once, and sessions keyed by (source, outbound) are shared, so each destination follows its
 own rule while the external mapping stays endpoint-independent. A protocol that can reach only one destination per
 session (plain vmess) adds the destination to the session key. One connection record per session. A task that runs
-only while there is UDP traffic sweeps idle flows and sessions once a second, and the NAT clock counts its ticks. A
+only while there are flows or sessions sleeps until the first of them may have expired, sweeps the tables, and sleeps
+until the next may; a new flow with an earlier end wakes it (`udp/sweep.rs`). Activity is kept in whole seconds, so an
+entry goes within a second after its limit. A
 flow's idle limit comes from its first datagram or else its destination port (`udp/idle.rs`); a session keeps the
 longest limit of any flow bound to it since it was made. An association (`udp/assoc.rs`), which every SOCKS5 relay and
 proxy-server UDP session opens, ends its sessions when it is closed, or once it is dropped and neither a flow being set
 up nor a drain of waiting datagrams holds its scope. A full flow table evicts the least recently active entry on
-each insert (as sing-tun's freelru does) from queues kept per sweep tick, moving the flows found active since to their newer tick, so a port scan does not rescan it for every
+each insert (as sing-tun's freelru does) from queues kept per second, moving the flows found active since to their newer second, so a port scan does not rescan it for every
 new flow. One eviction can move every entry first, under the queues' lock.
 
 The TUN driver hands each receive round to the tunnel as one batch (`udp/batch.rs`). Inside a `BatchRound`, datagrams
-for sessions that send in batches are copied into a per-thread buffer, chained per session, and each session's run is
-sent when the round ends. The round also keeps its last flow, so a run of datagrams to one flow skips the flow table,
+for sessions that send in batches stay in the driver's read buffer (`RoundPayload::keep`), chained per session, and each
+session's run is sent from there when the round ends; the driver reads the rest of the round behind them. IP fragments
+are gathered in a packet buffer, which is handed over whole; the round then pauses (`UdpRound::read`) to send that
+datagram behind those already held and give its buffer back. A session that rewrites the payload (Shadowsocks, SSR) names the front room it needs
+(`PacketSession::batch_room`): its datagrams are copied into packet buffers instead, framed there, and turned back
+into the payload when the socket is not ready. A batch carries no admission, so a session that tells `UdpTarget::exit`
+apart does not report `PacketSession::batches`. The round also keeps its last flow, so a run of datagrams to one flow skips the flow table,
 as sing-tun's `packetFlows` does; a flow this thread removes is forgotten at once, and another thread's removal
-reaches the round at the next round. Outside a round, sending tries `poll_send_with` inline and falls back to a bounded
-per-session queue. Each session has one receive task, unless its reply writer adopts it (`UdpReply::adopt`): the TUN
-driver then polls the session's replies in its own rounds, and a task only waits for the session to be closed.
+reaches the round at the next round. Outside a round, sending tries the borrowed datagram inline and copies it into a
+bounded per-session queue when the session is not ready. Each session has one receive task, which writes a reply back
+from the session's own buffer (`PacketSession::poll_lend`) and leaves it there while the client is not ready, unless
+its reply writer adopts it (`UdpReply::adopt`): the TUN driver then polls the session's replies in its own rounds, and
+a task only waits for the session to be closed.
+
+`poll_lend` hands its callback one datagram. A borrowed one the callback refuses stays with the session, which returns
+`Pending` and lends it again on the next call; the callback arranges that wake, and may close the session but not
+receive from it. `poll_target_slice` admits by `exit` alone, so a session whose admission checks more overrides it along
+with `poll_target_with`.
 
 UDP inbound loops charge tokio's cooperative budget per receive (`consume_budget`), because a socket that reports
 spurious readiness (Windows AFD) would otherwise hold a worker indefinitely.
@@ -142,17 +165,32 @@ read ahead. BoringSSL keeps its own object and moves to the engine at a quiescen
 allows it; a buffered, previously read or closing connection keeps its original object behind the plain-lock
 fallback. Vision's explicit record-boundary connection and REALITY already own their records.
 
+A new outbound protocol is led by the compiler through `ProxyKind`, its builder and the notes of
+`config/src/proxy/warn.rs`. These places say nothing when it is left out:
+
+- its name in `T0_PROXY_TYPES` or `T1_PROXY_TYPES` and its arm in `parse_typed` (`config/src/proxy/parse.rs`), without
+  which the node is one of an unknown type;
+- `share_link/encode.rs` and `share_link/decode.rs` in `config`, when the protocol has a share link;
+- the defaults of `Outbound` (`common/src/outbound.rs`): `idle` when it keeps a connection open for later streams, or that
+  connection never closes on a node nothing leads to any more; `reset_sessions` and `link_changed` when it holds
+  sessions that a change of network breaks.
+
 ## TUN
 
 `concord-tun` opens the device (Linux with offload and one queue per worker, utun, wintun), installs routes and runs
 the stack driver over `concord-netstack`, Concord's own TCP stack. Flows go to the tunnel through `FlowHandler`
-like any inbound. Receive rings are owned mmaps that opt out of transparent huge pages.
+like any inbound. The read buffer is an owned mmap that opts out of transparent huge pages; once a round has read more
+than one slot into it, it is replaced after the device has been quiet for `RX_IDLE`, or as soon as the driver has
+nothing to do under memory pressure. Transmit slots that grew to hold a segmented frame go back to the MTU then too.
 
 The driver is one Tokio task per queue (`tun/src/stack/driver.rs`). Each poll runs rounds of device reads, stack
 input, timers and transmit until nothing is left or Tokio's cooperative budget, which every device read and write
 draws on, is spent, and a poll that still has work wakes itself, which puts it behind the worker's other tasks. A
 round reads at most `RX_BATCH` packets; on macOS, the one device that returns more than one packet per read, a read
-asks for `RX_BATCH_START` at first, twice as many after a full read and half as many after one under half full. Before each pass it drains its own poller under `OwnWake`
+asks for `RX_BATCH_START` at first, twice as many after a full read and half as many after one under half full. A TCP
+segment goes to the device straight from its send queue while nothing waits ahead of it, except on macOS where a batch
+would carry it. Such a write draws on the budget but does not stop at its end, since a refused segment would only be
+copied into the transmit pool; without offload a round instead ends after as many packets as the pool holds. Before each pass it drains its own poller under `OwnWake`
 (`stack/own_wake.rs`), so the wakes that drain raises for the driver itself do not send it back through the
 scheduler. On Linux and Android the device and the sockets of adopted sessions sit on a queue poller
 (`tun/src/reactor.rs`): while the driver is busy they stay there, and when it goes idle `Reactor::set_busy` parks on
@@ -171,14 +209,16 @@ nodes, resolver and groups get one whose tasks end when that part is dropped or 
 connection table get one the stop leaves alone, because closing every connection ends their flows. The listeners,
 the TUN stack and MITM outlive a shutdown, so they take the config's `Tasks` each time they start or apply, not once:
 the stop is replaced at shutdown, and what they leave running (accepted connections, DNS answers, sessions) ends with
-it. The engine's own work runs on its `Tasks` too. xtask's `task_owner` test keeps `tokio::spawn`, runtime handles,
-`JoinSet` and `TokioExecutor` out of `proxy`, `quic`, `mesh`, `transport`, `net`, `tls`, `dns`, `group`, `tunnel`, `inbound`,
-`tun`, `mitm`, `engine` and `api`, and out of `controller`, whose sessions run on a `Tasks` over its listener's own
-tracker and have ended before `serve` moves the listener or returns. No tracker holds a `std::thread`, and shutdown does not
+it. The engine's own work runs on its `Tasks` too. xtask's `task_owner` test finds each path and import of
+`tokio::spawn`, runtime handles, `JoinSet` and `TokioExecutor` in every crate but `test-support`, and fails on one its list
+does not give a reason for; it does not recognise a method call, such as a spawn on a handle a listed import brought in,
+nor look inside the macros it lists as spawning nothing.
+`controller`'s sessions run on a `Tasks` over its listener's own tracker and have ended before `serve` moves the
+listener or returns. No tracker holds a `std::thread`, and shutdown does not
 wait for one. Those there are, each for its stack size or because it blocks: a profile's parse (`engine/src/ops.rs`);
 in MITM a script's run, the modules' compile, the script store's flush and a jq body rewrite, which owns its body
-budget and jq slot until it exits, so a rewrite that times out only stops being waited for; the Tailscale library's
-stop; the first load of the system roots; the network watch; and on Windows the watch over the TUN's binding.
+budget and jq slot until it exits, so a rewrite that times out only stops being waited for; the first load of the
+system roots; the network watch; and on Windows the watch over the TUN's binding.
 
 What the engine runs has one of three lifetimes, and a new service picks one:
 
@@ -191,8 +231,8 @@ What the engine runs has one of three lifetimes, and a new service picks one:
   MITM's scheduled scripts. An apply opens them only while the core runs. Android's TUN comes and
   goes with `tun.start` and `tun.stop` instead, and its stop ends the run.
 
-A stop leaves established connections relaying. A new service starts and stops where the Go core's counterpart does;
-a departure needs a reason the Go behaviour is wrong for the host and an entry in `reference-choices.md`, as
+A stop leaves established connections relaying. A new service starts and stops where mihomo's counterpart does; a
+departure needs a reason mihomo's behaviour is wrong for the host and an entry in `reference-choices.md`, as
 `dns.listen` has. `engine::lifecycle_tests` walks apply, start, stop and start again and fails when a port or a
 task begun by a start outlives the stop.
 

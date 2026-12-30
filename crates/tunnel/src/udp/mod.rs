@@ -5,22 +5,24 @@ use std::hash::{BuildHasherDefault, Hasher};
 use std::io;
 use std::marker::PhantomData;
 use std::net::{IpAddr, SocketAddr};
-use std::ops::ControlFlow;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
-use std::sync::{Arc, Mutex, RwLock, Weak};
+use std::ops::{ControlFlow, Range};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, OnceLock, RwLock, Weak};
 use std::task::{Context, Poll, Waker};
 use std::time::Duration;
 
 use arc_swap::ArcSwap;
 use concord_common::addr::unmap;
-use concord_common::packet::{Datagram, PacketSession, RecvBatch, UdpTarget, is_gone, recv_packet};
+use concord_common::packet::{
+    Datagram, HeldDatagram, PacketSession, RecvBatch, UdpTarget, is_gone,
+};
 use concord_common::sync::{lock, read, write};
 use concord_common::task::until_cancelled;
 use concord_common::{
     Address, ConnEnd, ConnStep, EndReason, FlowMeta, Outbound, PacketBuf, UdpFlow, UdpPayload,
     UdpReply,
 };
-use concord_group::Touch;
+use concord_group::{SmartFlow, Touch};
 use dashmap::DashMap;
 use tokio::sync::Notify;
 #[cfg(test)]
@@ -31,7 +33,7 @@ use tokio_util::sync::CancellationToken;
 use self::assoc::AssocScope;
 pub(crate) use self::assoc::open_assoc;
 pub(crate) use self::batch::BatchRound;
-use self::batch::{flush_batch, forget_round_flow, is_staged, stage, take_round_flow};
+use self::batch::{forget_round_flow, is_staged, stage, take_round_flow};
 #[cfg(test)]
 use self::idle::UDP_IDLE;
 pub(crate) use self::idle::idle_for;
@@ -39,7 +41,7 @@ pub(crate) use self::nat::{UdpNat, handle};
 #[cfg(test)]
 use self::recv::{adopt, receive_loop};
 use self::session::{Overflow, hand_over, poll_inline, send_failed, session_for};
-use self::sweep::start_scanner;
+use self::sweep::sweep_by;
 use crate::flow::{FlowState, pre_handle};
 use crate::route::{Decision, route};
 use crate::runtime::{Inner, Runtime};
@@ -57,7 +59,6 @@ mod recv;
 mod session;
 mod sweep;
 
-const ASSOCIATE_TIMEOUT: Duration = Duration::from_secs(5);
 /// mihomo's per-session sender holds 128 datagrams (`senderCapacity` in tunnel.go); a
 /// queued one keeps only its bytes.
 pub(crate) const PENDING_CAPACITY: usize = 128;
@@ -121,6 +122,13 @@ enum Queued {
 impl Queued {
     fn unsent(payload: &[u8]) -> Self {
         Queued::Bytes(payload.into())
+    }
+
+    fn as_slice(&self) -> &[u8] {
+        match self {
+            Queued::Bytes(bytes) => bytes,
+            Queued::Polled(packet) => packet.as_slice(),
+        }
     }
 
     fn into_packet(self) -> PacketBuf {
@@ -194,9 +202,12 @@ struct Flow {
     phase: RwLock<FlowPhase>,
     pending: Mutex<Pending>,
     sniffed: Notify,
+    /// In seconds of `UdpNat::now`, as every `last_active`.
     last_active: AtomicU32,
-    /// In sweep ticks.
+    /// In seconds.
     idle: AtomicU32,
+    /// Set for a QUIC flow through a smart group.
+    tap: OnceLock<Box<SmartFlow>>,
 }
 
 impl Flow {
@@ -209,8 +220,19 @@ impl Flow {
             }),
             sniffed: Notify::new(),
             last_active: AtomicU32::new(now),
-            idle: AtomicU32::new(idle::ticks(idle)),
+            idle: AtomicU32::new(idle::seconds(idle)),
+            tap: OnceLock::new(),
         })
+    }
+
+    fn answered(&self) {
+        if let Some(tap) = self.tap.get() {
+            tap.on_download();
+        }
+    }
+
+    fn end(&self) -> u32 {
+        idle::end(&self.last_active, &self.idle)
     }
 
     fn check_ready(&self) -> ControlFlow<Option<(Arc<Session>, UdpTarget)>> {
@@ -463,13 +485,14 @@ impl Session {
 
 #[cfg(test)]
 pub(crate) mod tests {
+    use std::cell::Cell;
     use std::collections::VecDeque;
     use std::sync::atomic::AtomicUsize;
     use std::task::Poll;
 
     use concord_common::{
-        ConnRecord, InboundInfo, InboundKind, Network, NullSink, Outbound, Replies, ReplyOut,
-        ReplySource,
+        ConnRecord, FlowHandler, InboundInfo, InboundKind, Network, NullSink, Outbound, Replies,
+        ReplyOut, ReplySource, RoundPayload, UdpRound,
     };
     use concord_net::LoopbackGuard;
     use tokio::time::sleep;
@@ -478,13 +501,15 @@ pub(crate) mod tests {
 
     use super::batch::{BATCH, BATCH_DATAGRAMS};
     use super::nat::deliver;
-    use super::session::retire;
+    use super::session::{hand_over, retire};
     use super::*;
     use crate::runtime::Tunnel;
     use crate::table::ConnTable;
 
     mod alloc;
     mod assoc;
+    mod expiry;
+    mod lend;
     pub(crate) mod lifecycle;
     mod quic_block;
 
@@ -536,9 +561,13 @@ pub(crate) mod tests {
         stall_once: AtomicBool,
         sent: Mutex<Vec<(usize, Vec<u8>)>>,
         batches: bool,
+        /// Frames a batch where it is held, given this much front room, with one byte of it.
+        in_place: Option<usize>,
         /// How many of each batch call to take; an empty script takes them all, 0 is Pending.
         accepts: Mutex<VecDeque<usize>>,
         batched: Mutex<Vec<Vec<Vec<u8>>>>,
+        /// Where each payload in `batched` lay when it was sent.
+        lay_at: Mutex<Vec<usize>>,
         recv_batches: bool,
         recv_error: Option<io::ErrorKind>,
         arriving: Mutex<VecDeque<(Vec<u8>, SocketAddr)>>,
@@ -607,6 +636,10 @@ pub(crate) mod tests {
             }
         }
 
+        fn headroom(&self) -> usize {
+            PacketBuf::DEFAULT_HEADROOM
+        }
+
         fn close(&self) {
             self.closed.store(true, Ordering::Relaxed);
         }
@@ -633,8 +666,41 @@ pub(crate) mod tests {
             if take == 0 {
                 return Poll::Pending;
             }
+            let lay_at = batch[..take].iter().map(|d| d.payload.as_ptr() as usize);
+            lock(&self.lay_at).extend(lay_at);
             let payloads = batch[..take].iter().map(|d| d.payload.to_vec()).collect();
             lock(&self.batched).push(payloads);
+            Poll::Ready(Ok(take))
+        }
+
+        fn batch_room(&self) -> Option<usize> {
+            self.in_place
+        }
+
+        /// `LOST` cannot be turned back into its payload.
+        fn poll_send_in_place(
+            &self,
+            _cx: &mut Context<'_>,
+            batch: &mut [HeldDatagram],
+        ) -> Poll<io::Result<usize>> {
+            for held in batch.iter_mut().filter(|held| !held.framed) {
+                assert!((1..=self.in_place.unwrap()).contains(&held.packet.headroom()));
+                assert_eq!(held.packet.len(), held.payload_len);
+                held.packet.prepend(1).fill(b'+');
+                held.framed = true;
+            }
+            let take = lock(&self.accepts).pop_front();
+            let take = take.unwrap_or(batch.len()).min(batch.len());
+            if take == 0 {
+                for held in batch {
+                    held.framed = held.packet.as_slice() == b"+LOST";
+                    held.packet.consume(usize::from(!held.framed));
+                }
+                return Poll::Pending;
+            }
+            let wire = batch[..take].iter().map(|held| held.packet.as_slice());
+            lock(&self.lay_at).extend(wire.clone().map(|wire| wire[1..].as_ptr() as usize));
+            lock(&self.batched).push(wire.map(<[u8]>::to_vec).collect());
             Poll::Ready(Ok(take))
         }
 
@@ -690,6 +756,7 @@ pub(crate) mod tests {
         fn poll_write_back(
             &self,
             cx: &mut Context<'_>,
+            _ticket: Option<&mut concord_common::waiters::Ticket>,
             payload: &[u8],
             _from: &Address,
         ) -> Poll<io::Result<()>> {
@@ -725,6 +792,7 @@ pub(crate) mod tests {
         fn poll_write_back(
             &self,
             _cx: &mut Context<'_>,
+            _ticket: Option<&mut concord_common::waiters::Ticket>,
             _payload: &[u8],
             _from: &Address,
         ) -> Poll<io::Result<()>> {
@@ -847,7 +915,7 @@ pub(crate) mod tests {
             restore: Restores::default(),
             flows: Mutex::new(Some(HashMap::new())),
             last_active: AtomicU32::new(0),
-            idle: AtomicU32::new(idle::ticks(UDP_IDLE)),
+            idle: AtomicU32::new(idle::seconds(UDP_IDLE)),
             overflow: Overflow::default(),
             ended: AtomicBool::new(false),
             replies: Mutex::new(None),
@@ -941,7 +1009,8 @@ pub(crate) mod tests {
             }),
             sniffed: Notify::new(),
             last_active: AtomicU32::new(0),
-            idle: AtomicU32::new(idle::ticks(UDP_IDLE)),
+            idle: AtomicU32::new(idle::seconds(UDP_IDLE)),
+            tap: OnceLock::new(),
         })
     }
 
@@ -953,7 +1022,8 @@ pub(crate) mod tests {
     }
 
     fn send(inner: &Arc<Inner>, session: &Arc<Session>, payload: UdpPayload<'_>, target: &Address) {
-        session::send(inner, session, payload, socket_of(target).into());
+        let now = inner.nat.now();
+        session::send(inner, session, now, payload, socket_of(target).into());
     }
 
     #[tokio::test]
@@ -1044,7 +1114,7 @@ pub(crate) mod tests {
             addr: socket_of(&target()),
             exit: false,
         };
-        super::session::send(&inner, &session, UdpPayload::Borrowed(b"x"), target);
+        super::session::send(&inner, &session, 0, UdpPayload::Borrowed(b"x"), target);
         timeout(Duration::from_secs(5), async {
             while lock(&wire.sent).is_empty() {
                 tokio::task::yield_now().await;
@@ -1107,14 +1177,14 @@ pub(crate) mod tests {
         (client, ended, inner)
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn a_reply_keeps_the_flow_it_answers_alive() {
         let (_tunnel, inner) = inner();
         let wire = Arc::new(Wire::default());
         lock(&wire.incoming).push_back(target());
         let client = Arc::new(Client::default());
         let session = session(&inner, wire, client.clone());
-        inner.nat.clock.store(42, Ordering::Relaxed);
+        tokio::time::advance(Duration::from_secs(42)).await;
         let id = FlowId {
             src: source(),
             conn: 0,
@@ -1292,6 +1362,118 @@ pub(crate) mod tests {
         );
     }
 
+    fn read_in<'a>(buffer: &'a [u8], at: Range<usize>, kept: &'a Cell<bool>) -> UdpPayload<'a> {
+        let start = at.start;
+        UdpPayload::Round(RoundPayload::new(&buffer[at], start, kept))
+    }
+
+    #[tokio::test]
+    async fn a_rounds_datagrams_are_sent_from_where_they_were_read() {
+        let (_tunnel, inner) = inner();
+        let wire = batching();
+        let session = session(&inner, wire.clone(), Arc::default());
+        let buffer: Vec<u8> = (0..=255).cycle().take(70_000).collect();
+        let kept = Cell::new(false);
+        let read = [28..29, 100..100, 200..65_707, 65_800..65_803];
+
+        let round = BatchRound::begin(&inner);
+        for at in &read {
+            let payload = read_in(&buffer, at.clone(), &kept);
+            send(&inner, &session, payload, &target());
+        }
+        send(
+            &inner,
+            &session,
+            UdpPayload::Borrowed(b"rebuilt"),
+            &target(),
+        );
+        send(
+            &inner,
+            &session,
+            read_in(&buffer, 66_000..66_001, &kept),
+            &target(),
+        );
+        assert!(kept.get());
+        assert_eq!(held().0, b"rebuilt".len(), "a datagram was copied");
+        round.finish(&buffer);
+
+        let mut expected: Vec<_> = read.iter().map(|at| buffer[at.clone()].to_vec()).collect();
+        expected.extend([b"rebuilt".to_vec(), buffer[66_000..66_001].to_vec()]);
+        assert_eq!(payloads(&wire), [expected]);
+        let lay_at = lock(&wire.lay_at);
+        let starts = [(0, 28), (2, 200), (3, 65_800), (5, 66_000)];
+        for (index, start) in starts {
+            assert_eq!(lay_at[index], buffer[start..].as_ptr() as usize);
+        }
+        assert_eq!(held(), (0, 0, 0));
+    }
+
+    #[tokio::test]
+    async fn what_a_full_socket_leaves_survives_the_next_read_into_the_buffer() {
+        let (_tunnel, inner) = inner();
+        let wire = batching();
+        lock(&wire.accepts).extend([2, 0]);
+        let session = session(&inner, wire.clone(), Arc::default());
+        let mut buffer = b"abcd".to_vec();
+        let kept = Cell::new(false);
+
+        let round = BatchRound::begin(&inner);
+        for at in 0..4 {
+            send(
+                &inner,
+                &session,
+                read_in(&buffer, at..at + 1, &kept),
+                &target(),
+            );
+        }
+        round.finish(&buffer);
+        buffer.fill(b'!');
+        sent_count(&wire, 2).await;
+
+        assert_eq!(payloads(&wire), [vec![b"a".to_vec(), b"b".to_vec()]]);
+        assert_eq!(per_packet(&wire), [b"c".to_vec(), b"d".to_vec()]);
+    }
+
+    #[tokio::test]
+    async fn a_datagram_keeps_its_place_when_another_thread_starts_sending_in_the_round() {
+        let (_tunnel, inner) = inner();
+        let wire = batching();
+        let session = session(&inner, wire.clone(), Arc::default());
+        let buffer = b"ab".to_vec();
+        let kept = Cell::new(false);
+
+        let round = BatchRound::begin(&inner);
+        send(&inner, &session, read_in(&buffer, 0..1, &kept), &target());
+        assert!(session.overflow.claim((), |()| []).is_some());
+        send(&inner, &session, read_in(&buffer, 1..2, &kept), &target());
+        round.finish(&buffer);
+        hand_over(&inner, &session, std::iter::empty());
+        sent_count(&wire, 2).await;
+
+        assert!(payloads(&wire).is_empty());
+        assert_eq!(per_packet(&wire), [b"a".to_vec(), b"b".to_vec()]);
+    }
+
+    #[tokio::test]
+    async fn a_session_closed_in_a_round_leaves_nothing_of_the_buffer_waiting() {
+        let (_tunnel, inner) = inner();
+        let (closed, open) = (batching(), batching());
+        let one = session(&inner, closed.clone(), Arc::default());
+        let two = session(&inner, open.clone(), Arc::default());
+        let buffer = b"ab".to_vec();
+        let kept = Cell::new(false);
+
+        let round = BatchRound::begin(&inner);
+        send(&inner, &one, read_in(&buffer, 0..1, &kept), &target());
+        send(&inner, &two, read_in(&buffer, 1..2, &kept), &target());
+        one.registration.tracked().record.close();
+        round.finish(&buffer);
+
+        assert!(payloads(&closed).is_empty() && one.overflow.idle());
+        assert_eq!(payloads(&open), [vec![b"b".to_vec()]]);
+        assert_eq!(held(), (0, 0, 0));
+    }
+
     #[tokio::test]
     async fn outside_a_round_each_datagram_leaves_at_once() {
         let (_tunnel, inner) = inner();
@@ -1385,8 +1567,151 @@ pub(crate) mod tests {
         );
     }
 
+    fn framing() -> Arc<Wire> {
+        Arc::new(Wire {
+            batches: true,
+            in_place: Some(1),
+            ..Wire::default()
+        })
+    }
+
     #[tokio::test]
-    async fn a_session_past_the_batch_limit_sends_early_in_order() {
+    async fn a_datagram_near_the_longest_is_held_whole_behind_a_long_front_room() {
+        let (_tunnel, inner) = inner();
+        let wire = Arc::new(Wire {
+            batches: true,
+            in_place: Some(2000),
+            ..Wire::default()
+        });
+        let session = session(&inner, wire.clone(), Arc::default());
+        let sent = [100, 65_000, 65_500].map(|len| vec![b'x'; len]);
+
+        let round = BatchRound::begin(&inner);
+        for payload in &sent {
+            send(&inner, &session, UdpPayload::Borrowed(payload), &target());
+        }
+        drop(round);
+
+        let framed = sent.map(|payload| [b"+", &payload[..]].concat());
+        assert!(payloads(&wire) == [framed.to_vec()]);
+    }
+
+    #[tokio::test]
+    async fn what_a_full_socket_leaves_framed_in_place_waits_as_its_payload() {
+        let (_tunnel, inner) = inner();
+        let wire = framing();
+        lock(&wire.accepts).extend([2, 0]);
+        let session = session(&inner, wire.clone(), Arc::default());
+
+        let round = BatchRound::begin(&inner);
+        for payload in [&b"a"[..], b"b", b"c", b"LOST", b"d"] {
+            send(&inner, &session, UdpPayload::Borrowed(payload), &target());
+        }
+        drop(round);
+        assert_eq!(held(), (0, 0, 0));
+        let waiting: Vec<_> = lock(&session.overflow.queue)
+            .iter()
+            .map(|(queued, _)| match queued {
+                Queued::Bytes(bytes) => bytes.to_vec(),
+                Queued::Polled(_) => panic!("a whole packet buffer waits"),
+            })
+            .collect();
+        assert_eq!(waiting, [b"c", b"d"]);
+        sent_count(&wire, 2).await;
+
+        assert_eq!(payloads(&wire), [vec![b"+a".to_vec(), b"+b".to_vec()]]);
+        assert_eq!(per_packet(&wire), [b"c".to_vec(), b"d".to_vec()]);
+        let record = &session.registration.tracked().record;
+        assert_eq!(record.upload.load(Ordering::Relaxed), 4);
+    }
+
+    /// Reads twice into one buffer, and hands over a datagram in its own buffer between.
+    struct TwoReads<'a> {
+        inner: &'a Arc<Inner>,
+        session: &'a Arc<Session>,
+        buffer: Vec<u8>,
+        kept: Cell<bool>,
+        whole: Option<PacketBuf>,
+    }
+
+    impl UdpRound for TwoReads<'_> {
+        fn read(&mut self) -> bool {
+            let whole = self.whole.take();
+            let goes_on = whole.is_some();
+            self.buffer = if goes_on { b"ab" } else { b"cd" }.to_vec();
+            for at in 0..2 {
+                let payload = read_in(&self.buffer, at..at + 1, &self.kept);
+                send(self.inner, self.session, payload, &target());
+            }
+            if let Some(whole) = whole {
+                let payload = UdpPayload::Owned(whole);
+                send(self.inner, self.session, payload, &target());
+            }
+            goes_on
+        }
+
+        fn buffer(&self) -> &[u8] {
+            &self.buffer
+        }
+    }
+
+    #[tokio::test]
+    async fn an_owned_datagram_leaves_from_its_buffer_with_those_before_it_as_the_round_goes_on() {
+        for (wire, front) in [(batching(), ""), (framing(), "+")] {
+            let (tunnel, inner) = inner();
+            let session = session(&inner, wire.clone(), Arc::default());
+            let mut whole = PacketBuf::with_headroom(1);
+            whole.extend_from_slice(b"whole");
+            let lies_at = whole.as_slice().as_ptr() as usize;
+
+            tunnel.udp_round(&mut TwoReads {
+                inner: &inner,
+                session: &session,
+                buffer: Vec::new(),
+                kept: Cell::new(false),
+                whole: Some(whole),
+            });
+
+            let framed = |payloads: &[&str]| -> Vec<Vec<u8>> {
+                let framed = payloads.iter().map(|payload| format!("{front}{payload}"));
+                framed.map(String::into_bytes).collect()
+            };
+            let expected = [framed(&["a", "b", "whole"]), framed(&["c", "d"])];
+            assert_eq!(payloads(&wire), expected);
+            assert_eq!(lock(&wire.lay_at)[2], lies_at, "the datagram was copied");
+            assert_eq!(held(), (0, 0, 0));
+        }
+    }
+
+    #[tokio::test]
+    async fn a_round_over_several_framing_sessions_sends_all_in_order_and_bounds_its_buffers() {
+        let (_tunnel, inner) = inner();
+        let wires = [framing(), framing()];
+        let sessions = wires
+            .each_ref()
+            .map(|wire| session(&inner, wire.clone(), Arc::default()));
+        let all: Vec<Vec<u8>> = (0..50u8).map(|i| vec![i; 3]).collect();
+
+        let round = BatchRound::begin(&inner);
+        for payload in &all {
+            for session in &sessions {
+                send(&inner, session, UdpPayload::Borrowed(payload), &target());
+            }
+        }
+        let (bytes, staged, _) = held();
+        assert_eq!(staged, 100);
+        assert_eq!(bytes, 3 * (100 - BATCH_DATAGRAMS));
+        drop(round);
+
+        let framed: Vec<_> = all.iter().map(|p| [b"+", &p[..]].concat()).collect();
+        for wire in &wires {
+            assert_eq!(payloads(wire), std::slice::from_ref(&framed));
+        }
+        assert_eq!(held(), (0, 0, 0));
+    }
+
+    #[tokio::test]
+    async fn a_session_past_the_batch_limit_sends_twice_in_order() {
         let (_tunnel, inner) = inner();
         let wire = batching();
         let session = session(&inner, wire.clone(), Arc::default());
@@ -1398,7 +1723,6 @@ pub(crate) mod tests {
         for payload in &all {
             send(&inner, &session, UdpPayload::Borrowed(payload), &target());
         }
-        assert_eq!(payloads(&wire).len(), 1);
         drop(round);
 
         let calls = payloads(&wire);

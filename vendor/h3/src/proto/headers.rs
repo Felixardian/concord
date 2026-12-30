@@ -204,7 +204,9 @@ impl Iterator for HeaderIter {
 impl TryFrom<Vec<HeaderField>> for Header {
     type Error = HeaderError;
     fn try_from(headers: Vec<HeaderField>) -> Result<Self, Self::Error> {
-        let mut fields = HeaderMap::with_capacity(headers.len());
+        // Concord: a peer picks how many fields it sends, and past what a map holds these panic.
+        let too_many = |err: header::MaxSizeReached| HeaderError::InvalidRequest(err.into());
+        let mut fields = HeaderMap::try_with_capacity(headers.len()).map_err(too_many)?;
         let mut pseudo = Pseudo::default();
 
         for field in headers.into_iter() {
@@ -231,7 +233,7 @@ impl TryFrom<Vec<HeaderField>> for Header {
                     pseudo.len += 1;
                 }
                 Field::Header((n, v)) => {
-                    fields.append(n, v);
+                    fields.try_append(n, v).map_err(too_many)?;
                 }
                 Field::Protocol(p) => {
                     pseudo.protocol = Some(p);

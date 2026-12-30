@@ -3,6 +3,7 @@ use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll, ready};
 
+use concord_common::stream_buffer::{self, BufferRequirements, StreamBuffer};
 use concord_common::sync::lock;
 use concord_common::{BoxRead, BoxStream, BoxWrite, Stream, Tasks, shared};
 use futures_util::task::AtomicWaker;
@@ -381,8 +382,26 @@ impl AsyncWrite for LazyWrite {
 }
 
 impl Stream for LazyWs {
-    concord_common::stream_policy!(own: into_split;
-        default: read_requirements, write_requirements, poll_read_buffer, poll_write_buffer, tcp, peer_addr, needs_handshake, direct, into_tcp);
+    concord_common::stream_policy!(own: into_split, write_requirements, poll_write_buffer;
+        default: read_requirements, poll_read_buffer, tcp, peer_addr, needs_handshake, direct, into_tcp, write_closed);
+
+    fn write_requirements(&self) -> BufferRequirements {
+        match &self.state {
+            State::Ready(io) => io.write_requirements(),
+            _ => BufferRequirements::default(),
+        }
+    }
+
+    fn poll_write_buffer(
+        &mut self,
+        cx: &mut Context<'_>,
+        buffer: &mut StreamBuffer,
+    ) -> Poll<io::Result<usize>> {
+        match &mut self.state {
+            State::Ready(io) => io.poll_write_buffer(cx, buffer),
+            _ => stream_buffer::poll_write_buffer(self, cx, buffer),
+        }
+    }
 
     fn into_split(self: Box<Self>) -> (BoxRead, BoxWrite) {
         let LazyWs { state, max, shared } = *self;

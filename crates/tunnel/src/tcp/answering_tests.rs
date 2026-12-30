@@ -167,7 +167,12 @@ fn answering(fail: Option<io::ErrorKind>) -> Flow {
         inner: far,
         seen: seen.clone(),
     };
-    tunnel.handle_tcp_answering(meta, Box::new(stream), Box::new(Recorder(refused.clone())));
+    tunnel.handle_tcp_answering(
+        meta,
+        Box::new(stream),
+        Box::new(Recorder(refused.clone())),
+        Default::default(),
+    );
     Flow {
         tunnel,
         held,

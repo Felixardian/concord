@@ -1,15 +1,22 @@
 use std::sync::Arc;
 use std::time::Duration;
 
+use concord_common::Network;
 use indexmap::IndexMap;
 use indexmap::map::Entry;
 
 use super::flow::{FlowEnd, FlowRef};
 use super::node::{NodeState, Rtt};
 use super::owner::Probe;
+use super::record::{self, Record};
 use super::select::Summary;
 use super::site::SiteBook;
-use super::{Actions, Arbitrate, CandidateView, NO_RESPONSE, SITE_LIMIT, Settings, Stamp};
+use super::wait::{Level, millis};
+use super::{
+    Actions, Arbitrate, CandidateView, Cut, Learned, NO_RESPONSE, SITE_LIMIT, Salt, Settings,
+    SiteKey, Stamp, TRIAL_MISSES,
+};
+use crate::members::Names;
 
 #[cfg(test)]
 std::thread_local! {
@@ -24,8 +31,11 @@ pub(crate) fn take_align_scans() -> usize {
 #[derive(Clone, PartialEq, Eq, Hash)]
 pub(super) struct Failure {
     pub node: Arc<str>,
-    pub site: Option<Arc<str>>,
+    pub network: Network,
+    pub site: Option<SiteKey>,
     pub site_level: bool,
+    /// The attempt was given less time than it used to be: the first alone neither ejects nor demotes.
+    pub cut: Cut,
 }
 
 struct Held {
@@ -42,15 +52,23 @@ struct Running {
 }
 
 #[derive(Default)]
-pub(super) struct Book {
+pub(super) struct Side {
     /// In member order once a touching pick synced it, so a pick reads each member's state by position.
     pub nodes: IndexMap<Arc<str>, NodeState>,
     synced_members: Option<u64>,
+    names: Arc<Names>,
     /// The same probe table fixes both membership and delays. Only time-invariant scores qualify.
     cached: Option<(Arc<[Probe]>, Summary)>,
     pub sites: SiteBook,
     pub default: Option<Arc<str>>,
     runner_up: Option<Arc<str>>,
+    pub misses: u8,
+}
+
+#[derive(Default)]
+pub(super) struct Book {
+    pub tcp: Side,
+    pub udp: Side,
     pending: IndexMap<Failure, Held>,
     running: Option<Running>,
     tokens: u64,
@@ -59,9 +77,13 @@ pub(super) struct Book {
     /// Witnesses that failed alongside their suspect, passed over until a test of theirs passes.
     failed_witnesses: Vec<Arc<str>>,
     outbox: Actions,
+    salt: Salt,
+    /// What the file holds of this network, until all members it may know are there to take it over: those of a
+    /// provider come after the group. `None` before it was read.
+    inherited: Option<Vec<u8>>,
 }
 
-impl Book {
+impl Side {
     pub fn node_mut(&mut self, name: &Arc<str>, now: Stamp) -> &mut NodeState {
         match self.nodes.entry(name.clone()) {
             Entry::Occupied(entry) => entry.into_mut(),
@@ -73,21 +95,10 @@ impl Book {
         }
     }
 
-    pub fn arc(&self, name: &str) -> Arc<str> {
-        self.nodes
-            .get_key_value(name)
-            .map_or_else(|| Arc::from(name), |(key, _)| key.clone())
-    }
-
-    /// Merges what flow events left behind into what this call returns.
-    pub fn finish(&mut self, mut actions: Actions) -> Actions {
-        let stashed = std::mem::take(&mut self.outbox);
-        actions.merge(stashed);
-        actions
-    }
-
-    pub fn stash(&mut self, actions: Actions) {
-        self.outbox.merge(actions);
+    /// Another member has taken the name of `node` since.
+    fn is_replaced(&self, node: &Arc<str>) -> bool {
+        let held = self.nodes.get_key_value(&**node);
+        held.is_some_and(|(held, _)| !Arc::ptr_eq(held, node) && !self.names.is_current(node))
     }
 
     pub fn is_synced(&self, candidates: &CandidateView<'_>) -> bool {
@@ -118,10 +129,10 @@ impl Book {
                 self.nodes
                     .get_index(index)
                     .zip(candidates.name(index))
-                    .is_some_and(|((held, _), name)| Arc::ptr_eq(held, name) || held == name)
+                    .is_some_and(|((held, _), name)| Arc::ptr_eq(held, name))
             });
         if matches {
-            self.synced_members = Some(candidates.id());
+            self.synced_with(candidates);
             return true;
         }
         self.sync_members(candidates, now);
@@ -132,28 +143,27 @@ impl Book {
     pub fn sync_members(&mut self, candidates: &CandidateView<'_>, now: Stamp) {
         self.cached = None;
         let mut old = std::mem::take(&mut self.nodes);
-        self.nodes = (0..candidates.len())
-            .filter_map(|index| {
-                let name = candidates.name(index)?;
-                let state = old
-                    .swap_remove(&**name)
-                    .unwrap_or_else(|| NodeState::new(now));
-                Some((name.clone(), state))
-            })
-            .collect();
-        self.retain_failed_witnesses();
+        self.nodes.reserve(candidates.len());
+        for name in (0..candidates.len()).filter_map(|index| candidates.name(index)) {
+            let Entry::Vacant(entry) = self.nodes.entry(name.clone()) else {
+                continue;
+            };
+            entry.insert(match old.swap_remove_entry(&**name) {
+                Some((held, mut state)) => {
+                    if !Arc::ptr_eq(&held, name) {
+                        state.rebuilt(now);
+                    }
+                    state
+                }
+                None => NodeState::new(now),
+            });
+        }
+        self.synced_with(candidates);
+    }
+
+    fn synced_with(&mut self, candidates: &CandidateView<'_>) {
         self.synced_members = Some(candidates.id());
-    }
-
-    #[cfg(test)]
-    pub fn set_runner_up(&mut self, name: Option<Arc<str>>) {
-        self.runner_up = name;
-    }
-
-    pub fn retain_failed_witnesses(&mut self) {
-        let nodes = &self.nodes;
-        self.failed_witnesses
-            .retain(|name| nodes.contains_key(&**name));
+        self.names = candidates.members.names().clone();
     }
 
     pub fn track_default_names(
@@ -171,12 +181,149 @@ impl Book {
         }
     }
 
-    pub fn reset(&mut self, first_flow: u64) {
-        self.first_flow = first_flow;
-        self.nodes.clear();
-        self.synced_members = None;
+    /// For another start on the same network: what was waited stays, what failed is forgotten.
+    fn forgive(&mut self, now: Stamp) {
         self.cached = None;
-        self.sites.clear();
+        self.sites.forgive();
+        for state in self.nodes.values_mut() {
+            state.forgive(now);
+        }
+    }
+
+    /// A site-level failure of `node`; true when it counts as one more failure of the node.
+    fn site_failure(&mut self, now: Stamp, site: SiteKey, node: &Arc<str>) -> bool {
+        self.sites.demote(site, node);
+        self.node_mut(node, now).site_failure(site)
+    }
+
+    fn node_failure(
+        &mut self,
+        now: Stamp,
+        node: &Arc<str>,
+        elapsed: Duration,
+        cut: Cut,
+        settings: &Settings,
+        actions: &mut Actions,
+    ) {
+        self.cached = None;
+        actions.refresh = true;
+        if self
+            .node_mut(node, now)
+            .failure(now, elapsed, cut, settings)
+        {
+            actions.add_probe(node);
+        }
+    }
+
+    /// Demotes `node` for `site` after a node-level failure, unless that was the first time in a row that a
+    /// shortened attempt through it ran out.
+    fn leave(&mut self, site: SiteKey, node: &Arc<str>, cut: Cut) {
+        if cut != Cut::No
+            && let Some(entry) = self.sites.get_mut(site)
+            && !(entry.node == *node && std::mem::replace(&mut entry.cut, true))
+        {
+            return;
+        }
+        self.sites.demote(site, node);
+    }
+}
+
+impl Book {
+    pub fn new(salt: Salt) -> Book {
+        Book {
+            salt,
+            ..Book::default()
+        }
+    }
+
+    pub fn side(&self, network: Network) -> &Side {
+        match network {
+            Network::Tcp => &self.tcp,
+            Network::Udp => &self.udp,
+        }
+    }
+
+    pub fn side_mut(&mut self, network: Network) -> &mut Side {
+        match network {
+            Network::Tcp => &mut self.tcp,
+            Network::Udp => &mut self.udp,
+        }
+    }
+
+    pub fn finish(&mut self, mut actions: Actions) -> Actions {
+        let stashed = std::mem::take(&mut self.outbox);
+        actions.merge(stashed);
+        actions
+    }
+
+    pub fn stash(&mut self, actions: Actions) {
+        self.outbox.merge(actions);
+    }
+
+    pub fn ensure_aligned(
+        &mut self,
+        network: Network,
+        candidates: &CandidateView<'_>,
+        now: Stamp,
+    ) -> bool {
+        let synced = self.side(network).is_synced(candidates);
+        let aligned = self.side_mut(network).ensure_aligned(candidates, now);
+        if !synced {
+            self.take_over(candidates, now);
+        }
+        let (tcp, udp) = (&self.tcp.nodes, &self.udp.nodes);
+        self.failed_witnesses
+            .retain(|name| tcp.contains_key(&**name) || udp.contains_key(&**name));
+        aligned
+    }
+
+    fn take_over(&mut self, candidates: &CandidateView<'_>, now: Stamp) {
+        let Some(inherited) = self.inherited.as_mut().filter(|held| !held.is_empty()) else {
+            return;
+        };
+        if let Some(record) = Record::read(inherited) {
+            let known = record::known(candidates, &self.salt);
+            for (part, side) in [(record.tcp, &mut self.tcp), (record.udp, &mut self.udp)] {
+                if part.is_empty() {
+                    continue;
+                }
+                // `Part::of` leaves out whoever is not in `nodes`.
+                side.ensure_aligned(candidates, now);
+                part.adopt(side, &known, now);
+                side.cached = None;
+            }
+        }
+        if !candidates.awaits_provider {
+            inherited.clear();
+        }
+    }
+
+    pub fn recall(&mut self, stored: Option<&[u8]>) {
+        if self.inherited.is_none() {
+            self.inherited = Some(stored.unwrap_or_default().to_vec());
+            self.tcp.synced_members = None;
+            self.udp.synced_members = None;
+        }
+    }
+
+    pub fn learned(&self) -> Learned {
+        Learned {
+            record: Record::of(&self.tcp, &self.udp, &self.salt).write(),
+            whole: self.inherited.as_ref().is_some_and(Vec::is_empty),
+        }
+    }
+
+    /// The network may have changed under what was learned; `stays` when it did not.
+    pub fn reset(&mut self, first_flow: u64, stays: bool, now: Stamp) {
+        self.first_flow = first_flow;
+        if stays {
+            self.tcp.forgive(now);
+            self.udp.forgive(now);
+        } else {
+            self.tcp = Side::default();
+            self.udp = Side::default();
+            self.inherited = None;
+        }
         self.pending.clear();
         self.running = None;
         self.failed_witnesses.clear();
@@ -199,6 +346,7 @@ impl Book {
     ) -> Actions {
         let mut actions = Actions::default();
         if self
+            .side(failure.network)
             .nodes
             .get(&*failure.node)
             .is_some_and(|node| node.ejected(now))
@@ -209,9 +357,9 @@ impl Book {
             self.book(now, &failure, 1, elapsed, settings, &mut actions);
             return actions;
         }
-        let suspect = failure.node.clone();
+        let (suspect, network) = (failure.node.clone(), failure.network);
         self.hold(failure, elapsed, settings);
-        actions.arbitrate = self.arbitrate(now, suspect, settings);
+        actions.arbitrate = self.arbitrate(now, suspect, network, settings);
         actions
     }
 
@@ -238,6 +386,7 @@ impl Book {
         &mut self,
         now: Stamp,
         suspect: Arc<str>,
+        network: Network,
         settings: &Settings,
     ) -> Option<Arbitrate> {
         if let Some(running) = &self.running
@@ -246,7 +395,7 @@ impl Book {
             return None;
         }
         self.tokens += 1;
-        let witness = self.witness(now, &suspect);
+        let witness = self.witness(now, &suspect, network);
         for held in self.pending.values_mut() {
             held.covered = held.count;
         }
@@ -264,12 +413,13 @@ impl Book {
 
     /// A node other than the suspect that is not ejected and has not just failed as a witness: the default, the
     /// runner-up, then the others by name, preferring one with no failure held against it.
-    fn witness(&self, now: Stamp, suspect: &Arc<str>) -> Option<Arc<str>> {
-        let mut names: Vec<&Arc<str>> = [&self.default, &self.runner_up]
+    fn witness(&self, now: Stamp, suspect: &Arc<str>, network: Network) -> Option<Arc<str>> {
+        let side = self.side(network);
+        let mut names: Vec<&Arc<str>> = [&side.default, &side.runner_up]
             .into_iter()
             .flatten()
             .collect();
-        let mut others: Vec<&Arc<str>> = self
+        let mut others: Vec<&Arc<str>> = side
             .nodes
             .keys()
             .filter(|name| !names.contains(name))
@@ -279,7 +429,7 @@ impl Book {
         let usable = |name: &&Arc<str>| {
             *name != suspect
                 && !self.failed_witnesses.contains(*name)
-                && !self
+                && !side
                     .nodes
                     .get(&***name)
                     .is_some_and(|node| node.ejected(now))
@@ -318,8 +468,9 @@ impl Book {
             left > 0
         });
         let mut actions = Actions::default();
-        if let Some(suspect) = self.pending.last().map(|(failure, _)| failure.node.clone()) {
-            actions.arbitrate = self.arbitrate(now, suspect, settings);
+        if let Some((last, _)) = self.pending.last() {
+            let (suspect, network) = (last.node.clone(), last.network);
+            actions.arbitrate = self.arbitrate(now, suspect, network, settings);
         }
         actions
     }
@@ -327,10 +478,6 @@ impl Book {
     #[cfg(test)]
     pub fn arbitration_token(&self) -> Option<u64> {
         self.running.as_ref().map(|running| running.token)
-    }
-
-    pub fn answered_test(&mut self, node: &Arc<str>) {
-        self.failed_witnesses.retain(|name| name != node);
     }
 
     #[cfg(test)]
@@ -360,36 +507,63 @@ impl Book {
         settings: &Settings,
         actions: &mut Actions,
     ) {
+        let Failure {
+            node,
+            network,
+            site,
+            site_level,
+            cut,
+        } = failure;
+        let side = self.side_mut(*network);
+        if side.is_replaced(node) {
+            return;
+        }
         for _ in 0..times {
-            match (&failure.site, failure.site_level) {
+            match (*site, *site_level) {
                 (Some(site), true) => {
-                    self.sites.demote(site, &failure.node, now);
-                    if self.node_mut(&failure.node, now).site_failure(site) {
-                        self.node_failure(now, &failure.node, elapsed, settings, actions);
+                    if side.site_failure(now, site, node) {
+                        side.node_failure(now, node, elapsed, *cut, settings, actions);
                     }
                 }
                 (site, _) => {
-                    self.node_failure(now, &failure.node, elapsed, settings, actions);
+                    side.node_failure(now, node, elapsed, *cut, settings, actions);
                     if let Some(site) = site {
-                        self.sites.demote(site, &failure.node, now);
+                        side.leave(site, node, *cut);
                     }
                 }
             }
         }
     }
 
-    pub fn node_failure(
+    /// A test of `node`, which speaks for TCP and, once UDP flows used the group, for them as well.
+    pub fn tested(
         &mut self,
         now: Stamp,
         node: &Arc<str>,
-        elapsed: Duration,
+        answered: bool,
         settings: &Settings,
         actions: &mut Actions,
     ) {
-        self.cached = None;
-        actions.refresh = true;
-        if self.node_mut(node, now).failure(now, elapsed, settings) {
-            actions.add_probe(node);
+        if answered {
+            self.failed_witnesses.retain(|name| name != node);
+        }
+        for network in [Network::Tcp, Network::Udp] {
+            let side = self.side_mut(network);
+            if network == Network::Udp && !side.nodes.contains_key(node) {
+                continue;
+            }
+            if answered {
+                let state = side.node_mut(node, now);
+                actions.refresh |= state.penalized();
+                state.probe_success(now, settings.half_life);
+                if state.level.as_mut().is_some_and(|level| level.expire(now)) {
+                    side.cached = None;
+                    actions.refresh = true;
+                }
+            } else {
+                let waited = settings.probe_timeout;
+                side.node_failure(now, node, waited, Cut::No, settings, actions);
+            }
         }
     }
 
@@ -397,55 +571,58 @@ impl Book {
         &mut self,
         now: Stamp,
         node: &Arc<str>,
-        site: Option<(&Arc<str>, u64)>,
+        site: Option<(SiteKey, u64)>,
         elapsed: Duration,
-        settings: &Settings,
-    ) -> bool {
-        let mut refresh = false;
-        let state = if let Some(state) = self.nodes.get_mut(node) {
-            if site.is_none_or(|(_, id)| id >= self.first_flow) {
-                let members = self.synced_members;
-                let learning = site.filter(|_| !state.ejected(now)).and_then(|(site, id)| {
-                    let entry = self.sites.live_mut(site, now)?;
-                    Some((site, entry.learning(node, members, id, now)?))
-                });
-                let sample = learning.map(|(site, latency)| {
-                    let (evidence, floor_changed) =
-                        latency.dial(now, site, elapsed, &mut state.slow_dials, settings);
-                    refresh = floor_changed;
-                    (site, evidence)
-                });
-                refresh |= state.tails.dialed(members, now, sample);
-            }
-            state
-        } else {
-            self.node_mut(node, now)
-        };
-        Rtt::observe(&mut state.connect, elapsed);
-        if refresh {
-            self.cached = None;
+    ) {
+        if site.is_some_and(|(_, id)| id < self.first_flow) || self.tcp.is_replaced(node) {
+            return;
         }
-        refresh
+        let state = self.tcp.node_mut(node, now);
+        state.cuts = 0;
+        Rtt::observe(&mut state.connect, elapsed);
+        if let Some((site, _)) = site
+            && let Some(entry) = self.tcp.sites.get_mut(site)
+            && entry.node == *node
+        {
+            entry.cut = false;
+        }
+    }
+
+    pub fn dial_cut(&mut self, node: &Arc<str>) {
+        if !self.tcp.is_replaced(node)
+            && let Some(state) = self.tcp.nodes.get_mut(node)
+        {
+            state.cuts = state.cuts.saturating_add(1);
+        }
     }
 
     pub fn judge_overdue(&mut self, now: Stamp, settings: &Settings) -> Actions {
         let mut actions = Actions::default();
-        for (node, site, waited) in self.sites.overdue(now, NO_RESPONSE) {
-            let failure = Failure {
-                node,
-                site: Some(site),
-                site_level: true,
-            };
-            actions.merge(self.report(now, failure, waited, false, settings));
+        for network in [Network::Tcp, Network::Udp] {
+            for (node, site, waited) in self.side_mut(network).sites.overdue(now, NO_RESPONSE) {
+                let failure = Failure {
+                    node,
+                    network,
+                    site: Some(site),
+                    site_level: true,
+                    cut: Cut::No,
+                };
+                actions.merge(self.report(now, failure, waited, false, settings));
+            }
         }
         actions
     }
 
+    /// A flow opened on an earlier network says nothing about its member on this one.
     pub fn flow_uploaded(&mut self, flow: &FlowRef<'_>, now: Stamp) {
-        self.sites.register(flow.site, flow.node, flow.id, now, now);
+        if flow.id >= self.first_flow {
+            self.side_mut(flow.network)
+                .sites
+                .register(flow.site, flow.node, flow.id, now);
+        }
     }
 
-    /// Asks for a refresh when the node has failures for the success to weigh against.
+    /// Asks for a refresh when the node has failures for the success to weigh against, or when its level moved.
     pub fn flow_answered(
         &mut self,
         flow: &FlowRef<'_>,
@@ -453,33 +630,31 @@ impl Book {
         settings: &Settings,
         elapsed: Option<Duration>,
     ) -> Actions {
-        let node = self.node_mut(flow.node, now);
+        let earlier = flow.id < self.first_flow;
+        let side = self.side_mut(flow.network);
+        let gone = earlier || side.is_replaced(flow.node);
+        let mut entry = side.sites.get_mut(flow.site);
+        let judged = entry.as_mut().and_then(|entry| entry.unregister(flow.id));
+        let Some(node) = side.nodes.get_mut(flow.node).filter(|_| !gone) else {
+            return Actions::default();
+        };
         let mut refresh = node.penalized();
         node.success(now, settings.half_life, true);
-        let ejected = node.ejected(now);
-        let mut sample = None;
-        if let Some(entry) = self.sites.live_mut(flow.site, now) {
-            let judged = entry.unregister(flow.id);
-            if let Some(elapsed) = elapsed {
-                entry.observe(flow.node, elapsed);
-                if flow.tls
-                    && judged == Some(false)
-                    && !ejected
-                    && let Some(latency) =
-                        entry.learning(flow.node, self.synced_members, flow.id, now)
-                {
-                    sample = Some((flow.site, latency.reply(elapsed, settings.tolerance_ms)));
-                }
-            }
-        }
-        if elapsed.is_some()
-            && flow.tls
-            && flow.id >= self.first_flow
-            && let Some(state) = self.nodes.get_mut(flow.node)
-            && state.tails.replied(self.synced_members, now, sample)
+        if let Some(entry) = entry
+            && judged == Some(false)
+            && let Some((reply, dial)) = elapsed.zip(flow.dial)
         {
-            self.cached = None;
-            refresh = true;
+            let ms = millis(dial + reply);
+            match entry.observe(flow.node, ms) {
+                Some(true) => side.misses = 0,
+                Some(false) => side.misses = (side.misses + 1).min(TRIAL_MISSES),
+                None => {}
+            }
+            let level = node.level.get_or_insert_with(|| Box::new(Level::new(now)));
+            if level.observe(now, flow.site, ms) {
+                side.cached = None;
+                refresh = true;
+            }
         }
         Actions {
             refresh,
@@ -502,22 +677,25 @@ impl Book {
             return self.flow_answered(flow, now, settings, None);
         }
         let judged = self
+            .side_mut(flow.network)
             .sites
-            .live_mut(flow.site, now)
+            .get_mut(flow.site)
             .and_then(|entry| entry.unregister(flow.id));
         let Some(waited) = self.unanswered_for(flow, now, judged, end) else {
             return Actions::default();
         };
         let failure = Failure {
             node: flow.node.clone(),
-            site: Some(flow.site.clone()),
+            network: flow.network,
+            site: Some(flow.site),
             site_level: true,
+            cut: Cut::No,
         };
         self.report(now, failure, waited, false, settings)
     }
 
     /// How long a flow that ended without a reply waited, when its end speaks against its member. `judged`
-    /// is `Some` while the flow is registered as an unanswered TLS request.
+    /// is `Some` while the flow is registered as an unanswered handshake.
     fn unanswered_for(
         &self,
         flow: &FlowRef<'_>,
@@ -533,7 +711,7 @@ impl Book {
             Some(upload) => now.since(&upload),
             None => failed?,
         };
-        let registered = flow.tls && judged.is_some();
+        let registered = flow.handshake && judged.is_some();
         if waited < NO_RESPONSE {
             (failed.is_some() || registered && end.remote_first == Some(true) && !end.cancelled)
                 .then_some(waited)

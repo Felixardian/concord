@@ -1,6 +1,7 @@
 use std::io;
 use std::net::IpAddr;
 use std::sync::Arc;
+use std::time::Duration;
 
 use crate::conn::ConnRecord;
 use crate::serve::ServeFuture;
@@ -8,6 +9,8 @@ use crate::{
     Address, BoxStream, ConnStep, ConnTiming, CoreError, FlowMeta, Host, HttpFacts, InboundKind,
 };
 use async_trait::async_trait;
+
+pub const SERVER_NAME_WAIT: Duration = Duration::from_millis(300);
 
 /// The name a flow is known by, and where it came from.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -41,29 +44,21 @@ impl FlowName {
         }
     }
 
+    pub fn dialed(&self) -> Option<&Host> {
+        match self {
+            FlowName::Unnamed => None,
+            FlowName::Given(host) => Some(host),
+            FlowName::Sniffed { dialed, .. } => dialed.as_ref(),
+        }
+    }
+
     pub fn is_sniffed(&self) -> bool {
         matches!(self, FlowName::Sniffed { .. })
     }
 
-    /// Gives a flow rules see no name for (an empty name is none) `name`, read from its first
-    /// bytes; what it is dialed by stays.
-    pub fn sniff_unnamed(&mut self, name: &str) {
-        match self {
-            FlowName::Sniffed { name: rule, .. } if rule.is_empty() => *rule = name.into(),
-            FlowName::Unnamed => {
-                *self = FlowName::Sniffed {
-                    name: name.into(),
-                    dialed: None,
-                };
-            }
-            FlowName::Given(host) if host.is_empty() => {
-                *self = FlowName::Sniffed {
-                    name: name.into(),
-                    dialed: None,
-                };
-            }
-            FlowName::Given(_) | FlowName::Sniffed { .. } => {}
-        }
+    pub fn sniff(&mut self, name: &str) {
+        let dialed = self.dialed().filter(|host| !host.is_empty()).cloned();
+        *self = FlowName::new(dialed, Some(name.into()));
     }
 }
 
@@ -135,6 +130,11 @@ pub trait ConnInterceptor: Send + Sync {
     async fn offer(&self, flow: &InterceptFlow, stream: BoxStream, head: Vec<u8>) -> Offer;
 
     fn drop_quic(&self, flow: &InterceptFlow) -> bool;
+
+    /// Whether to ask [`Self::drop_quic`] again with the server name the client sends.
+    fn reads_quic_name(&self, _flow: &InterceptFlow) -> bool {
+        false
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -156,6 +156,8 @@ pub struct UpstreamRequest {
     pub flow: InterceptFlow,
     /// Keep the connection out of the table until `Upstream::held` is released.
     pub hold: bool,
+    /// Another try of a connection for the same client: the groups are not told of its failed dial.
+    pub retry: bool,
     /// The request the connection is for, read in the clear, for the HTTP rules.
     pub http: Option<Arc<HttpFacts>>,
 }
@@ -231,6 +233,7 @@ impl Route {
                 chain: chain.to_vec(),
                 rule,
                 error: CoreError::Rejected("rejected by the rules".to_string()).into(),
+                record: None,
             }),
             RouteDecision::Dial(plan) => plan.dial(request).await,
         }
@@ -279,6 +282,9 @@ pub struct DialFailure {
     pub chain: Vec<Arc<str>>,
     pub rule: Option<RuleLabel>,
     pub error: io::Error,
+    /// The failed connection, for [`UpstreamDialer::list_failed`]; only of a dial with
+    /// [`UpstreamRequest::hold`].
+    pub record: Option<Arc<ConnRecord>>,
 }
 
 impl From<io::Error> for DialFailure {
@@ -287,6 +293,7 @@ impl From<io::Error> for DialFailure {
             chain: Vec::new(),
             rule: None,
             error,
+            record: None,
         }
     }
 }
@@ -313,6 +320,9 @@ pub trait UpstreamDialer: Send + Sync {
         chain: &[Arc<str>],
         rule: Option<&RuleLabel>,
     ) -> Option<Arc<ConnTag>>;
+
+    /// Lists the connection of a [`DialFailure`] whose client is closed for it.
+    fn list_failed(&self, _record: Arc<ConnRecord>) {}
 }
 
 #[cfg(test)]
@@ -349,6 +359,7 @@ mod tests {
                 dns_queries: Vec::new(),
             },
             hold: false,
+            retry: false,
             http: None,
         }
     }
@@ -393,7 +404,7 @@ mod tests {
     }
 
     #[test]
-    fn only_a_flow_without_a_name_takes_a_sniffed_one() {
+    fn a_sniffed_name_leaves_what_a_flow_is_dialed_by() {
         let host = |name: &str| Host::from(name);
         let sniffed = |name: &str, dialed: Option<&str>| FlowName::Sniffed {
             name: host(name),
@@ -408,13 +419,13 @@ mod tests {
             ),
             (
                 FlowName::Given(host("a.test")),
-                FlowName::Given(host("a.test")),
+                sniffed("c.test", Some("a.test")),
             ),
-            (sniffed("b.test", None), sniffed("b.test", None)),
+            (sniffed("b.test", None), sniffed("c.test", None)),
         ];
         for (before, after) in cases {
             let mut name = before.clone();
-            name.sniff_unnamed("c.test");
+            name.sniff("c.test");
             assert_eq!(name, after, "from {before:?}");
         }
     }

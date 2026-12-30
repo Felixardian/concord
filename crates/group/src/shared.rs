@@ -14,29 +14,59 @@ use tokio::time::Instant;
 
 use crate::deps::{DEFAULT_TEST_TIMEOUT, GroupDeps, NodeFactory, RouteMoved, TestDefaults};
 use crate::selection::SelectionStore;
+use crate::smart::{SmartMemory, Unsaved};
 
 const LOOP_REPORT_INTERVAL: Duration = Duration::from_secs(3);
 
 /// Which network the outbounds are on, so a test started on an earlier one can be told apart.
 #[derive(Default)]
-pub(crate) struct NetworkEpoch(Mutex<u64>);
+pub(crate) struct NetworkEpoch {
+    place: Mutex<Place>,
+    moved: Notify,
+}
+
+#[derive(Clone, Copy, Default)]
+pub(crate) struct Place {
+    pub epoch: u64,
+    pub network: Option<u64>,
+}
 
 impl NetworkEpoch {
     pub fn current(&self) -> u64 {
-        *lock(&self.0)
+        self.place().epoch
     }
 
-    /// `reset` runs before anything can publish on the new epoch.
-    pub fn advance<T>(&self, reset: impl FnOnce() -> T) -> T {
-        let mut epoch = lock(&self.0);
-        *epoch += 1;
-        reset()
+    pub fn place(&self) -> Place {
+        *lock(&self.place)
+    }
+
+    pub fn begin(&self, network: Option<u64>) {
+        let mut place = lock(&self.place);
+        if place.epoch == 0 {
+            place.network = network;
+        }
+    }
+
+    /// `reset` runs before anything can start or publish on `next`.
+    pub fn advance(&self, next: Option<u64>, reset: impl FnOnce(Option<u64>)) -> u64 {
+        let mut place = lock(&self.place);
+        place.epoch += 1;
+        reset(std::mem::replace(&mut place.network, next));
+        self.moved.notify_waiters();
+        place.epoch
+    }
+
+    pub async fn left(&self, epoch: u64) {
+        let moved = self.moved.notified();
+        if self.current() == epoch {
+            moved.await;
+        }
     }
 
     /// Runs `publish` while the network is still `epoch`, which cannot move until it returns.
     pub fn publish_on<T>(&self, epoch: u64, publish: impl FnOnce() -> T) -> Option<T> {
-        let current = lock(&self.0);
-        (*current == epoch).then(publish)
+        let place = lock(&self.place);
+        (place.epoch == epoch).then(publish)
     }
 }
 
@@ -46,6 +76,8 @@ pub(crate) struct Shared {
     pub defaults: Arc<dyn TestDefaults>,
     pub default_url: concord_common::TestUrl,
     pub selections: Arc<SelectionStore>,
+    pub memory: Arc<SmartMemory>,
+    pub unsaved: Unsaved,
     pub home: Arc<HomeDir>,
     pub fetcher: Arc<dyn Fetcher>,
     pub factory: Arc<dyn NodeFactory>,
@@ -68,6 +100,8 @@ impl Shared {
             defaults: deps.options.clone(),
             default_url: deps.default_url.clone(),
             selections: deps.selections.clone(),
+            memory: deps.memory.clone(),
+            unsaved: Unsaved::default(),
             home: deps.home.clone(),
             fetcher: deps.fetcher.clone(),
             factory: deps.factory.clone(),
@@ -126,7 +160,7 @@ mod tests {
 
     impl NetworkEpoch {
         pub(crate) fn is_held(&self) -> bool {
-            self.0.try_lock().is_err()
+            self.place.try_lock().is_err()
         }
     }
 
@@ -134,7 +168,9 @@ mod tests {
     fn the_epoch_cannot_move_during_a_publication_or_be_read_during_a_reset() {
         let network = NetworkEpoch::default();
         assert_eq!(network.publish_on(0, || network.is_held()), Some(true));
-        assert!(network.advance(|| network.is_held()));
+        let mut held = false;
+        network.advance(None, |_| held = network.is_held());
+        assert!(held);
         assert_eq!(network.publish_on(0, || ()), None);
     }
 }

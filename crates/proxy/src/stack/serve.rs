@@ -58,11 +58,9 @@ impl Stack {
         let Ok(socket) = self.bind_udp_at(port) else {
             return tokio::spawn(async {});
         };
-        let mtu = lock(&self.inner).tx.mtu;
         tokio::spawn(async move {
-            let mut buf = vec![0u8; mtu];
-            while let Ok((n, from)) = poll_fn(|cx| socket.poll_recv_from(cx, &mut buf)).await {
-                if let Some(reply) = buf.get(..n).and_then(&answer) {
+            while let Ok((from, data)) = poll_fn(|cx| socket.poll_recv(cx)).await {
+                if let Some(reply) = answer(&data) {
                     let _ = socket.send_to(&reply, from).await;
                 }
             }

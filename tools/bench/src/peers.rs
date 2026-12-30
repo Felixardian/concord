@@ -2,13 +2,12 @@
 
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
-use std::process::Stdio;
 
 use serde_json::json;
-use tokio::process::Child;
 
-use crate::cases::{Case, Spec};
+use crate::cases::{Case, Server, Spec};
 use crate::isolate::{self, Placement};
+use crate::procs::Proc;
 
 #[derive(Clone, Debug, Default, clap::Args)]
 pub struct Tools {
@@ -27,25 +26,19 @@ pub struct Tools {
     pub easytier: Option<PathBuf>,
 }
 
-/// The scheme an EasyTier case dials its peer with.
-pub fn easytier_transport(case: &str) -> Option<&'static str> {
-    match case {
-        "easytier" => Some("tcp"),
-        "easytier-udp" => Some("udp"),
-        _ => None,
-    }
-}
-
 pub fn case(spec: Spec, host: &str, port: u16) -> Option<Case> {
-    let Some(transport) = easytier_transport(spec.name) else {
-        return crate::tailscale::case(spec, host, port);
+    let transport = match spec.name {
+        "easytier" => "tcp",
+        "easytier-udp" => "udp",
+        _ => return crate::tailscale::case(spec, host, port),
     };
     Some(Case {
+        spec,
+        server: Server::EasyTier(transport),
         proxy: Some(json!({
             "name": spec.name, "type": "easytier", "network-name": "bench",
             "network-secret": "bench-secret", "peers": [format!("{transport}://{host}:{port}")], "udp": true,
         })),
-        ..Case::bare(spec)
     })
 }
 
@@ -55,11 +48,11 @@ pub async fn start(
     tools: &Tools,
     dir: &Path,
     placement: &Placement,
-) -> std::io::Result<Vec<(String, Child)>> {
-    let mut children =
+) -> std::io::Result<Vec<Proc>> {
+    let mut servers =
         crate::tailscale::start(cases, ip, tools.tailscale.as_deref(), dir, placement).await?;
     for case in cases.iter() {
-        let Some(transport) = easytier_transport(case.name()) else {
+        let Server::EasyTier(transport) = case.server else {
             continue;
         };
         let fail = |why: String| std::io::Error::other(why);
@@ -76,18 +69,15 @@ pub async fn start(
             .as_ref()
             .and_then(|proxy| proxy["peers"][0].as_str())
             .ok_or_else(|| fail("easytier case without a peer address".into()))?;
-        let log = std::fs::File::create(dir.join(format!("logs/{}-server.log", case.name())))?;
-        let mut command = isolate::command(binary, placement);
-        command
-            .args(server_args(transport, listener, ip))
-            .stdin(Stdio::null())
-            .stdout(log.try_clone()?)
-            .stderr(log);
-        let child = isolate::spawn(&mut command, placement)
-            .map_err(|error| fail(format!("spawn easytier-core: {error}")))?;
-        children.push((case.name().to_string(), child));
+        servers.push(Proc::start(
+            format!("EasyTier peer for {}", case.name()),
+            vec![case.name()],
+            isolate::command(binary, placement).args(server_args(transport, listener, ip)),
+            dir.join(format!("logs/{}-server.log", case.name())),
+            placement,
+        )?);
     }
-    Ok(children)
+    Ok(servers)
 }
 
 /// The origin's address is the server's proxy network, so every client reaches the origin through

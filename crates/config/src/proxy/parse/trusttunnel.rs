@@ -37,6 +37,7 @@ mod tests {
     use serde_json::{Value, json};
 
     use super::TrustTunnelOpts;
+    use crate::congestion::{BbrProfile, Congestion};
     use crate::proxy::{ProxyKind, ProxyParse};
     use crate::{Capabilities, parse_proxy};
 
@@ -73,8 +74,8 @@ mod tests {
         assert_eq!(opts.tls.server_name, "b.example.com");
         assert_eq!(opts.tls.client_fingerprint, "firefox");
         assert_eq!(opts.tls.name_cert_verify, "c.example.com");
-        assert_eq!(opts.congestion_controller, "bbr");
-        assert_eq!((opts.cwnd, opts.bbr_profile.as_str()), (40, "aggressive"));
+        assert_eq!(opts.congestion_controller, Congestion::Bbr);
+        assert_eq!((opts.cwnd, opts.bbr_profile), (40, BbrProfile::Aggressive));
         let pool = (opts.max_connections, opts.min_streams, opts.max_streams);
         assert_eq!(pool, (3, 4, 5));
     }

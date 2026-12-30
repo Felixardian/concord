@@ -2,11 +2,12 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use concord_common::Tasks;
+use concord_common::idle::{IdlePool, IdleSet};
 use concord_common::resets::{Resets, Ticket};
+use concord_common::{IdleConnections, Tasks};
 use tokio::task::JoinHandle;
 
-use super::session::ClientSession;
+use super::session::{ClientSession, Lease};
 use crate::util::lock;
 
 /// Idle sessions and every live one. Sessions report back here when they end
@@ -23,7 +24,17 @@ pub(super) struct Pool {
 struct Live {
     resets: Resets,
     idle: Vec<(ClientSession, Instant)>,
+    leases: IdleSet<Lease>,
+    /// Those still writing out what they queued have no lease left.
     sessions: HashMap<u64, ClientSession>,
+}
+
+impl IdlePool for Live {
+    type Conn = Lease;
+
+    fn idle(&mut self) -> &mut IdleSet<Lease> {
+        &mut self.leases
+    }
 }
 
 impl Drop for Pool {
@@ -67,15 +78,19 @@ impl Pool {
     }
 
     /// The newest idle session.
-    pub(super) fn take_idle(&self) -> Option<ClientSession> {
+    pub(super) fn take_idle(&self) -> Option<Arc<Lease>> {
         let mut all = lock(&self.all);
-        let newest = all
-            .idle
+        let (newest, lease) = all
+            .leases
             .iter()
-            .enumerate()
-            .max_by_key(|(_, (session, _))| session.client_seq())
-            .map(|(index, _)| index)?;
-        Some(all.idle.swap_remove(newest).0)
+            .filter_map(|lease| {
+                let seq = lease.client_seq();
+                let index = all.idle.iter().position(|(s, _)| s.client_seq() == seq)?;
+                Some((index, lease))
+            })
+            .max_by_key(|(_, lease)| lease.client_seq())?;
+        all.idle.swap_remove(newest);
+        Some(lease)
     }
 
     pub(super) fn ticket(&self) -> Ticket {
@@ -84,12 +99,13 @@ impl Pool {
 
     /// Takes in a session dialled under `ticket`. On false a reset ran since or the session is
     /// already closed, and the caller closes the session.
-    pub(super) fn register(&self, session: ClientSession, ticket: Ticket) -> bool {
+    pub(super) fn register(&self, lease: &Arc<Lease>, ticket: Ticket) -> bool {
         let mut all = lock(&self.all);
-        if !ticket.current() || session.is_closed() {
+        if !ticket.current() || lease.is_closed() {
             return false;
         }
-        all.sessions.insert(session.client_seq(), session);
+        all.sessions.insert(lease.client_seq(), (***lease).clone());
+        all.leases.push(lease);
         true
     }
 
@@ -104,6 +120,9 @@ impl Pool {
         let mut all = lock(&self.all);
         all.idle.retain(|(session, _)| session.client_seq() != seq);
         all.sessions.remove(&seq);
+        let ended = all.leases.retain(|lease| lease.client_seq() != seq);
+        drop(all);
+        drop(ended);
     }
 
     pub(super) fn close_all(&self) {
@@ -116,6 +135,10 @@ impl Pool {
         for session in sessions {
             session.close();
         }
+    }
+
+    pub(super) fn idle(&self) -> Option<&dyn IdleConnections> {
+        (!self.disable_reuse).then_some(&self.all)
     }
 
     pub(super) fn start_cleaner(self: &Arc<Self>, interval: Duration, timeout: Duration) {
@@ -183,7 +206,7 @@ mod tests {
         let (near, _newer_peer) = tokio::io::duplex(4096);
         let newer = Session::start(Box::new(near), 2, &pool, padding, "");
         for session in [&newer, &older] {
-            assert!(pool.register(session.clone(), pool.ticket()));
+            assert!(pool.register(&Lease::new(session.clone()), pool.ticket()));
             pool.return_idle(session.client_seq());
         }
         assert_eq!(pool.take_idle().unwrap().client_seq(), 2);
@@ -199,7 +222,7 @@ mod tests {
         let (near, _newer_peer) = tokio::io::duplex(4096);
         let newer = Session::start(Box::new(near), 2, &pool, padding, "");
         for session in [&older, &newer] {
-            assert!(pool.register(session.clone(), pool.ticket()));
+            assert!(pool.register(&Lease::new(session.clone()), pool.ticket()));
         }
 
         let timeout = Duration::from_secs(60);
@@ -225,7 +248,7 @@ mod tests {
         let padding = Arc::new(ArcSwap::from_pointee(Padding::default_scheme()));
         let ticket = pool.ticket();
         let session = Session::start(Box::new(near), 1, &pool, padding, "");
-        assert!(pool.register(session.clone(), ticket));
+        assert!(pool.register(&Lease::new(session.clone()), ticket));
         pool.return_idle(session.client_seq());
         pool.close_all();
         assert!(pool.take_idle().is_none());
@@ -243,7 +266,7 @@ mod tests {
         // Close completes `pool.gone(1)` BEFORE `pool.register` runs.
         session.close();
         assert!(
-            !pool.register(session.clone(), ticket),
+            !pool.register(&Lease::new(session.clone()), ticket),
             "register must reject a session whose close/gone already finished"
         );
         assert!(lock(&pool.all).sessions.is_empty());

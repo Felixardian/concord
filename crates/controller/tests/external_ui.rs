@@ -65,8 +65,11 @@ impl Rig {
             .unwrap();
         rig.control
             .config_patch(ConfigPatchParams {
-                external_controller: Some(format!("127.0.0.1:{}", rig.port)),
-                secret: Some(SECRET.to_string()),
+                host: HostSettings {
+                    external_controller: Some(format!("127.0.0.1:{}", rig.port)),
+                    secret: Some(SECRET.to_string()),
+                    ..HostSettings::default()
+                },
                 ..ConfigPatchParams::default()
             })
             .await

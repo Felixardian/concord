@@ -3,6 +3,7 @@ use std::sync::Arc;
 
 use aes::cipher::{BlockCipherDecrypt, BlockCipherEncrypt, KeyInit};
 use aes::{Aes128, Aes256, Block};
+use aws_lc_rs::aead::{Aad, LessSafeKey, Nonce};
 use chacha20::R20;
 use chacha20poly1305::ChaCha8Poly1305;
 use chacha20poly1305::aead::AeadInOut;
@@ -10,6 +11,7 @@ use concord_common::{Address, PacketBuf};
 use rand::RngExt;
 use shadowsocks::crypto::CipherKind;
 use shadowsocks::crypto::v1::Cipher;
+use shadowsocks::relay::tcprelay::opener::{aead_2022_key, aead_key};
 
 use crate::addr_codec::SOCKS;
 use crate::util::invalid_data;
@@ -129,6 +131,7 @@ impl PacketIds {
 /// subkey comes from a full 20-round HChaCha; RustCrypto's XChaCha8 uses an 8-round
 /// HChaCha, which the server cannot open.
 pub(crate) enum Cipher2022 {
+    Gcm(LessSafeKey),
     Crate(shadowsocks::crypto::v2::udp::UdpCipher),
     Chacha8(chacha20::Key),
 }
@@ -141,6 +144,11 @@ impl Cipher2022 {
         if kind == CipherKind::AEAD2022_BLAKE3_CHACHA8_POLY1305 {
             let key = <[u8; 32]>::try_from(key).map_err(|_| invalid_data("bad key length"))?;
             return Ok(Cipher2022::Chacha8(key.into()));
+        }
+        if Scheme::of(kind) == Scheme::Aes2022
+            && let Some(key) = aead_2022_key(kind, key, &session.to_be_bytes())
+        {
+            return Ok(Cipher2022::Gcm(key));
         }
         Ok(Cipher2022::Crate(
             shadowsocks::crypto::v2::udp::UdpCipher::new(kind, key, session),
@@ -156,24 +164,32 @@ impl Cipher2022 {
         Some((ChaCha8Poly1305::new(&subkey), short))
     }
 
-    pub(crate) fn encrypt_packet(&self, nonce: &[u8], buf: &mut [u8]) {
+    /// Seals `pkt` and `payload` after it as one body. `pkt` has room for `payload` and the tag.
+    pub(super) fn seal(&self, nonce: &[u8], pkt: &mut PacketBuf, payload: &[u8]) -> io::Result<()> {
+        let failed = || invalid_data("encrypt payload failed");
         match self {
-            Cipher2022::Crate(cipher) => cipher.encrypt_packet(nonce, buf),
+            Cipher2022::Gcm(key) => seal_beside(key, nonce, pkt, payload)?,
+            Cipher2022::Crate(cipher) => {
+                pkt.extend_from_slice(payload);
+                pkt.advance(TAG_LEN);
+                cipher.encrypt_packet(nonce, pkt.as_mut_slice());
+            }
             Cipher2022::Chacha8(key) => {
-                let Some((cipher, short)) = Self::chacha8(key, nonce) else {
-                    return;
-                };
-                let plain_len = buf.len().saturating_sub(TAG_LEN);
-                let (plain, tag_out) = buf.split_at_mut(plain_len);
-                if let Ok(tag) = cipher.encrypt_inout_detached(&short.into(), &[], plain.into()) {
-                    tag_out.copy_from_slice(&tag);
-                }
+                let (cipher, short) = Self::chacha8(key, nonce).ok_or_else(failed)?;
+                pkt.extend_from_slice(payload);
+                let tag = cipher
+                    .encrypt_inout_detached(&short.into(), &[], pkt.as_mut_slice().into())
+                    .map_err(|_| failed())?;
+                pkt.extend_from_slice(&tag);
             }
         }
+        Ok(())
     }
 
     pub(crate) fn decrypt_packet(&self, nonce: &[u8], buf: &mut [u8]) -> bool {
         match self {
+            Cipher2022::Gcm(key) => Nonce::try_assume_unique_for_key(nonce)
+                .is_ok_and(|nonce| key.open_in_place(nonce, Aad::empty(), buf).is_ok()),
             Cipher2022::Crate(cipher) => cipher.decrypt_packet(nonce, buf),
             Cipher2022::Chacha8(key) => {
                 let Some((cipher, short)) = Self::chacha8(key, nonce) else {
@@ -216,29 +232,52 @@ fn v1_overhead(kind: CipherKind, scheme: Legacy) -> (usize, usize) {
     }
 }
 
+/// For AES-GCM keys only: AWS-LC encrypts `extra_in` byte by byte under ChaCha20-Poly1305.
+fn seal_beside(
+    key: &LessSafeKey,
+    nonce: &[u8],
+    pkt: &mut PacketBuf,
+    payload: &[u8],
+) -> io::Result<()> {
+    let failed = |_| invalid_data("encrypt payload failed");
+    let nonce = Nonce::try_assume_unique_for_key(nonce).map_err(failed)?;
+    let head = pkt.len();
+    pkt.advance(payload.len() + TAG_LEN);
+    let (head, sealed) = pkt.as_mut_slice().split_at_mut(head);
+    key.seal_in_place_scatter(nonce, Aad::empty(), head, payload, sealed)
+        .map_err(failed)
+}
+
 pub(super) fn seal_legacy(
     kind: CipherKind,
     scheme: Legacy,
     key: &[u8],
     pkt: &mut PacketBuf,
     dst: &Address,
+    payload: &[u8],
 ) -> io::Result<()> {
+    let (prefix, tag) = v1_overhead(kind, scheme);
+    if pkt.spare_mut().len() < payload.len() + tag {
+        return Err(invalid_data("udp packet too large"));
+    }
     seal_addr(pkt, dst)?;
     if scheme == Legacy::Plain {
+        pkt.extend_from_slice(payload);
         return Ok(());
-    }
-    let (prefix, tag) = v1_overhead(kind, scheme);
-    if pkt.spare_mut().len() < tag {
-        return Err(invalid_data("udp packet too large"));
     }
     let mut salt = [0u8; MAX_SALT];
     let salt = salt
         .get_mut(..prefix)
         .ok_or_else(|| invalid_data("salt too long"))?;
     rand::rng().fill(&mut *salt);
-    pkt.advance(tag);
-    let mut cipher = Cipher::new(kind, key, salt);
-    cipher.encrypt_packet(pkt.as_mut_slice());
+    let gcm = matches!(kind, CipherKind::AES_128_GCM | CipherKind::AES_256_GCM);
+    if let Some(key) = gcm.then(|| aead_key(kind, key, salt)).flatten() {
+        seal_beside(&key, &[0; 12], pkt, payload)?;
+    } else {
+        pkt.extend_from_slice(payload);
+        pkt.advance(tag);
+        Cipher::new(kind, key, salt).encrypt_packet(pkt.as_mut_slice());
+    }
     pkt.prepend(prefix).copy_from_slice(salt);
     Ok(())
 }
@@ -275,14 +314,9 @@ pub(crate) fn seal_stateless(
     payload: &[u8],
     from: &Address,
 ) -> io::Result<PacketBuf> {
-    let (prefix, tag) = v1_overhead(kind, scheme);
-    let hdr_len = prefix + SOCKS.len(from);
-    let mut pkt = PacketBuf::with_headroom(hdr_len);
-    if payload.len() + tag > pkt.spare_mut().len() {
-        return Err(invalid_data("udp packet too large"));
-    }
-    pkt.extend_from_slice(payload);
-    seal_legacy(kind, scheme, key, &mut pkt, from)?;
+    let (prefix, _) = v1_overhead(kind, scheme);
+    let mut pkt = PacketBuf::with_headroom(prefix + SOCKS.len(from));
+    seal_legacy(kind, scheme, key, &mut pkt, from, payload)?;
     Ok(pkt)
 }
 
@@ -413,10 +447,8 @@ pub(super) fn seal_2022_envelope(
     ids: PacketIds,
     seal: &Seal2022,
     pkt: &mut PacketBuf,
+    payload: &[u8],
 ) -> io::Result<()> {
-    if pkt.spare_mut().len() < TAG_LEN {
-        return Err(invalid_data("udp packet too large"));
-    }
     let mut id_bytes = ids.to_bytes();
     let (body, header, identity) = match seal {
         Seal2022::Aes {
@@ -426,17 +458,15 @@ pub(super) fn seal_2022_envelope(
         } => (body, header, identity),
         Seal2022::Chacha(body) => {
             pkt.prepend(16).copy_from_slice(&id_bytes);
-            pkt.advance(TAG_LEN);
             let mut nonce = [0u8; NONCE_2022];
             rand::rng().fill(&mut nonce);
-            body.encrypt_packet(&nonce, pkt.as_mut_slice());
+            body.seal(&nonce, pkt, payload)?;
             pkt.prepend(NONCE_2022).copy_from_slice(&nonce);
             return Ok(());
         }
     };
-    pkt.advance(TAG_LEN);
     let (_, nonce) = id_bytes.split_at(4);
-    body.encrypt_packet(nonce, pkt.as_mut_slice());
+    body.seal(nonce, pkt, payload)?;
     for (ecb_key, hash) in identity.iter().rev() {
         let mut block = [0u8; 16];
         for ((out, h), id) in block.iter_mut().zip(hash).zip(&id_bytes) {
@@ -556,9 +586,8 @@ pub(crate) fn seal_server_2022(
     if payload.len() + TAG_LEN > pkt.spare_mut().len() {
         return Err(invalid_data("udp packet too large"));
     }
-    pkt.extend_from_slice(payload);
     write_2022_header(&mut pkt, from, now, header, padding)?;
-    seal_2022_envelope(ids, seal, &mut pkt)?;
+    seal_2022_envelope(ids, seal, &mut pkt, payload)?;
     Ok(pkt)
 }
 

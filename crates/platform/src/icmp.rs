@@ -42,8 +42,3 @@ pub fn icmp_echo_socket(domain: Domain, protocol: Protocol) -> io::Result<IcmpSo
         keeps_identifier: true,
     })
 }
-
-#[cfg(not(any(unix, windows)))]
-pub fn icmp_echo_socket(_domain: Domain, _protocol: Protocol) -> io::Result<IcmpSocket> {
-    Err(io::Error::from(io::ErrorKind::Unsupported))
-}

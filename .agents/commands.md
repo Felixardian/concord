@@ -12,55 +12,26 @@ Release uses fat LTO over BoringSSL and aws-lc and takes minutes; build it only 
 need (size, speed, a bench). A host takes a release build, Android's `libconcord.so` included, from
 `cargo xtask dist` (below); the variables it sets are in `embedding.md`.
 
-### The Tailscale Library
-
-`crates/tsnet/build.rs` builds `crates/tsnet/go` into its `OUT_DIR` whenever cargo runs it, for `check` and `clippy`
-too. It takes the Go release go.mod's `toolchain` line names (`GO`, else `go` on PATH) and a C compiler for cgo:
-clang on macOS, MinGW on Windows (`gcc`, or `aarch64-w64-mingw32-clang` on Arm), `CC_<target>` (one program, by path
-or on PATH, with no arguments) or the host's `cc` elsewhere. On macOS the compiler is always `clang`, whatever
-`CC_<target>` says. A `CC_<target>` whose path is not UTF-8 is refused, since cgo's `CC` cannot carry it. Without them it warns and Concord builds without the
-library; after installing one, `touch crates/tsnet/build.rs`, as cargo does not see an outside change.
-`CONCORD_TSNET_REQUIRED=1` makes that a failure.
-Cargo reruns it when `crates/tsnet/go` or a directory go.mod replaces a module with changes; go's cache does the
-rest. A changed `PATH` alone does not rerun a successful build: name another compiler with `CC_<target>` (not on
-Windows, where cgo's MinGW compiler is fixed: after changing it, `touch crates/tsnet/build.rs`).
-
-Cargo asks a build script to write only under `OUT_DIR`. This one also lets go use the user's own caches and
-telemetry files: `GOCACHE` and `GOMODCACHE`, which are content addressed (go.sum verifies modules), safe to share
-and costly to repeat (each build unit with its own caches compiles for about 20 s more and writes about 0.8 GB), and
-the local counter files of `go telemetry`, in the mode the user chose. Everything temporary stays in `OUT_DIR`.
-
-A development build leaves the library in `OUT_DIR`. To run with it, take the path from cargo and restart the core
-after replacing it, since it is loaded once per process:
-
-```sh
-lib=$(cargo build -p concord-desktop --message-format=json | jq -r 'select(.reason == "build-script-executed"
-  and (.package_id | contains("#concord-tsnet@")))
-  | .out_dir + "/" + (.env[] | select(.[0] == "CONCORD_TSNET_LIBRARY") | .[1])')
-CONCORD_TSNET_LIB="$lib" target/debug/concord <arguments>
-```
-
 ### Release Builds For A Host
 
 ```sh
 cargo run --locked --target <host triple> -p xtask -- dist --target <triple> --out <dir>
 ```
 
-builds the core for `<triple>` in the release profile with the library required, and puts both in `<dir>` with
-`dist.json`: the target, the core's version, each file's name and SHA-256, whether the core pins the library
-(everywhere but Android, whose package nothing can be swapped into), and the files and directories to watch: what
+builds the core for `<triple>` in the release profile (the desktop executable, Android's `libconcord.so`, HarmonyOS's
+`libconcord_ohos.so` or iOS's `libconcord_ios.a`; a target of no host is refused) and puts it in `<dir>` with
+`dist.json`: the target, the core's version, its file's name and SHA-256, and the files and directories to watch: what
 the build read, plus the cargo configuration from the workspace up and in `$CARGO_HOME` and the manifest of every local
-package, with a file outside the workspace (`go`, `clang`, a path dependency kept elsewhere)
-listed by its absolute name; a directory outside it, such
-as a Go `replace` pointing elsewhere, fails the run, since its listing is not dist's to walk. `<dir>`
+package, with a file outside the workspace (a path dependency kept elsewhere) listed by its absolute name; a directory
+outside it fails the run, since its listing is not dist's to walk. `<dir>`
 belongs to one run at a time, and a run whose old manifest was removed leaves no `dist.json` unless it completes (the manifest is renamed into
 place last). A file already in `<dir>` is kept, with its modification time, only if it is a regular file with the staged file's bytes and, on Unix, its permissions; otherwise it is replaced. It remaps the home, workspace, cargo, target
 (`cargo metadata`'s target and build directories, as `/target`) and toolchain paths out of the binaries (`--remap <dir>=<name>` adds the host's own), defines `NDEBUG` for the C
-dependencies, and links the file `--macos-info-plist` names into the macOS executable. It tells the two build
-scripts what it asks for through one variable, `CONCORD_DIST_RELEASE`: set (to the plist's absolute path, or empty for
-none), the build is a release one that requires the library, and the host's own `CONCORD_TSNET_REQUIRED` and
-`CONCORD_MACOS_INFO_PLIST` are not read, in whatever form a cargo config gives them. Hosts do not set it themselves. The host passes what is its
-own: `CONCORD_PRODUCT_NAME`, `MACOSX_DEPLOYMENT_TARGET`, and for Android the NDK compiler variables. Two runs that
+dependencies, and links the file `--macos-info-plist` names into the macOS executable. It tells the desktop build script
+the plist through `CONCORD_DIST_RELEASE` (its absolute path, or empty for none), and the host's own
+`CONCORD_MACOS_INFO_PLIST` is then not read, in whatever form a cargo config gives it. Hosts do not set it themselves. The host passes what is its
+own: `CONCORD_PRODUCT_NAME`, `MACOSX_DEPLOYMENT_TARGET`, for Android and HarmonyOS the NDK's compiler variables, and for
+iOS `IPHONEOS_DEPLOYMENT_TARGET` and the macOS SDK as `SDKROOT`, which build scripts link against. Two runs that
 share a cargo target directory and a triple, with different product names or plists, must not overlap: one could
 take the other's executable. `boring-sys` does not rebuild when `MACOSX_DEPLOYMENT_TARGET` changes, so before switching
 it in a target directory that already holds a build, run `cargo clean -p boring-sys --target <triple>`.
@@ -99,6 +70,9 @@ Size every run to the change; none of the steps below runs the full gate.
     cargo test -p "$crate" --no-default-features
   done
   ```
+
+  `concord-proxy` has no default features, but the workspace build turns its `server` on too, so CI also runs
+  `cargo clippy -p concord-proxy --all-targets -- -D warnings`.
 - When that run fails, a repair that touches only tests reruns those tests. One that touches product code goes back to
   review, and once accepted reruns only the tests it affects.
 - A test holds behaviour a user would notice, or a severe outcome: traffic that bypasses the proxy or takes the wrong
@@ -157,7 +131,7 @@ platform whose code the change touches.
 - A change to config parsing that changes output: `CONCORD_BLESS=1 cargo test -p concord-config --test golden`
   rewrites the golden files, and the diff is reviewed like code.
 - The MITM module tests read the samples in `crates/config/tests/data/modules`, written for the test on reserved
-  hosts. Published third-party modules stay out of the repository in a private corpus: a directory of modules, each
+  hosts. Published third-party modules stay out of the repository in a corpus of their own: a directory of modules, each
   with its `<module>.expect.json`, and a `remote.json` of `{name, url, sha256}` for the ones fetched on demand.
   `CONCORD_MODULE_CORPUS=<dir> cargo test -p concord-config --test module_corpus` reads it as well (without the variable
   the test reads the samples alone and says so), `cargo xtask module-corpus` fetches its `remote.json` entries into it,
@@ -172,7 +146,7 @@ platform whose code the change touches.
   the two reads of that frame, so the Snell interop cases retry TCP once. Run the ones a change touches, for example
   `CONCORD_MIHOMO=<mihomo> cargo test -p concord-proxy --test interop -- --ignored`.
   CI's `interop` job fetches each peer through an action in `.github/actions/` and skips a test only with a comment
-  that names it; `cargo xtask check-interop-peers` (in the lint job and `cargo test -p xtask`) holds the two together.
+  that names it; xtask's `interop_peers` test holds the two together.
 
   | Variable | Peer |
   |---|---|
@@ -220,17 +194,19 @@ platform whose code the change touches.
 ## Benchmarks
 
 ```sh
-cargo xtask bench --quick --base <ref before the change> --mihomo <mihomo>   # while changing code
-cargo xtask bench --full  --base <ref before the change> --mihomo <mihomo>   # only when the user asks
+cargo xtask bench --quick --base <ref before the change> --mihomo <mihomo> --sing-box <sing-box>   # while changing code
+cargo xtask bench --full  --base <ref before the change> --mihomo <mihomo> --sing-box <sing-box>   # only when the user asks
 ```
 
 The quick tier is the SOCKS part of the representative set (`direct`, `ss-aes128`, `trojan-tls`, `vmess-grpc-tls`,
-`hysteria2`; `performance.md` has the rest); the full tier covers every case and workload. The tier lists live in
-`tools/bench/src/plan.rs` so a tier always measures the same thing. `--only`, `--workloads`, `--rounds` and `--secs`
+`hysteria2`; `performance.md` has the rest); `concord-bench list` prints what the full tier covers. The tier lists live
+in `tools/bench/src/plan.rs` so a tier always measures the same thing. `--only`, `--workloads`, `--rounds` and `--secs`
 narrow or tighten a run; `concord-bench list` prints cases, workloads and tiers;
-`concord-bench compare <base.json> <new.json>` compares two runs. Use an upstream mihomo build; a fork that leaves listeners to its host app cannot serve.
-Running it, Windows and Android: `.agents/benchmarking.md`. What a result must show and the pitfalls:
-`.agents/performance.md`.
+`concord-bench compare <base.json> <new.json>` compares two runs. `--sing-box` gives the arm most cases are judged
+against; `--mihomo` gives the server, and the arm for the cases sing-box cannot run. Use an upstream mihomo; a fork that
+leaves listeners to its host app cannot serve. Running it, Windows and Android, and how the two sides' settings match:
+`.agents/benchmarking.md`. The core a result is judged against,
+what it must show and the pitfalls: `.agents/performance.md`.
 
 Run nothing else on the machine while a bench measures, and a full run only on a quiet host.
 

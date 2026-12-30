@@ -48,7 +48,9 @@ async fn reset_never_leaves_an_old_idle_connection_beside_a_new_ticket() {
 
     let client = client("tls://localhost");
     let (socket, _peer) = tokio::io::duplex(64);
-    lock(&client.idle).conns.push(Box::new(socket));
+    lock(&client.idle)
+        .conns
+        .push((Instant::now(), Box::new(socket)));
 
     let observer = Arc::new(Observer(client, AtomicBool::new(false)));
     let ticket = lock(&observer.0.idle).resets.ticket();

@@ -12,7 +12,7 @@ use concord_common::intercept::{
     ConnMark, ConnTag, HeldConn, InterceptFlow, Route, RuleLabel, UpstreamRequest,
 };
 use concord_common::sync::lock;
-use concord_common::{BoxStream, ConnStep, Tasks};
+use concord_common::{BoxStream, Tasks};
 use hyper::client::conn::{http1 as client1, http2 as client2};
 use hyper::server::conn::{http1 as server1, http2 as server2};
 use hyper::service::service_fn;
@@ -30,6 +30,10 @@ use crate::body::Body;
 use crate::capture::Cap;
 use crate::engine::{ALPN_H2, ALPN_HTTP1, Core, HANDSHAKE_TIMEOUT};
 use crate::script::ScriptDial;
+
+mod connect;
+
+pub(crate) use connect::Unopened;
 
 const IDLE_TIMEOUT: Duration = Duration::from_secs(30);
 const MAX_IDLE_PER_HOST: usize = 2;
@@ -204,60 +208,6 @@ impl Session {
         self.flow.retarget(host, port)
     }
 
-    /// Opens the connection the first request goes out on before the client's
-    /// handshake is answered: a server the rules reject, or one that cannot be
-    /// reached or verified, leaves the client to the tunnel as if its host were
-    /// not listed. One the joined network refuses (`Refused`) is not: routed again it
-    /// could leave the network. A server rejected only until its requests are read is not
-    /// dialed, and its requests are routed one by one.
-    pub async fn connect(&self) -> io::Result<()> {
-        let attempt = async {
-            let dialer = &self.core.shared.dialer;
-            let request = UpstreamRequest {
-                flow: self.flow.clone(),
-                hold: true,
-                http: None,
-            };
-            let route = dialer
-                .route(&request)
-                .await
-                .map_err(|failure| failure.error)?;
-            self.per_request
-                .store(route.http_pending, Ordering::Relaxed);
-            if route.reject_kind().is_some() && route.http_pending {
-                return Ok(());
-            }
-            let hop = Hop::of(&route);
-            let upstream = route.dial(request).await.map_err(|failure| failure.error)?;
-            let conn = upstream
-                .conn
-                .clone()
-                .or_else(|| upstream.held.as_ref().map(|held| held.conn().clone()));
-            *lock(&self.held) = upstream.held;
-            lock(&self.opened).clone_from(&conn);
-            let tls = self
-                .tls_connect(
-                    upstream.stream,
-                    &self.host,
-                    self.flow.port,
-                    &[ALPN_H2, ALPN_HTTP1],
-                )
-                .await?;
-            if let Some(held) = lock(&self.held).as_ref() {
-                held.mark(ConnStep::TargetTls);
-            }
-            *lock(&self.ready) = Some(Ready { tls, conn, hop });
-            Ok(())
-        };
-        let result = tokio::time::timeout(HANDSHAKE_TIMEOUT, attempt)
-            .await
-            .unwrap_or_else(|_| Err(io::ErrorKind::TimedOut.into()));
-        if result.is_err() {
-            self.release();
-        }
-        result
-    }
-
     /// The connection `connect` opened, when a request to `host` and `port` would go out on it.
     pub(crate) fn opened_for(&self, host: &str, port: u16) -> Option<u64> {
         if self.per_request.load(Ordering::Relaxed)
@@ -290,16 +240,15 @@ impl Session {
         self.mark(ConnMark::Plain);
     }
 
-    async fn tls_connect(
+    fn tls_client(
         &self,
-        stream: BoxStream,
         host: &str,
         port: u16,
         protocols: &[&str],
-    ) -> io::Result<tokio_rustls::client::TlsStream<BoxStream>> {
+    ) -> io::Result<(TlsConnector, ServerName<'static>)> {
         let config = self.core.client_config(protocols, host, port)?;
         let name = ServerName::try_from(host.to_string()).map_err(io::Error::other)?;
-        TlsConnector::from(config).connect(name, stream).await
+        Ok((TlsConnector::from(config), name))
     }
 
     /// Whether a request to `host` and `port` is routed on its own: the session's route
@@ -338,6 +287,7 @@ impl Session {
         let request = UpstreamRequest {
             flow: flow.clone(),
             hold: false,
+            retry: false,
             http: routed.as_ref().map(|routed| routed.http.clone()),
         };
         let route = match routed.and_then(|routed| routed.route.take()) {
@@ -414,8 +364,8 @@ impl Session {
             } else {
                 &[ALPN_H2, ALPN_HTTP1]
             };
-            let handshake = self.tls_connect(stream, &key.host, key.port, protocols);
-            let tls = tokio::time::timeout(HANDSHAKE_TIMEOUT, handshake)
+            let (connector, name) = self.tls_client(&key.host, key.port, protocols)?;
+            let tls = tokio::time::timeout(HANDSHAKE_TIMEOUT, connector.connect(name, stream))
                 .await
                 .unwrap_or_else(|_| Err(io::ErrorKind::TimedOut.into()))?;
             let h2 = tls.get_ref().1.alpn_protocol() == Some(ALPN_H2.as_bytes());
@@ -641,6 +591,7 @@ impl ScriptDial for SessionDial {
             .dial(UpstreamRequest {
                 flow,
                 hold: false,
+                retry: false,
                 http: None,
             })
             .await
@@ -656,6 +607,141 @@ impl ScriptDial for SessionDial {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::body::{ExchangeBody, empty};
+    use crate::body_pool::BodyLease;
+    use crate::exchange::{OutRequest, Target};
+    use crate::target::TargetUrl;
+    use crate::testing::{
+        Rig, Service, TestServer, decrypting, flow, full_body, rig_for, start_service,
+    };
+
+    fn soon(what: &str, check: impl Fn() -> bool) {
+        let limit = std::time::Instant::now() + Duration::from_secs(10);
+        while !check() {
+            assert!(std::time::Instant::now() < limit, "{what}");
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    }
+
+    /// Answers over HTTP/2, except `/held`, which it counts and never answers.
+    async fn h2_server(held: Arc<AtomicUsize>) -> TestServer {
+        let service: Service = Arc::new(move |request| {
+            let held = held.clone();
+            Box::pin(async move {
+                if request.uri().path() == "/held" {
+                    held.fetch_add(1, Ordering::SeqCst);
+                    std::future::pending::<()>().await;
+                }
+                http::Response::new(full_body("ok"))
+            })
+        });
+        start_service(&["h2"], service).await
+    }
+
+    async fn h2_session(server: &TestServer) -> (Rig, Arc<Session>) {
+        let rig = rig_for(server, None);
+        let errors = rig.config(decrypting(serde_json::json!({}))).await;
+        assert!(errors.is_empty(), "{errors:?}");
+        rig.mitm.set_capture(true);
+        let core = rig.mitm.engine().unwrap().core.clone();
+        let host = "example.test".to_owned();
+        let session = Session::new(core, Scheme::Https, host, flow("example.test", 443));
+        (rig, session)
+    }
+
+    async fn send(session: Arc<Session>, path: &str, cap: Cap) -> Result<http::StatusCode, String> {
+        let url = TargetUrl::parse_http(&format!("https://example.test{path}")).unwrap();
+        let lease = BodyLease::empty(session.core.shared.bodies.clone());
+        let out = OutRequest {
+            method: http::Method::POST,
+            headers: http::HeaderMap::new(),
+            host: None,
+            url: url.clone(),
+            body: ExchangeBody::open(empty(), Some(0), lease),
+            streamed: false,
+        };
+        let target = Target {
+            method: http::Method::POST,
+            url,
+            http1: false,
+            version: "HTTP/2.0",
+            id: String::new(),
+            over_limit: None,
+            cap,
+        };
+        match session.round_trip(out, &target, false).await {
+            Ok((response, ..)) => Ok(response.status()),
+            Err(crate::exchange::Unsent::Failed(why)) => Err(why),
+            Err(_) => Err("rejected".into()),
+        }
+    }
+
+    fn all_closed(session: &Session) -> bool {
+        lock(&session.pool).values().flatten().all(UpConn::closed)
+    }
+
+    fn runtime() -> tokio::runtime::Runtime {
+        tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(4)
+            .enable_all()
+            .build()
+            .unwrap()
+    }
+
+    #[test]
+    fn a_request_whose_pooled_h2_connection_closes_before_it_is_sent_takes_a_new_one() {
+        let (rt, origin) = (runtime(), runtime());
+        let held = Arc::new(AtomicUsize::new(0));
+        let first = origin.block_on(h2_server(held.clone()));
+        let second = rt.block_on(h2_server(held));
+        let (rig, session) = rt.block_on(h2_session(&first));
+        let sent = rt.block_on(send(session.clone(), "/", Cap::default()));
+        assert_eq!(sent, Ok(http::StatusCode::OK));
+        rig.dialer.route("example.test", second.addr);
+
+        let captures = session.core.shared.captures.clone();
+        let cap = captures.begin(
+            "POST",
+            "https://example.test/",
+            "HTTP/2.0",
+            Default::default,
+        );
+        let answer = captures.stalled(|| {
+            let answer = rt.spawn(send(session.clone(), "/", cap.clone()));
+            // It has the pooled connection, and waits to be filed under it.
+            soon("no connection was taken", || cap.connection().is_some());
+            drop(origin);
+            soon("the connection stayed open", || {
+                // The blocked worker may be the one that polled for I/O: this wakes another.
+                rt.spawn(std::future::ready(()));
+                all_closed(&session)
+            });
+            answer
+        });
+        let answer = rt.block_on(answer).unwrap();
+        assert_eq!(answer, Ok(http::StatusCode::OK));
+        assert_eq!(second.connections.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn a_request_the_server_has_received_is_not_sent_again() {
+        let (rt, origin) = (runtime(), runtime());
+        let held = Arc::new(AtomicUsize::new(0));
+        let first = origin.block_on(h2_server(held.clone()));
+        let second = rt.block_on(h2_server(held.clone()));
+        let (rig, session) = rt.block_on(h2_session(&first));
+        let sent = rt.block_on(send(session.clone(), "/", Cap::default()));
+        assert_eq!(sent, Ok(http::StatusCode::OK));
+        rig.dialer.route("example.test", second.addr);
+
+        let answer = rt.spawn(send(session, "/held", Cap::default()));
+        soon("the request never arrived", || {
+            held.load(Ordering::SeqCst) == 1
+        });
+        drop(origin);
+        assert!(rt.block_on(answer).unwrap().is_err());
+        assert_eq!(second.connections.load(Ordering::SeqCst), 0);
+    }
 
     #[test]
     fn an_activity_ends_even_after_a_holder_poisoned_its_clock() {

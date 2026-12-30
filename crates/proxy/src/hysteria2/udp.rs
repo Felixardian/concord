@@ -4,14 +4,13 @@ use std::sync::atomic::{AtomicU16, AtomicU32, Ordering};
 use std::task::{Context, Poll};
 
 use bytes::Bytes;
+use concord_common::packet::{Take, poll_recv_lent};
+use concord_common::waiters::Ticket;
 use concord_common::{Address, PacketBuf, PacketSession};
 use concord_quic::{DatagramHub, Inbox, Sessions};
 
 use super::wire::{MAX_UDP, UdpHeader, parse_udp, put_udp_header, udp_header_len};
-use crate::quic::InboxSlot;
-
-/// A domain of 255 bytes with `:65535`, a two-byte length and the fixed header.
-pub(crate) const HEADROOM: usize = 8 + 2 + 255 + 6;
+use crate::quic::{InboxSlot, datagram_error};
 
 /// Hands the datagrams of one connection to the session they belong to.
 #[derive(Default)]
@@ -61,44 +60,49 @@ impl Sender {
         }
     }
 
-    pub(crate) fn send(&self, pkt: &mut PacketBuf, dst: &Address) -> io::Result<()> {
-        if pkt.len() > MAX_UDP {
+    pub(crate) fn send(&self, payload: &[u8], dst: &Address) -> io::Result<()> {
+        if payload.len() > MAX_UDP {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "datagram too large",
             ));
         }
         let addr = dst.to_string();
-        let header = udp_header_len(&addr);
-        if pkt.len() + header <= self.udp_mtu {
+        if payload.len() + udp_header_len(&addr) <= self.udp_mtu {
             let packet = self.packet_id.fetch_add(1, Ordering::Relaxed);
-            let mut head = Vec::with_capacity(header);
-            put_udp_header(
-                &mut head,
-                &UdpHeader {
-                    session: self.id,
-                    packet,
-                    fragment: 0,
-                    fragments: 1,
-                    addr: &addr,
-                },
-            );
-            pkt.prepend(head.len()).copy_from_slice(&head);
-            let sent = self
-                .conn
-                .send_datagram(Bytes::copy_from_slice(pkt.as_slice()));
-            pkt.consume(head.len());
-            match sent {
+            match self.send_piece(payload, &addr, packet, (0, 1)) {
                 Ok(()) => return Ok(()),
                 Err(quinn::SendDatagramError::TooLarge) => {}
-                Err(err) => return Err(send_error(err)),
+                Err(err) => return Err(datagram_error(err)),
             }
         }
         let limit = self
             .conn
             .max_datagram_size()
             .map_or(self.udp_mtu, |size| size.min(self.udp_mtu));
-        self.send_pieces(pkt.as_slice(), &addr, limit)
+        self.send_pieces(payload, &addr, limit)
+    }
+
+    fn send_piece(
+        &self,
+        piece: &[u8],
+        addr: &str,
+        packet: u16,
+        (fragment, fragments): (u8, u8),
+    ) -> Result<(), quinn::SendDatagramError> {
+        let mut out = Vec::with_capacity(udp_header_len(addr) + piece.len());
+        put_udp_header(
+            &mut out,
+            &UdpHeader {
+                session: self.id,
+                packet,
+                fragment,
+                fragments,
+                addr,
+            },
+        );
+        out.extend_from_slice(piece);
+        self.conn.send_datagram(Bytes::from(out))
     }
 
     fn send_pieces(&self, payload: &[u8], addr: &str, limit: usize) -> io::Result<()> {
@@ -112,21 +116,8 @@ impl Sender {
             .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "datagram too large"))?;
         let packet = self.packet_id.fetch_add(1, Ordering::Relaxed);
         for (index, piece) in pieces.into_iter().enumerate() {
-            let mut out = Vec::with_capacity(udp_header_len(addr) + piece.len());
-            put_udp_header(
-                &mut out,
-                &UdpHeader {
-                    session: self.id,
-                    packet,
-                    fragment: index as u8,
-                    fragments: total,
-                    addr,
-                },
-            );
-            out.extend_from_slice(piece);
-            self.conn
-                .send_datagram(Bytes::from(out))
-                .map_err(send_error)?;
+            self.send_piece(piece, addr, packet, (index as u8, total))
+                .map_err(datagram_error)?;
         }
         Ok(())
     }
@@ -157,35 +148,37 @@ impl Hy2Packets {
     }
 }
 
-fn send_error(err: quinn::SendDatagramError) -> io::Error {
-    match err {
-        quinn::SendDatagramError::TooLarge => {
-            io::Error::new(io::ErrorKind::InvalidInput, "datagram too large")
-        }
-        other => io::Error::other(other),
-    }
-}
-
 impl PacketSession for Hy2Packets {
     fn poll_send_with(
         &self,
-        _cx: &mut Context<'_>,
-        _ticket: Option<&mut concord_common::waiters::Ticket>,
+        cx: &mut Context<'_>,
+        ticket: Option<&mut Ticket>,
         pkt: &mut PacketBuf,
+        dst: &Address,
+    ) -> Poll<io::Result<()>> {
+        self.poll_send_slice(cx, ticket, &mut None, pkt.as_slice(), dst)
+    }
+
+    fn poll_send_slice(
+        &self,
+        _cx: &mut Context<'_>,
+        _ticket: Option<&mut Ticket>,
+        _copy: &mut Option<PacketBuf>,
+        payload: &[u8],
         dst: &Address,
     ) -> Poll<io::Result<()>> {
         if self.incoming.is_closed() {
             return Poll::Ready(Err(io::ErrorKind::BrokenPipe.into()));
         }
-        Poll::Ready(self.sender.send(pkt, dst))
+        Poll::Ready(self.sender.send(payload, dst))
     }
 
     fn poll_recv(&self, cx: &mut Context<'_>, buf: &mut PacketBuf) -> Poll<io::Result<Address>> {
-        self.incoming.poll_recv(cx, buf)
+        poll_recv_lent(self, cx, buf)
     }
 
-    fn headroom(&self) -> usize {
-        HEADROOM
+    fn poll_lend(&self, cx: &mut Context<'_>, take: &mut Take<'_>) -> Poll<io::Result<()>> {
+        self.incoming.poll_lend(cx, Inbox::poll_recv, take)
     }
 
     fn close(&self) {
@@ -196,5 +189,34 @@ impl PacketSession for Hy2Packets {
 impl Drop for Hy2Packets {
     fn drop(&mut self) {
         self.close();
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, reason = "unit tests")]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn a_datagram_is_lent_from_where_it_arrived() {
+        let (client, ..) = crate::tuic::udp::test_quic_pair(|_| {}).await;
+        let hub = Hub::default();
+        let packets = Hy2Packets::new(client, &hub, 1200, Arc::new(())).unwrap();
+        let mut message = Vec::new();
+        put_udp_header(
+            &mut message,
+            &UdpHeader {
+                session: packets.sender.id,
+                packet: 0,
+                fragment: 0,
+                fragments: 1,
+                addr: "1.1.1.1:53",
+            },
+        );
+        message.extend_from_slice(b"reply");
+        hub.dispatch(&message.into());
+        let (data, from) = crate::testing::recv_in_place(&packets).await;
+        assert_eq!(data, b"reply");
+        assert_eq!(from, Address::parse("1.1.1.1:53").unwrap());
     }
 }

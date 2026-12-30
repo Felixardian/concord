@@ -20,12 +20,6 @@ impl Slot {
     pub fn packet(&self) -> &[u8] {
         self.buf.get(..self.len).unwrap_or_default()
     }
-
-    pub fn grow(&mut self, size: usize) {
-        if self.buf.len() < size {
-            self.buf.resize(size, 0);
-        }
-    }
 }
 
 struct Waiter {
@@ -82,6 +76,9 @@ pub(crate) struct TxPool {
     pub stats: Arc<StackStats>,
     pub segment_limit: AtomicUsize,
     slots: usize,
+    slot_size: usize,
+    /// How many slots are past `slot_size`; only the driver grows and shrinks them.
+    grown: AtomicUsize,
     ident: AtomicU32,
 }
 
@@ -106,6 +103,8 @@ impl TxPool {
             stats,
             segment_limit: AtomicUsize::new(0),
             slots,
+            slot_size,
+            grown: AtomicUsize::new(0),
             ident: AtomicU32::new(0),
         }
     }
@@ -130,6 +129,27 @@ impl TxPool {
 
     pub fn free_count(&self) -> usize {
         self.lock().free.len()
+    }
+
+    pub fn grow(&self, slot: &mut Slot, size: usize) {
+        if slot.buf.len() < size {
+            slot.buf.resize(size, 0);
+            self.grown.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    pub fn has_grown(&self) -> bool {
+        self.grown.load(Ordering::Relaxed) > 0
+    }
+
+    pub fn shrink_free(&self) {
+        let mut state = self.lock();
+        for slot in &mut state.free {
+            if slot.buf.len() > self.slot_size {
+                slot.buf = vec![0; self.slot_size];
+                self.grown.fetch_sub(1, Ordering::Relaxed);
+            }
+        }
     }
 
     pub fn take_free(&self) -> Option<Slot> {

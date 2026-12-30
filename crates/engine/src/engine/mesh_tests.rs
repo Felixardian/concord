@@ -9,9 +9,10 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use concord_common::mesh::{MeshClaims, NameClaim, Refused};
-use concord_common::{Address, CoreError};
+use concord_common::{Address, CoreError, Excerpt};
 use concord_dns::{RESPECT_RULES, UpstreamDialer, UpstreamLookup, UpstreamTunnel};
 use concord_mesh::test_support::Point;
+use concord_tailscale::BackendState;
 use concord_test_support::{port_to_bind_later, tcp_echo};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, UdpSocket};
@@ -25,7 +26,7 @@ use super::*;
 const TESTED: &str = "url: 'http://127.0.0.1:9/', max-failed-times: 2, lazy: true";
 
 #[derive(Default)]
-struct Tailnet {
+pub(super) struct Tailnet {
     asked: AtomicUsize,
 }
 
@@ -333,7 +334,7 @@ async fn production_mesh_follows_engine_lifecycle_and_wires_tailscale_builtin() 
     let dir = tempfile::tempdir().unwrap();
     let cfg = |extra: &str| {
         format!(
-            "mesh:\n  tailscale:\n    enable: true\n    ephemeral: true\n{extra}\
+            "mesh:\n  tailscale:\n    enable: true\n    control-url: http://127.0.0.1:9\n    ephemeral: true\n{extra}\
              proxies:\n  - {{name: hop, type: socks5, server: 127.0.0.1, port: 9}}\n\
              proxy-groups:\n  - {{name: all, type: select, include-all-proxies: true}}\n\
              rules:\n  - MATCH,DIRECT\n"
@@ -356,7 +357,8 @@ async fn production_mesh_follows_engine_lifecycle_and_wires_tailscale_builtin() 
     assert!(runtime.outbounds.node("TAILSCALE").is_some());
     let all = runtime.outbounds.group("all").unwrap();
     let names: Vec<String> = all
-        .listing(&all.members())
+        .listing(&all.members(), &Excerpt::default())
+        .0
         .into_iter()
         .map(|name| name.to_string())
         .collect();
@@ -403,6 +405,53 @@ async fn production_mesh_follows_engine_lifecycle_and_wires_tailscale_builtin() 
     engine.shutdown().await;
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn global_left_on_the_tailnet_goes_direct_while_no_exit_node_is_set() {
+    for owns_profile in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let engine = Engine::new(quiet_config());
+        engine
+            .init_async(dir.path().to_str().unwrap(), 0)
+            .await
+            .unwrap();
+        engine.set_profile_controller(owns_profile);
+        let now_with = async |exit: &str, picked: &str| {
+            let config = format!(
+                "mode: global\nmesh:\n  tailscale: {{enable: true, control-url: 'http://127.0.0.1:9', \
+                 ephemeral: true, exit-node: '{exit}'}}\n"
+            );
+            std::fs::write(dir.path().join("config.yaml"), config).unwrap();
+            let mut request = setup_request();
+            // A core that owns its profile goes by the pick it saved itself.
+            if !owns_profile && !picked.is_empty() {
+                request.selected = [("GLOBAL".to_owned(), picked.to_owned())].into();
+            }
+            engine.host_setup(request).await.unwrap();
+            let mut listed = engine.proxy_views().proxies.into_iter();
+            listed.find_map(|(_, view)| match view {
+                concord_group::ProxyView::Group(group) if &*group.name == "GLOBAL" => group.now,
+                _ => None,
+            })
+        };
+
+        assert_eq!(now_with("auto:any", "").await.as_deref(), Some("DIRECT"));
+        engine.select("GLOBAL", "TAILSCALE").await.unwrap();
+        for (exit, now) in [
+            ("auto:any", "TAILSCALE"),
+            ("", "DIRECT"),
+            ("100.64.0.1", "TAILSCALE"),
+        ] {
+            let found = now_with(exit, "TAILSCALE").await;
+            assert_eq!(
+                found.as_deref(),
+                Some(now),
+                "{exit:?}, owns its profile: {owns_profile}"
+            );
+        }
+        engine.shutdown().await;
+    }
+}
+
 #[tokio::test]
 async fn mesh_state_dir_enforces_protected_home_confinement() {
     let dir = tempfile::tempdir().unwrap();
@@ -422,7 +471,7 @@ async fn mesh_state_dir_enforces_protected_home_confinement() {
     ] {
         std::fs::write(
             dir.path().join("config.yaml"),
-            format!("mesh:\n  tailscale:\n    enable: true\n    state-dir: {bad}\nrules:\n  - MATCH,DIRECT\n"),
+            format!("mesh:\n  tailscale:\n    enable: true\n    control-url: http://127.0.0.1:9\n    state-dir: {bad}\nrules:\n  - MATCH,DIRECT\n"),
         )
         .unwrap();
         let err = engine.host_setup(setup_request()).await.unwrap_err();
@@ -438,7 +487,7 @@ async fn mesh_state_dir_enforces_protected_home_confinement() {
         std::os::unix::fs::symlink(outside.path(), dir.path().join("link-dir")).unwrap();
         std::fs::write(
             dir.path().join("config.yaml"),
-            "mesh:\n  tailscale:\n    enable: true\n    state-dir: link-dir\nrules:\n  - MATCH,DIRECT\n",
+            "mesh:\n  tailscale:\n    enable: true\n    control-url: http://127.0.0.1:9\n    state-dir: link-dir\nrules:\n  - MATCH,DIRECT\n",
         )
         .unwrap();
         let err = engine.host_setup(setup_request()).await.unwrap_err();
@@ -450,7 +499,7 @@ async fn mesh_state_dir_enforces_protected_home_confinement() {
 
     std::fs::write(
         dir.path().join("config.yaml"),
-        "mesh:\n  tailscale:\n    enable: true\n    state-dir: ts-node\nrules:\n  - MATCH,DIRECT\n",
+        "mesh:\n  tailscale:\n    enable: true\n    control-url: http://127.0.0.1:9\n    state-dir: ts-node\nrules:\n  - MATCH,DIRECT\n",
     )
     .unwrap();
     engine.host_setup(setup_request()).await.unwrap();
@@ -482,7 +531,7 @@ async fn mesh_state_dir_rejects_both_lexical_and_canonical_symlinked_home_root()
     ] {
         std::fs::write(
             link_home.join("config.yaml"),
-            format!("mesh:\n  tailscale:\n    enable: true\n    state-dir: '{bad}'\nrules:\n  - MATCH,DIRECT\n"),
+            format!("mesh:\n  tailscale:\n    enable: true\n    control-url: http://127.0.0.1:9\n    state-dir: '{bad}'\nrules:\n  - MATCH,DIRECT\n"),
         )
         .unwrap();
         let err = engine.host_setup(setup_request()).await.unwrap_err();
@@ -494,7 +543,7 @@ async fn mesh_state_dir_rejects_both_lexical_and_canonical_symlinked_home_root()
 
     std::fs::write(
         link_home.join("config.yaml"),
-        "mesh:\n  tailscale:\n    enable: true\n    state-dir: ts-sub\nrules:\n  - MATCH,DIRECT\n",
+        "mesh:\n  tailscale:\n    enable: true\n    control-url: http://127.0.0.1:9\n    state-dir: ts-sub\nrules:\n  - MATCH,DIRECT\n",
     )
     .unwrap();
     engine.host_setup(setup_request()).await.unwrap();
@@ -523,7 +572,7 @@ async fn live_reload_keeps_old_runtime_claims_intact_and_stages_new_profile_clai
 
     let cfg1 = format!(
         "dns:\n  enable: true\n  nameserver:\n    - 127.0.0.1:{up1_port}\n\
-         mesh:\n  tailscale:\n    enable: true\n    state-dir: ts1\n\
+         mesh:\n  tailscale:\n    enable: true\n    control-url: http://127.0.0.1:9\n    state-dir: ts1\n\
          rules:\n  - MATCH,DIRECT\n"
     );
     std::fs::write(dir.path().join("config.yaml"), cfg1).unwrap();
@@ -538,7 +587,7 @@ async fn live_reload_keeps_old_runtime_claims_intact_and_stages_new_profile_clai
     // Reload to a different mesh node (ts2): staging profile 2 must NOT disturb rt1's claims.
     let cfg2 = format!(
         "dns:\n  enable: true\n  nameserver:\n    - 127.0.0.1:{up2_port}\n\
-         mesh:\n  tailscale:\n    enable: true\n    state-dir: ts2\n\
+         mesh:\n  tailscale:\n    enable: true\n    control-url: http://127.0.0.1:9\n    state-dir: ts2\n\
          rules:\n  - MATCH,DIRECT\n"
     );
     std::fs::write(dir.path().join("config.yaml"), cfg2).unwrap();
@@ -593,7 +642,8 @@ async fn failed_mesh_same_config_reload_settles_without_hanging() {
          rules:\n  - MATCH,DIRECT\n"
     );
     std::fs::write(dir.path().join("config.yaml"), &cfg).unwrap();
-    let engine = Engine::new(quiet_config());
+    let starter = starter_of_ended_nodes("no tailnet here");
+    let engine = engine_with_mesh_starter(quiet_config(), starter);
     engine
         .init_async(dir.path().to_str().unwrap(), 0)
         .await
@@ -601,7 +651,6 @@ async fn failed_mesh_same_config_reload_settles_without_hanging() {
     engine.host_setup(setup_request()).await.unwrap();
     engine.start_listeners().await;
 
-    // Wait for initial startup to reach Failed (libconcord_tsnet absent in unit test).
     tokio::time::timeout(Duration::from_secs(3), async {
         while engine.env.mesh.error().is_none() {
             tokio::time::sleep(Duration::from_millis(10)).await;
@@ -753,227 +802,6 @@ async fn recording_dns_stub(
     (port, asked, task)
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "requires Go/cgo toolchain; run by `cargo xtask check-go`"]
-#[expect(
-    clippy::disallowed_methods,
-    reason = "loopback DNS server outside the core"
-)]
-async fn direct_system_dials_query_only_the_requested_family() {
-    let lib = build_and_load_ctstest_tsnet();
-    let v6 = TcpListener::bind(("::1", 0)).await.unwrap();
-    let v4 = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
-    let port6 = v6.local_addr().unwrap().port();
-    let port4 = v4.local_addr().unwrap().port();
-    let dns = Arc::new(UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap());
-    let local = dns.local_addr().unwrap();
-    let asked = Arc::new(StdMutex::new(Vec::new()));
-    let queries = asked.clone();
-    let srv = tokio::spawn(async move {
-        let mut buf = [0u8; 4096];
-        while let Ok((n, from)) = dns.recv_from(&mut buf).await {
-            let (host, end) = parse_qname(&buf[..n]);
-            let qtype = u16::from_be_bytes(buf[end - 4..end - 2].try_into().unwrap());
-            lock(&queries).push((host, qtype));
-            let mut reply = dns_a_reply(&buf[..n], Some(Ipv4Addr::LOCALHOST));
-            let socket = dns.clone();
-            tokio::spawn(async move {
-                if qtype == 28 {
-                    reply.truncate(end);
-                    reply.extend_from_slice(&[0xc0, 0x0c, 0, 28, 0, 1, 0, 0, 0, 60, 0, 16]);
-                    reply.extend_from_slice(&std::net::Ipv6Addr::LOCALHOST.octets());
-                    // A dual lookup returns the immediate A before this AAAA arrives.
-                    tokio::time::sleep(Duration::from_millis(250)).await;
-                }
-                let _ = socket.send_to(&reply, from).await;
-            });
-        }
-    });
-    let starter: concord_mesh::test_support::TestNodeStarter = Arc::new(move |start, tasks, _| {
-        Box::pin(async move { concord_mesh::test_support::spawn_library(start, lib, &tasks) })
-    });
-    let dir = tempfile::tempdir().unwrap();
-    let control_url = format!(
-        "https://ctstest.invalid/exit-filter?dropped=127.0.0.1:1&kept=127.0.0.1:2&exit=127.0.0.1:3&tcp6={port6}&tcp4={port4}"
-    );
-    std::fs::write(
-        dir.path().join("config.yaml"),
-        format!(
-            r#"ipv6: true
-dns:
-  enable: true
-  ipv6: true
-  ipv6-timeout: 100
-  nameserver: [rcode://refused]
-  proxy-server-nameserver: [{local}]
-mesh:
-  tailscale:
-    enable: true
-    state-dir: ts-ffi
-    ephemeral: true
-    control-url: "{control_url}"
-rules:
-  - MATCH,DIRECT
-"#
-        ),
-    )
-    .unwrap();
-    let engine = engine_with_mesh_starter(quiet_config(), starter);
-    engine
-        .init_async(dir.path().to_str().unwrap(), 0)
-        .await
-        .unwrap();
-    engine.host_setup(setup_request()).await.unwrap();
-    engine.start_listeners().await;
-    let accepted = tokio::time::timeout(Duration::from_secs(5), async {
-        v6.accept().await.unwrap();
-        v4.accept().await.unwrap();
-    })
-    .await;
-    engine.shutdown().await;
-    srv.abort();
-    let asked = lock(&asked);
-    assert!(
-        accepted.is_ok(),
-        "expected tcp6 and tcp4 connections, DNS queries: {asked:?}"
-    );
-    assert_eq!(
-        *asked,
-        [
-            ("relay6.test".to_string(), 28),
-            ("relay4.test".to_string(), 1)
-        ]
-    );
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "requires Go/cgo toolchain; run by `cargo xtask check-go`"]
-async fn exit_node_filtered_split_route_hands_back_to_concord_dns() {
-    let lib = build_and_load_ctstest_tsnet();
-    let (concord_port, concord_asked, concord_srv) =
-        udp_dns_stub(Ipv4Addr::new(192, 0, 2, 77)).await;
-    let (dropped_port, dropped_asked, dropped_srv) = udp_dns_stub(Ipv4Addr::new(10, 5, 0, 1)).await;
-    let (kept_port, kept_asked, kept_srv) = udp_dns_stub(Ipv4Addr::new(10, 5, 0, 2)).await;
-    let (exit_port, exit_asked, exit_srv) = udp_dns_stub(Ipv4Addr::new(203, 0, 113, 39)).await;
-
-    let starter: concord_mesh::test_support::TestNodeStarter = Arc::new(move |start, tasks, _| {
-        Box::pin(async move { concord_mesh::test_support::spawn_library(start, lib, &tasks) })
-    });
-    let dir = tempfile::tempdir().unwrap();
-    let control_url = format!(
-        "https://ctstest.invalid/exit-filter?dropped=127.0.0.1:{dropped_port}&kept=127.0.0.1:{kept_port}&exit=127.0.0.1:{exit_port}"
-    );
-    std::fs::write(
-        dir.path().join("config.yaml"),
-        format!(
-            "dns:\n  enable: true\n  nameserver:\n    - 127.0.0.1:{concord_port}\n\
-             mesh:\n  tailscale:\n    enable: true\n    state-dir: ts-ffi\n    ephemeral: true\n    control-url: \"{control_url}\"\n\
-             rules:\n  - MATCH,DIRECT\n"
-        ),
-    )
-    .unwrap();
-
-    let engine = engine_with_mesh_starter(quiet_config(), starter);
-    engine
-        .init_async(dir.path().to_str().unwrap(), 0)
-        .await
-        .unwrap();
-    engine.host_setup(setup_request()).await.unwrap();
-    engine.start_listeners().await;
-
-    // Wait for real Go attachDNSConfigHook -> digestLoop -> C FFI CTS_EVENT_NETMAP ->
-    // Rust concord_tsnet::on_event -> Bridge::event(Event::Netmap) -> Tailnet::update.
-    tokio::time::timeout(Duration::from_secs(5), async {
-        loop {
-            let snap = engine.env.mesh.snapshot();
-            if snap.digest.running()
-                && snap.digest.dns.forward.iter().any(|s| s == "corp.example")
-                && snap.digest.dns.forward.iter().any(|s| s == "keep.example")
-            {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await
-    .expect("initial FFI netmap digest did not arrive in Rust Tailnet");
-
-    let rt = engine.runtime().unwrap();
-    use concord_common::{HostResolver, Initiator, IpVersion};
-    let before_corp = rt
-        .dns
-        .lookup("db.corp.example", IpVersion::Ipv4, Initiator::Direct)
-        .await
-        .unwrap();
-    assert_eq!(before_corp.v4, [Ipv4Addr::new(10, 5, 0, 1)]);
-    assert_eq!(dropped_asked.load(Ordering::SeqCst), 1);
-    assert_eq!(concord_asked.load(Ordering::SeqCst), 0);
-    assert_eq!(exit_asked.load(Ordering::SeqCst), 0);
-
-    let before_keep = rt
-        .dns
-        .lookup("db.keep.example", IpVersion::Ipv4, Initiator::Direct)
-        .await
-        .unwrap();
-    assert_eq!(before_keep.v4, [Ipv4Addr::new(10, 5, 0, 2)]);
-    assert_eq!(kept_asked.load(Ordering::SeqCst), 1);
-    assert_eq!(concord_asked.load(Ordering::SeqCst), 0);
-    assert_eq!(exit_asked.load(Ordering::SeqCst), 0);
-
-    // Trigger real ipnlocal EditPrefs(ExitNodeID) over production MeshControl::set_exit_node -> FFI cts_control.
-    // This runs dnsConfigForNetmap + useWithExitNodeRoutes -> manager.Set -> attachDNSConfigHook
-    // -> digestLoop -> CTS_EVENT_NETMAP -> Rust on_event -> Bridge -> Tailnet.
-    concord_common::mesh::MeshControl::set_exit_node(&*engine.env.mesh, "exit-node-1")
-        .await
-        .unwrap();
-
-    tokio::time::timeout(Duration::from_secs(5), async {
-        loop {
-            let snap = engine.env.mesh.snapshot();
-            if snap.digest.exit_node == "exit-node-1"
-                && !snap.digest.dns.forward.iter().any(|s| s == "corp.example")
-                && snap.digest.dns.forward.iter().any(|s| s == "keep.example")
-            {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await
-    .expect("filtered FFI netmap digest did not arrive in Rust Tailnet");
-
-    // Filtered split route (corp.example) must hand back to Concord DNS only; dropped split server
-    // and tailnet exit default resolver must receive 0 new queries.
-    let after_corp = rt
-        .dns
-        .lookup("db.corp.example", IpVersion::Ipv4, Initiator::Direct)
-        .await
-        .unwrap();
-    assert_eq!(after_corp.v4, [Ipv4Addr::new(192, 0, 2, 77)]);
-    assert!(concord_asked.load(Ordering::SeqCst) >= 1);
-    assert_eq!(dropped_asked.load(Ordering::SeqCst), 1);
-    assert_eq!(exit_asked.load(Ordering::SeqCst), 0);
-
-    // Retained split route (keep.example) still resolves through mesh FFI; Concord DNS and tailnet
-    // default resolver receive 0 queries for it.
-    let concord_before_keep = concord_asked.load(Ordering::SeqCst);
-    let after_keep = rt
-        .dns
-        .lookup("db.keep.example", IpVersion::Ipv4, Initiator::Direct)
-        .await
-        .unwrap();
-    assert_eq!(after_keep.v4, [Ipv4Addr::new(10, 5, 0, 2)]);
-    assert_eq!(kept_asked.load(Ordering::SeqCst), 2);
-    assert_eq!(concord_asked.load(Ordering::SeqCst), concord_before_keep);
-    assert_eq!(exit_asked.load(Ordering::SeqCst), 0);
-
-    engine.shutdown().await;
-    concord_srv.abort();
-    dropped_srv.abort();
-    kept_srv.abort();
-    exit_srv.abort();
-}
-
 fn engine_with_mesh_starter(
     config: EngineConfig,
     starter: concord_mesh::test_support::TestNodeStarter,
@@ -1000,10 +828,6 @@ async fn pause_setup_after_stage(
         .await
         .expect("reload dropped before post-stage pause");
     (resume_tx, reload)
-}
-
-fn build_and_load_ctstest_tsnet() -> concord_mesh::test_support::TestLibrary {
-    concord_mesh::test_support::build_and_load_ctstest_library().unwrap()
 }
 
 fn encode_dns_a_query(id: u16, host: &str) -> Vec<u8> {
@@ -1075,12 +899,20 @@ async fn start_mesh_dns_listener<T>(
     panic!("dns.listen hit AddrInUse on all candidate ports");
 }
 
+fn starter_of_ended_nodes(why: &'static str) -> concord_mesh::test_support::TestNodeStarter {
+    Arc::new(move |start, tasks| {
+        let (node, bridge) =
+            concord_mesh::test_support::spawn_stub(start, &tasks, None, None, Box::new(()));
+        bridge.ends(why);
+        node
+    })
+}
+
 fn stub_mesh_dns_engine() -> (Arc<Engine>, ()) {
     use concord_mesh::test_support::spawn_stub;
 
-    let starter: concord_mesh::test_support::TestNodeStarter = Arc::new(|start, tasks, _| {
-        Box::pin(async move { Ok(spawn_stub(start, &tasks, None, None, Box::new(())).0) })
-    });
+    let starter: concord_mesh::test_support::TestNodeStarter =
+        Arc::new(|start, tasks| spawn_stub(start, &tasks, None, None, Box::new(())).0);
     (engine_with_mesh_starter(quiet_config(), starter), ())
 }
 
@@ -1376,39 +1208,36 @@ async fn live_reload_binds_dns_exchange_dns_listen_and_tailscale_outbound_per_ge
             packets_a.clone(),
             packets_b.clone(),
         );
-        Arc::new(move |start, tasks, _cancel| {
+        Arc::new(move |start, tasks| {
             let (aa, ab, pa, pb) = (aa.clone(), ab.clone(), pa.clone(), pb.clone());
-            Box::pin(async move {
-                let is_b = start.config().contains("ts-b");
-                let (sentinel_ip, peer_ip, asked, packets) = if is_b {
-                    (Ipv4Addr::new(100, 64, 20, 2), "100.64.20.2", ab, pb)
-                } else {
-                    (Ipv4Addr::new(100, 64, 10, 1), "100.64.10.1", aa, pa)
-                };
-                let dns_handler: StubDnsHandler = Arc::new(move |id, query, bridge| {
-                    asked.fetch_add(1, Ordering::SeqCst);
-                    let reply = dns_a_reply(query, Some(sentinel_ip));
-                    bridge.dns_answer(id, Ok(&reply));
-                    true
-                });
-                let (node, bridge) = spawn_stub(
-                    start,
-                    &tasks,
-                    Some(packets),
-                    Some(dns_handler),
-                    Box::new(()),
-                );
-                bridge.emit_addrs(r#"{"ipv4":"100.64.0.1"}"#);
-                let digest = serde_json::json!({
-                    "state": "Running",
-                    "self": {"id": "s", "addrs": ["100.64.0.1"]},
-                    "peers": [{"id": "p", "name": "peer", "addrs": [peer_ip]}],
-                    "dns": {"forward": ["corp.example"]}
-                })
-                .to_string();
-                bridge.emit_netmap(&digest);
-                Ok(node)
+            let is_b = start.config().state_dir.ends_with("ts-b");
+            let (sentinel_ip, peer_ip, asked, packets) = if is_b {
+                (Ipv4Addr::new(100, 64, 20, 2), "100.64.20.2", ab, pb)
+            } else {
+                (Ipv4Addr::new(100, 64, 10, 1), "100.64.10.1", aa, pa)
+            };
+            let dns_handler: StubDnsHandler = Arc::new(move |query, answer| {
+                asked.fetch_add(1, Ordering::SeqCst);
+                let reply = dns_a_reply(query, Some(sentinel_ip));
+                let _ = answer.send(Ok(reply));
+            });
+            let (node, bridge) = spawn_stub(
+                start,
+                &tasks,
+                Some(packets),
+                Some(dns_handler),
+                Box::new(()),
+            );
+            bridge.runs_on(&["100.64.0.1"]);
+            let digest = serde_json::json!({
+                "state": "Running",
+                "self": {"id": "s", "addrs": ["100.64.0.1"]},
+                "peers": [{"id": "p", "name": "peer", "addrs": [peer_ip]}],
+                "dns": {"forward": ["corp.example"]}
             })
+            .to_string();
+            bridge.shows(&digest);
+            node
         })
     };
 
@@ -1443,7 +1272,7 @@ async fn live_reload_binds_dns_exchange_dns_listen_and_tailscale_outbound_per_ge
                 loop {
                     let _ = watch.borrow_and_update();
                     let snap = engine.env.mesh.snapshot();
-                    if snap.digest.running()
+                    if snap.digest.state == BackendState::Running
                         && snap.digest.dns.forward.iter().any(|s| s == "corp.example")
                         && snap.digest.peers.iter().any(|p| p.addrs.contains(&peer_ip))
                     {
@@ -1614,55 +1443,43 @@ async fn go_async_failed_same_config_reload_keeps_remembered_suffix_waiting_unti
     let bridge1_slot: Arc<std::sync::Mutex<Option<StubBridge>>> =
         Arc::new(std::sync::Mutex::new(None));
     let entered_attempt2 = Arc::new(tokio::sync::Notify::new());
-    let release_attempt2 = Arc::new(tokio::sync::Notify::new());
     let bridge2_slot: Arc<std::sync::Mutex<Option<StubBridge>>> =
         Arc::new(std::sync::Mutex::new(None));
 
     let starter: TestNodeStarter = {
-        let (att, b1, ent2, rel2, b2) = (
+        let (att, b1, ent2, b2) = (
             attempt.clone(),
             bridge1_slot.clone(),
             entered_attempt2.clone(),
-            release_attempt2.clone(),
             bridge2_slot.clone(),
         );
-        Arc::new(move |start, tasks, _cancel| {
-            let (att, b1, ent2, rel2, b2) = (
-                att.clone(),
-                b1.clone(),
-                ent2.clone(),
-                rel2.clone(),
-                b2.clone(),
-            );
-            Box::pin(async move {
-                let n = att.fetch_add(1, Ordering::SeqCst) + 1;
-                if n == 1 {
-                    let (node, bridge) = spawn_stub(start, &tasks, None, None, Box::new(()));
-                    bridge.emit_addrs(r#"{"ipv4":"100.64.0.1"}"#);
-                    bridge.emit_netmap(
-                        &serde_json::json!({
-                            "state": "Running",
-                            "self": {"id": "s", "addrs": ["100.64.0.1"]},
-                            "dns": {"forward": ["corp.example"]}
-                        })
-                        .to_string(),
-                    );
-                    *lock(&b1) = Some(bridge);
-                    Ok(node)
-                } else {
-                    ent2.notify_one();
-                    rel2.notified().await;
-                    let dns_handler: StubDnsHandler = Arc::new(|id, query, bridge| {
-                        let reply = dns_a_reply(query, Some(Ipv4Addr::new(100, 64, 30, 3)));
-                        bridge.dns_answer(id, Ok(&reply));
-                        true
-                    });
-                    let (node, bridge) =
-                        spawn_stub(start, &tasks, None, Some(dns_handler), Box::new(()));
-                    *lock(&b2) = Some(bridge);
-                    Ok(node)
-                }
-            })
+        Arc::new(move |start, tasks| {
+            let (att, b1, ent2, b2) = (att.clone(), b1.clone(), ent2.clone(), b2.clone());
+            let n = att.fetch_add(1, Ordering::SeqCst) + 1;
+            if n == 1 {
+                let (node, bridge) = spawn_stub(start, &tasks, None, None, Box::new(()));
+                bridge.runs_on(&["100.64.0.1"]);
+                bridge.shows(
+                    &serde_json::json!({
+                        "state": "Running",
+                        "self": {"id": "s", "addrs": ["100.64.0.1"]},
+                        "dns": {"forward": ["corp.example"]}
+                    })
+                    .to_string(),
+                );
+                *lock(&b1) = Some(bridge);
+                node
+            } else {
+                let dns_handler: StubDnsHandler = Arc::new(|query, answer| {
+                    let reply = dns_a_reply(query, Some(Ipv4Addr::new(100, 64, 30, 3)));
+                    let _ = answer.send(Ok(reply));
+                });
+                let (node, bridge) =
+                    spawn_stub(start, &tasks, None, Some(dns_handler), Box::new(()));
+                *lock(&b2) = Some(bridge);
+                ent2.notify_one();
+                node
+            }
         })
     };
 
@@ -1703,25 +1520,24 @@ async fn go_async_failed_same_config_reload_keeps_remembered_suffix_waiting_unti
     .await
     .expect("attempt 1 did not settle");
 
-    // Simulate Go async CTS_EVENT_FAILED while Mesh remains in State::Running with launch.alive() == false.
     lock(&bridge1_slot)
         .as_ref()
         .unwrap()
-        .emit_failed("control plane disconnected");
+        .ends("control plane disconnected");
     tokio::time::timeout(Duration::from_secs(2), async {
         while engine.env.mesh.error().is_none() {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
     })
     .await
-    .expect("Go Event::Failed did not propagate to Mesh::error");
+    .expect("the node's end did not propagate to Mesh::error");
 
-    // Reload the exact same config: attempt 2 enters starter and blocks on release_attempt2.
+    // Reload the exact same config: attempt 2 starts and has reported nothing yet.
     std::fs::write(dir.path().join("config.yaml"), &cfg).unwrap();
     engine.host_setup(setup_request()).await.unwrap();
     tokio::time::timeout(Duration::from_secs(2), entered_attempt2.notified())
         .await
-        .expect("same-config reload did not retry after Go Event::Failed");
+        .expect("same-config reload did not retry after the node ended");
 
     let rt2 = engine.runtime().unwrap();
     let lookup_task = tokio::spawn({
@@ -1732,7 +1548,7 @@ async fn go_async_failed_same_config_reload_keeps_remembered_suffix_waiting_unti
         }
     });
 
-    // While 2nd startup is blocked, remembered suffix must stay waiting with 0 profile upstream queries.
+    // Until the 2nd node reports, the remembered suffix must stay waiting with 0 profile upstream queries.
     tokio::time::sleep(Duration::from_millis(100)).await;
     assert!(
         !lookup_task.is_finished(),
@@ -1740,18 +1556,9 @@ async fn go_async_failed_same_config_reload_keeps_remembered_suffix_waiting_unti
     );
     assert_eq!(up_asked.load(Ordering::SeqCst), 0);
 
-    // Unblock 2nd startup and deliver its running netmap digest -> waiting lookup resolves via mesh.
-    release_attempt2.notify_one();
-    tokio::time::timeout(Duration::from_secs(2), async {
-        while lock(&bridge2_slot).is_none() {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await
-    .expect("attempt 2 bridge was not created");
     let bridge2 = lock(&bridge2_slot).as_ref().unwrap().clone();
-    bridge2.emit_addrs(r#"{"ipv4":"100.64.0.1"}"#);
-    bridge2.emit_netmap(
+    bridge2.runs_on(&["100.64.0.1"]);
+    bridge2.shows(
         &serde_json::json!({
             "state": "Running",
             "self": {"id": "s", "addrs": ["100.64.0.1"]},
@@ -1791,44 +1598,38 @@ async fn retired_unsettled_generation_unblocks_dns_wait_with_not_connected_and_z
             bridge_a_slot.clone(),
             started_b.clone(),
         );
-        Arc::new(move |start, tasks, _cancel| {
+        Arc::new(move |start, tasks| {
             let (aa, ab, ba, sb) = (aa.clone(), ab.clone(), ba.clone(), sb.clone());
-            Box::pin(async move {
-                if start.config().contains("ts-b") {
-                    let dns_handler: StubDnsHandler = Arc::new(move |id, query, bridge| {
-                        ab.fetch_add(1, Ordering::SeqCst);
-                        let reply = dns_a_reply(query, Some(Ipv4Addr::new(100, 64, 20, 2)));
-                        bridge.dns_answer(id, Ok(&reply));
-                        true
-                    });
-                    let (node, bridge) =
-                        spawn_stub(start, &tasks, None, Some(dns_handler), Box::new(()));
-                    bridge.emit_addrs(r#"{"ipv4":"100.64.0.1"}"#);
-                    bridge.emit_netmap(
-                        &serde_json::json!({
-                            "state": "Running",
-                            "self": {"id": "s", "addrs": ["100.64.0.1"]},
-                            "dns": {"forward": ["corp.example"]}
-                        })
-                        .to_string(),
-                    );
-                    sb.fetch_add(1, Ordering::SeqCst);
-                    Ok(node)
-                } else {
-                    // Real callback-capable Node A left unsettled (`Starting`), so it can emit
-                    // late `Event::Failed` and `Event::Netmap` callbacks even after retirement.
-                    let dns_handler: StubDnsHandler = Arc::new(move |id, query, bridge| {
-                        aa.fetch_add(1, Ordering::SeqCst);
-                        let reply = dns_a_reply(query, Some(Ipv4Addr::new(100, 64, 10, 1)));
-                        bridge.dns_answer(id, Ok(&reply));
-                        true
-                    });
-                    let (node, bridge) =
-                        spawn_stub(start, &tasks, None, Some(dns_handler), Box::new(()));
-                    *lock(&ba) = Some(bridge);
-                    Ok(node)
-                }
-            })
+            if start.config().state_dir.ends_with("ts-b") {
+                let dns_handler: StubDnsHandler = Arc::new(move |query, answer| {
+                    ab.fetch_add(1, Ordering::SeqCst);
+                    let reply = dns_a_reply(query, Some(Ipv4Addr::new(100, 64, 20, 2)));
+                    let _ = answer.send(Ok(reply));
+                });
+                let (node, bridge) =
+                    spawn_stub(start, &tasks, None, Some(dns_handler), Box::new(()));
+                bridge.runs_on(&["100.64.0.1"]);
+                bridge.shows(
+                    &serde_json::json!({
+                        "state": "Running",
+                        "self": {"id": "s", "addrs": ["100.64.0.1"]},
+                        "dns": {"forward": ["corp.example"]}
+                    })
+                    .to_string(),
+                );
+                sb.fetch_add(1, Ordering::SeqCst);
+                node
+            } else {
+                let dns_handler: StubDnsHandler = Arc::new(move |query, answer| {
+                    aa.fetch_add(1, Ordering::SeqCst);
+                    let reply = dns_a_reply(query, Some(Ipv4Addr::new(100, 64, 10, 1)));
+                    let _ = answer.send(Ok(reply));
+                });
+                let (node, bridge) =
+                    spawn_stub(start, &tasks, None, Some(dns_handler), Box::new(()));
+                *lock(&ba) = Some(bridge);
+                node
+            }
         })
     };
 
@@ -1877,8 +1678,6 @@ async fn retired_unsettled_generation_unblocks_dns_wait_with_not_connected_and_z
     assert!(!lookup_a.is_finished(), "lookup on unsettled A should wait");
     assert_eq!(up_asked.load(Ordering::SeqCst), 0);
 
-    // Replace A with B (retiring A), then fire late Go callbacks (`Failed` + empty `Stopped`
-    // `Netmap`) from A BEFORE re-checking A's claims. `Retired` must absorb and discard both.
     std::fs::write(dir.path().join("config.yaml"), cfg_for("ts-b")).unwrap();
     engine.host_setup(setup_request()).await.unwrap();
     tokio::time::timeout(Duration::from_secs(2), async {
@@ -1889,8 +1688,8 @@ async fn retired_unsettled_generation_unblocks_dns_wait_with_not_connected_and_z
     .await
     .expect("node B did not start");
 
-    bridge_a.emit_failed("late go stop error after retirement");
-    bridge_a.emit_netmap(r#"{"state":"Stopped","self":{"id":"s"}}"#);
+    bridge_a.ends("late stop error after retirement");
+    bridge_a.shows(r#"{"state":"Starting","self":{"id":"s"}}"#);
 
     let err_a = tokio::time::timeout(Duration::from_secs(1), lookup_a)
         .await
@@ -1899,8 +1698,6 @@ async fn retired_unsettled_generation_unblocks_dns_wait_with_not_connected_and_z
         .expect_err("retired unsettled lookup must fail instead of falling through");
     assert_eq!(err_a.kind(), std::io::ErrorKind::NotConnected);
 
-    // Post-retirement re-check barrier: a brand-new lookup on retired `rt_a` AFTER late A
-    // callbacks must STILL fail with NotConnected (zero queries to A, B, or profile upstream).
     let post_err = tokio::time::timeout(
         Duration::from_secs(1),
         rt_a.dns
@@ -1908,7 +1705,7 @@ async fn retired_unsettled_generation_unblocks_dns_wait_with_not_connected_and_z
     )
     .await
     .expect("post-retirement re-check hung")
-    .expect_err("late callbacks wiped retired A's claims and leaked to profile upstream");
+    .expect_err("late reports wiped retired A's claims and leaked to profile upstream");
     assert_eq!(post_err.kind(), std::io::ErrorKind::NotConnected);
 
     assert_eq!(asked_a.load(Ordering::SeqCst), 0);
@@ -1933,35 +1730,32 @@ async fn go_async_failed_between_stage_and_reconcile_keeps_remembered_suffix_wai
 
     let starter: TestNodeStarter = {
         let (att, b1, b2) = (attempt.clone(), bridge1_slot.clone(), bridge2_slot.clone());
-        Arc::new(move |start, tasks, _cancel| {
+        Arc::new(move |start, tasks| {
             let (att, b1, b2) = (att.clone(), b1.clone(), b2.clone());
-            Box::pin(async move {
-                let n = att.fetch_add(1, Ordering::SeqCst) + 1;
-                if n == 1 {
-                    let (node, bridge) = spawn_stub(start, &tasks, None, None, Box::new(()));
-                    bridge.emit_addrs(r#"{"ipv4":"100.64.0.1"}"#);
-                    bridge.emit_netmap(
-                        &serde_json::json!({
-                            "state": "Running",
-                            "self": {"id": "s", "addrs": ["100.64.0.1"]},
-                            "dns": {"forward": ["corp.example"]}
-                        })
-                        .to_string(),
-                    );
-                    *lock(&b1) = Some(bridge);
-                    Ok(node)
-                } else {
-                    let dns_handler: StubDnsHandler = Arc::new(|id, query, bridge| {
-                        let reply = dns_a_reply(query, Some(Ipv4Addr::new(100, 64, 40, 4)));
-                        bridge.dns_answer(id, Ok(&reply));
-                        true
-                    });
-                    let (node, bridge) =
-                        spawn_stub(start, &tasks, None, Some(dns_handler), Box::new(()));
-                    *lock(&b2) = Some(bridge);
-                    Ok(node)
-                }
-            })
+            let n = att.fetch_add(1, Ordering::SeqCst) + 1;
+            if n == 1 {
+                let (node, bridge) = spawn_stub(start, &tasks, None, None, Box::new(()));
+                bridge.runs_on(&["100.64.0.1"]);
+                bridge.shows(
+                    &serde_json::json!({
+                        "state": "Running",
+                        "self": {"id": "s", "addrs": ["100.64.0.1"]},
+                        "dns": {"forward": ["corp.example"]}
+                    })
+                    .to_string(),
+                );
+                *lock(&b1) = Some(bridge);
+                node
+            } else {
+                let dns_handler: StubDnsHandler = Arc::new(|query, answer| {
+                    let reply = dns_a_reply(query, Some(Ipv4Addr::new(100, 64, 40, 4)));
+                    let _ = answer.send(Ok(reply));
+                });
+                let (node, bridge) =
+                    spawn_stub(start, &tasks, None, Some(dns_handler), Box::new(()));
+                *lock(&b2) = Some(bridge);
+                node
+            }
         })
     };
 
@@ -2007,10 +1801,8 @@ async fn go_async_failed_between_stage_and_reconcile_keeps_remembered_suffix_wai
     // strictly before `mesh.reconcile` + `tunnel.install`.
     let (hold_reconcile, reload_task) = pause_setup_after_stage(&engine).await;
 
-    // Deliver Go async Event::Failed AND a late empty Stopped NETMAP AFTER `stage` and BEFORE
-    // `mesh.reconcile`: the late digest must not end the wait.
     let bridge1 = lock(&bridge1_slot).as_ref().unwrap().clone();
-    bridge1.emit_failed("control plane lost mid-reload");
+    bridge1.ends("control plane lost mid-reload");
     tokio::time::timeout(Duration::from_secs(2), async {
         while engine.env.mesh.error().is_none() {
             tokio::time::sleep(Duration::from_millis(5)).await;
@@ -2018,7 +1810,7 @@ async fn go_async_failed_between_stage_and_reconcile_keeps_remembered_suffix_wai
     })
     .await
     .expect("mid-reload failure did not publish Failed phase");
-    bridge1.emit_netmap(r#"{"state":"Stopped","self":{"id":"s"}}"#);
+    bridge1.shows(r#"{"state":"Starting","self":{"id":"s"}}"#);
 
     // Queries on the active runtime (same slot) must stay waiting (Unsettled) with 0 upstream
     // leaks while reconcile is still held.
@@ -2049,8 +1841,8 @@ async fn go_async_failed_between_stage_and_reconcile_keeps_remembered_suffix_wai
     .await
     .expect("reconcile did not start attempt 2 after post-stage Event::Failed");
     let bridge2 = lock(&bridge2_slot).as_ref().unwrap().clone();
-    bridge2.emit_addrs(r#"{"ipv4":"100.64.0.1"}"#);
-    bridge2.emit_netmap(
+    bridge2.runs_on(&["100.64.0.1"]);
+    bridge2.shows(
         &serde_json::json!({
             "state": "Running",
             "self": {"id": "s", "addrs": ["100.64.0.1"]},
@@ -2082,25 +1874,23 @@ async fn reconcile_stalled_past_dns_deadline_fails_without_upstream_leak() {
 
     let starter: TestNodeStarter = {
         let (att, b1) = (attempt.clone(), bridge1_slot.clone());
-        Arc::new(move |start, tasks, _cancel| {
+        Arc::new(move |start, tasks| {
             let (att, b1) = (att.clone(), b1.clone());
-            Box::pin(async move {
-                let n = att.fetch_add(1, Ordering::SeqCst) + 1;
-                let (node, bridge) = spawn_stub(start, &tasks, None, None, Box::new(()));
-                if n == 1 {
-                    bridge.emit_addrs(r#"{"ipv4":"100.64.0.1"}"#);
-                    bridge.emit_netmap(
-                        &serde_json::json!({
-                            "state": "Running",
-                            "self": {"id": "s", "addrs": ["100.64.0.1"]},
-                            "dns": {"forward": ["corp.example"]}
-                        })
-                        .to_string(),
-                    );
-                    *lock(&b1) = Some(bridge);
-                }
-                Ok(node)
-            })
+            let n = att.fetch_add(1, Ordering::SeqCst) + 1;
+            let (node, bridge) = spawn_stub(start, &tasks, None, None, Box::new(()));
+            if n == 1 {
+                bridge.runs_on(&["100.64.0.1"]);
+                bridge.shows(
+                    &serde_json::json!({
+                        "state": "Running",
+                        "self": {"id": "s", "addrs": ["100.64.0.1"]},
+                        "dns": {"forward": ["corp.example"]}
+                    })
+                    .to_string(),
+                );
+                *lock(&b1) = Some(bridge);
+            }
+            node
         })
     };
 
@@ -2140,7 +1930,7 @@ async fn reconcile_stalled_past_dns_deadline_fails_without_upstream_leak() {
     let (hold_reconcile, reload_task) = pause_setup_after_stage(&engine).await;
 
     let bridge1 = lock(&bridge1_slot).as_ref().unwrap().clone();
-    bridge1.emit_failed("mid-reload failure");
+    bridge1.ends("mid-reload failure");
     tokio::time::timeout(Duration::from_secs(2), async {
         while engine.env.mesh.error().is_none() {
             tokio::time::sleep(Duration::from_millis(5)).await;
@@ -2148,7 +1938,7 @@ async fn reconcile_stalled_past_dns_deadline_fails_without_upstream_leak() {
     })
     .await
     .expect("mid-reload failure did not publish Failed phase");
-    bridge1.emit_netmap(r#"{"state":"Stopped","self":{"id":"s"}}"#);
+    bridge1.shows(r#"{"state":"Starting","self":{"id":"s"}}"#);
 
     // Keep reconcile stalled past the full 5s DNS_TIMEOUT: lookup must end in TimedOut
     // with ZERO queries sent to the profile upstream.
@@ -2178,324 +1968,111 @@ async fn reconcile_stalled_past_dns_deadline_fails_without_upstream_leak() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn starter_sync_error_and_early_go_failed_across_stage_never_leak_and_always_restart() {
+async fn a_node_that_ends_before_its_launch_is_registered_never_leaks_and_is_started_again() {
     use concord_common::{HostResolver, Initiator, IpVersion};
     use concord_mesh::test_support::{StubBridge, StubDnsHandler, TestNodeStarter, spawn_stub};
 
-    // Case A: sync starter error arrives AFTER `stage` reused `State::Starting` slot.
-    {
-        let (up_port, up_asked, up_srv) = udp_dns_stub(Ipv4Addr::new(192, 0, 2, 72)).await;
-        let attempt = Arc::new(AtomicUsize::new(0));
-        let entered1 = Arc::new(tokio::sync::Notify::new());
-        let fail1 = Arc::new(tokio::sync::Notify::new());
-        let bridge2_slot: Arc<StdMutex<Option<StubBridge>>> = Arc::new(StdMutex::new(None));
+    let (up_port, up_asked, up_srv) = udp_dns_stub(Ipv4Addr::new(192, 0, 2, 73)).await;
+    let attempt = Arc::new(AtomicUsize::new(0));
+    let bridge2_slot: Arc<StdMutex<Option<StubBridge>>> = Arc::new(StdMutex::new(None));
 
-        let starter: TestNodeStarter = {
-            let (att, e1, f1, b2) = (
-                attempt.clone(),
-                entered1.clone(),
-                fail1.clone(),
-                bridge2_slot.clone(),
-            );
-            Arc::new(move |start, tasks, _cancel| {
-                let (att, e1, f1, b2) = (att.clone(), e1.clone(), f1.clone(), b2.clone());
-                Box::pin(async move {
-                    let n = att.fetch_add(1, Ordering::SeqCst) + 1;
-                    if n == 1 {
-                        e1.notify_one();
-                        f1.notified().await;
-                        Err(std::io::Error::other("sync starter failed after stage"))
-                    } else {
-                        let dns_handler: StubDnsHandler = Arc::new(|id, query, bridge| {
-                            let reply = dns_a_reply(query, Some(Ipv4Addr::new(100, 64, 51, 1)));
-                            bridge.dns_answer(id, Ok(&reply));
-                            true
-                        });
-                        let (node, bridge) =
-                            spawn_stub(start, &tasks, None, Some(dns_handler), Box::new(()));
-                        *lock(&b2) = Some(bridge);
-                        Ok(node)
-                    }
-                })
-            })
-        };
+    let starter: TestNodeStarter = {
+        let (att, b2) = (attempt.clone(), bridge2_slot.clone());
+        Arc::new(move |start, tasks| {
+            let (att, b2) = (att.clone(), b2.clone());
+            let n = att.fetch_add(1, Ordering::SeqCst) + 1;
+            if n == 1 {
+                let (node, bridge) = spawn_stub(start, &tasks, None, None, Box::new(()));
+                bridge.ends("failed before launch registration");
+                node
+            } else {
+                let dns_handler: StubDnsHandler = Arc::new(|query, answer| {
+                    let reply = dns_a_reply(query, Some(Ipv4Addr::new(100, 64, 52, 2)));
+                    let _ = answer.send(Ok(reply));
+                });
+                let (node, bridge) =
+                    spawn_stub(start, &tasks, None, Some(dns_handler), Box::new(()));
+                *lock(&b2) = Some(bridge);
+                node
+            }
+        })
+    };
 
-        let dir = tempfile::tempdir().unwrap();
-        std::fs::create_dir_all(dir.path().join("ts-sync-after")).unwrap();
-        std::fs::write(
-            dir.path()
-                .join("ts-sync-after")
-                .join(concord_mesh::SUFFIXES_FILE),
-            r#"["corp.example"]"#,
-        )
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(dir.path().join("ts-sync-before")).unwrap();
+    std::fs::write(
+        dir.path()
+            .join("ts-sync-before")
+            .join(concord_mesh::SUFFIXES_FILE),
+        r#"["corp.example"]"#,
+    )
+    .unwrap();
+    let cfg = format!(
+        "dns:\n  enable: true\n  nameserver:\n    - 127.0.0.1:{up_port}\n\
+         mesh:\n  tailscale:\n    enable: true\n    state-dir: ts-sync-before\n\
+         rules:\n  - MATCH,DIRECT\n"
+    );
+    std::fs::write(dir.path().join("config.yaml"), &cfg).unwrap();
+    let engine = engine_with_mesh_starter(quiet_config(), starter);
+    engine
+        .init_async(dir.path().to_str().unwrap(), 0)
+        .await
         .unwrap();
-        let cfg = format!(
-            "dns:\n  enable: true\n  nameserver:\n    - 127.0.0.1:{up_port}\n\
-             mesh:\n  tailscale:\n    enable: true\n    state-dir: ts-sync-after\n\
-             rules:\n  - MATCH,DIRECT\n"
-        );
-        std::fs::write(dir.path().join("config.yaml"), &cfg).unwrap();
-        let engine = engine_with_mesh_starter(quiet_config(), starter);
-        engine
-            .init_async(dir.path().to_str().unwrap(), 0)
-            .await
-            .unwrap();
-        engine.host_setup(setup_request()).await.unwrap();
-        engine.start_listeners().await;
+    engine.host_setup(setup_request()).await.unwrap();
+    engine.start_listeners().await;
 
-        tokio::time::timeout(Duration::from_secs(2), entered1.notified())
-            .await
-            .expect("attempt 1 did not enter starter");
-        let rt1 = engine.runtime().unwrap();
-        let (hold_reconcile, reload) = pause_setup_after_stage(&engine).await;
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while engine.env.mesh.error().is_none() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("attempt 1 did not fail before stage");
 
-        // Now let attempt 1 fail synchronously while reconcile is still held.
-        fail1.notify_one();
-        tokio::time::timeout(Duration::from_secs(2), async {
-            while engine.env.mesh.error().is_none() {
-                tokio::time::sleep(Duration::from_millis(5)).await;
-            }
+    engine.host_setup(setup_request()).await.unwrap();
+    let rt2 = engine.runtime().unwrap();
+    let lookup = tokio::spawn({
+        let dns = rt2.dns.clone();
+        async move {
+            dns.lookup("db.corp.example", IpVersion::Ipv4, Initiator::Direct)
+                .await
+        }
+    });
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    assert!(
+        !lookup.is_finished(),
+        "remembered suffix leaked to profile upstream"
+    );
+    assert_eq!(up_asked.load(Ordering::SeqCst), 0);
+
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while lock(&bridge2_slot).is_none() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("reconcile did not start attempt 2 (the failure waiting for its restart was orphaned)");
+    let b2 = lock(&bridge2_slot).as_ref().unwrap().clone();
+    b2.runs_on(&["100.64.0.1"]);
+    b2.shows(
+        &serde_json::json!({
+            "state": "Running",
+            "self": {"id": "s", "addrs": ["100.64.0.1"]},
+            "dns": {"forward": ["corp.example"]}
         })
+        .to_string(),
+    );
+
+    let found = tokio::time::timeout(Duration::from_secs(2), lookup)
         .await
-        .expect("attempt 1 sync failure did not record");
-
-        let lookup = tokio::spawn({
-            let dns = rt1.dns.clone();
-            async move {
-                dns.lookup("db.corp.example", IpVersion::Ipv4, Initiator::Direct)
-                    .await
-            }
-        });
-        tokio::time::sleep(Duration::from_millis(80)).await;
-        assert!(
-            !lookup.is_finished(),
-            "sync starter error after stage leaked remembered suffix to profile upstream"
-        );
-        assert_eq!(up_asked.load(Ordering::SeqCst), 0);
-
-        drop(hold_reconcile);
-        reload.await.unwrap().unwrap();
-        tokio::time::timeout(Duration::from_secs(2), async {
-            while lock(&bridge2_slot).is_none() {
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
-        })
-        .await
-        .expect("reconcile did not start attempt 2 after post-stage sync starter error");
-        let b2 = lock(&bridge2_slot).as_ref().unwrap().clone();
-        b2.emit_addrs(r#"{"ipv4":"100.64.0.1"}"#);
-        b2.emit_netmap(
-            &serde_json::json!({
-                "state": "Running",
-                "self": {"id": "s", "addrs": ["100.64.0.1"]},
-                "dns": {"forward": ["corp.example"]}
-            })
-            .to_string(),
-        );
-        let found = tokio::time::timeout(Duration::from_secs(2), lookup)
-            .await
-            .unwrap()
-            .unwrap()
-            .unwrap();
-        assert_eq!(found.v4, [Ipv4Addr::new(100, 64, 51, 1)]);
-        assert_eq!(up_asked.load(Ordering::SeqCst), 0);
-
-        engine.shutdown().await;
-        up_srv.abort();
-    }
-
-    // Case B (sync starter error BEFORE stage), Case C1 (Go Failed before Launch registration,
-    // `ensure_running` enters `State::Starting` first), and Case C2 (Go Failed before Launch
-    // registration, `run_start` rejects `RegisterLaunch` before `ensure_running`).
-    #[derive(Clone, Copy)]
-    enum Mode {
-        SyncBeforeStage,
-        EarlyFailedReconcileFirst,
-        EarlyFailedRegisterFirst,
-    }
-    for mode in [
-        Mode::SyncBeforeStage,
-        Mode::EarlyFailedReconcileFirst,
-        Mode::EarlyFailedRegisterFirst,
-    ] {
-        let (up_port, up_asked, up_srv) = udp_dns_stub(Ipv4Addr::new(192, 0, 2, 73)).await;
-        let attempt = Arc::new(AtomicUsize::new(0));
-        let failed_emitted = Arc::new(tokio::sync::Notify::new());
-        let release_starter1 = Arc::new(tokio::sync::Notify::new());
-        let bridge2_slot: Arc<StdMutex<Option<StubBridge>>> = Arc::new(StdMutex::new(None));
-
-        let starter: TestNodeStarter = {
-            let (att, fe, rel1, b2) = (
-                attempt.clone(),
-                failed_emitted.clone(),
-                release_starter1.clone(),
-                bridge2_slot.clone(),
-            );
-            Arc::new(move |start, tasks, _cancel| {
-                let (att, fe, rel1, b2) = (att.clone(), fe.clone(), rel1.clone(), b2.clone());
-                Box::pin(async move {
-                    let n = att.fetch_add(1, Ordering::SeqCst) + 1;
-                    if n == 1 {
-                        if matches!(mode, Mode::SyncBeforeStage) {
-                            Err(std::io::Error::other("sync starter failed before stage"))
-                        } else {
-                            let (node, bridge) =
-                                spawn_stub(start, &tasks, None, None, Box::new(()));
-                            fe.notify_one();
-                            rel1.notified().await;
-                            bridge.emit_failed("go failed before launch registration");
-                            fe.notify_one();
-                            rel1.notified().await;
-                            Ok(node)
-                        }
-                    } else {
-                        let dns_handler: StubDnsHandler = Arc::new(|id, query, bridge| {
-                            let reply = dns_a_reply(query, Some(Ipv4Addr::new(100, 64, 52, 2)));
-                            bridge.dns_answer(id, Ok(&reply));
-                            true
-                        });
-                        let (node, bridge) =
-                            spawn_stub(start, &tasks, None, Some(dns_handler), Box::new(()));
-                        *lock(&b2) = Some(bridge);
-                        Ok(node)
-                    }
-                })
-            })
-        };
-
-        let dir = tempfile::tempdir().unwrap();
-        std::fs::create_dir_all(dir.path().join("ts-sync-before")).unwrap();
-        std::fs::write(
-            dir.path()
-                .join("ts-sync-before")
-                .join(concord_mesh::SUFFIXES_FILE),
-            r#"["corp.example"]"#,
-        )
+        .unwrap()
+        .unwrap()
         .unwrap();
-        let cfg = format!(
-            "dns:\n  enable: true\n  nameserver:\n    - 127.0.0.1:{up_port}\n\
-             mesh:\n  tailscale:\n    enable: true\n    state-dir: ts-sync-before\n\
-             rules:\n  - MATCH,DIRECT\n"
-        );
-        std::fs::write(dir.path().join("config.yaml"), &cfg).unwrap();
-        let engine = engine_with_mesh_starter(quiet_config(), starter);
-        engine
-            .init_async(dir.path().to_str().unwrap(), 0)
-            .await
-            .unwrap();
-        engine.host_setup(setup_request()).await.unwrap();
-        engine.start_listeners().await;
+    assert_eq!(found.v4, [Ipv4Addr::new(100, 64, 52, 2)]);
+    assert_eq!(up_asked.load(Ordering::SeqCst), 0);
 
-        if matches!(mode, Mode::SyncBeforeStage) {
-            tokio::time::timeout(Duration::from_secs(2), async {
-                while engine.env.mesh.error().is_none() {
-                    tokio::time::sleep(Duration::from_millis(10)).await;
-                }
-            })
-            .await
-            .expect("attempt 1 sync failure before stage did not settle");
-        } else {
-            tokio::time::timeout(Duration::from_secs(2), failed_emitted.notified())
-                .await
-                .expect("attempt 1 did not pause inside starter");
-        }
-
-        let rt1 = engine.runtime().unwrap();
-        let (hold_reconcile, reload) = pause_setup_after_stage(&engine).await;
-
-        if !matches!(mode, Mode::SyncBeforeStage) {
-            release_starter1.notify_one();
-            tokio::time::timeout(Duration::from_secs(2), failed_emitted.notified())
-                .await
-                .expect("attempt 1 did not emit early Go Failed");
-            if matches!(mode, Mode::EarlyFailedRegisterFirst) {
-                // Let `run_start` return and attempt `RegisterLaunch` BEFORE `ensure_running`.
-                release_starter1.notify_one();
-                tokio::time::timeout(Duration::from_secs(2), async {
-                    while engine.env.mesh.error().is_none() {
-                        tokio::time::sleep(Duration::from_millis(5)).await;
-                    }
-                })
-                .await
-                .expect("run_start did not reject Launch and move Mesh to Failed");
-            }
-        }
-
-        let lookup = if matches!(mode, Mode::SyncBeforeStage) {
-            // Slot 1 had already Failed before `stage`, so `stage` created fresh slot 2 for `rt2`;
-            // release `hold_reconcile` so `mesh.reconcile` + `tunnel.install(rt2)` atomically install
-            // slot 2, then verify `rt2.dns` waits for attempt 2 with 0 profile upstream queries.
-            drop(hold_reconcile);
-            reload.await.unwrap().unwrap();
-            let rt2 = engine.runtime().unwrap();
-            let lookup = tokio::spawn({
-                let dns = rt2.dns.clone();
-                async move {
-                    dns.lookup("db.corp.example", IpVersion::Ipv4, Initiator::Direct)
-                        .await
-                }
-            });
-            tokio::time::sleep(Duration::from_millis(80)).await;
-            assert!(
-                !lookup.is_finished(),
-                "remembered suffix leaked to profile upstream"
-            );
-            assert_eq!(up_asked.load(Ordering::SeqCst), 0);
-            lookup
-        } else {
-            let lookup = tokio::spawn({
-                let dns = rt1.dns.clone();
-                async move {
-                    dns.lookup("db.corp.example", IpVersion::Ipv4, Initiator::Direct)
-                        .await
-                }
-            });
-            tokio::time::sleep(Duration::from_millis(80)).await;
-            assert!(
-                !lookup.is_finished(),
-                "remembered suffix leaked to profile upstream"
-            );
-            assert_eq!(up_asked.load(Ordering::SeqCst), 0);
-
-            drop(hold_reconcile);
-            reload.await.unwrap().unwrap();
-            if matches!(mode, Mode::EarlyFailedReconcileFirst) {
-                release_starter1.notify_one();
-            }
-            lookup
-        };
-
-        tokio::time::timeout(Duration::from_secs(2), async {
-            while lock(&bridge2_slot).is_none() {
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
-        })
-        .await
-        .expect(
-            "reconcile did not start attempt 2 (the failure waiting for its restart was orphaned)",
-        );
-        let b2 = lock(&bridge2_slot).as_ref().unwrap().clone();
-        b2.emit_addrs(r#"{"ipv4":"100.64.0.1"}"#);
-        b2.emit_netmap(
-            &serde_json::json!({
-                "state": "Running",
-                "self": {"id": "s", "addrs": ["100.64.0.1"]},
-                "dns": {"forward": ["corp.example"]}
-            })
-            .to_string(),
-        );
-
-        let found = tokio::time::timeout(Duration::from_secs(2), lookup)
-            .await
-            .unwrap()
-            .unwrap()
-            .unwrap();
-        assert_eq!(found.v4, [Ipv4Addr::new(100, 64, 52, 2)]);
-        assert_eq!(up_asked.load(Ordering::SeqCst), 0);
-
-        engine.shutdown().await;
-        up_srv.abort();
-    }
+    engine.shutdown().await;
+    up_srv.abort();
 }
 
 #[tokio::test]
@@ -2606,58 +2183,42 @@ async fn short_name_misses_first_search_domain_hits_second_without_concord_leak(
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn go_failed_between_bridge_publishes_restarts_and_seals_late_starting_digest() {
+async fn an_end_between_stage_and_reconcile_restarts_and_seals_a_late_digest() {
     use concord_common::{HostResolver, Initiator, IpVersion};
     use concord_mesh::test_support::{StubBridge, StubDnsHandler, TestNodeStarter, spawn_stub};
 
-    // Part A: Freeze `Bridge::event(Event::Failed)` strictly between its two publishes
-    // (`slot.apply(SlotEvent::Failed)` and `phase.send_replace(Phase::Failed)`), then run
-    // same-config reload `reconcile` in `State::Starting`. `ensure_running` must NOT disarm
-    // the lease and return; it must immediately restart Attempt 2 with 0 upstream queries.
     {
         let (up_port, up_asked, up_srv) = udp_dns_stub(Ipv4Addr::new(192, 0, 2, 81)).await;
         let attempt = Arc::new(AtomicUsize::new(0));
         let bridge1_ready = Arc::new(tokio::sync::Notify::new());
-        let release_starter1 = Arc::new(tokio::sync::Notify::new());
         let bridge1_slot: Arc<StdMutex<Option<StubBridge>>> = Arc::new(StdMutex::new(None));
         let bridge2_slot: Arc<StdMutex<Option<StubBridge>>> = Arc::new(StdMutex::new(None));
 
         let starter: TestNodeStarter = {
-            let (att, b1r, rel1, b1, b2) = (
+            let (att, b1r, b1, b2) = (
                 attempt.clone(),
                 bridge1_ready.clone(),
-                release_starter1.clone(),
                 bridge1_slot.clone(),
                 bridge2_slot.clone(),
             );
-            Arc::new(move |start, tasks, _cancel| {
-                let (att, b1r, rel1, b1, b2) = (
-                    att.clone(),
-                    b1r.clone(),
-                    rel1.clone(),
-                    b1.clone(),
-                    b2.clone(),
-                );
-                Box::pin(async move {
-                    let n = att.fetch_add(1, Ordering::SeqCst) + 1;
-                    if n == 1 {
-                        let (node, bridge) = spawn_stub(start, &tasks, None, None, Box::new(()));
-                        *lock(&b1) = Some(bridge);
-                        b1r.notify_one();
-                        rel1.notified().await;
-                        Ok(node)
-                    } else {
-                        let dns_handler: StubDnsHandler = Arc::new(|id, query, bridge| {
-                            let reply = dns_a_reply(query, Some(Ipv4Addr::new(100, 64, 61, 1)));
-                            bridge.dns_answer(id, Ok(&reply));
-                            true
-                        });
-                        let (node, bridge) =
-                            spawn_stub(start, &tasks, None, Some(dns_handler), Box::new(()));
-                        *lock(&b2) = Some(bridge);
-                        Ok(node)
-                    }
-                })
+            Arc::new(move |start, tasks| {
+                let (att, b1r, b1, b2) = (att.clone(), b1r.clone(), b1.clone(), b2.clone());
+                let n = att.fetch_add(1, Ordering::SeqCst) + 1;
+                if n == 1 {
+                    let (node, bridge) = spawn_stub(start, &tasks, None, None, Box::new(()));
+                    *lock(&b1) = Some(bridge);
+                    b1r.notify_one();
+                    node
+                } else {
+                    let dns_handler: StubDnsHandler = Arc::new(|query, answer| {
+                        let reply = dns_a_reply(query, Some(Ipv4Addr::new(100, 64, 61, 1)));
+                        let _ = answer.send(Ok(reply));
+                    });
+                    let (node, bridge) =
+                        spawn_stub(start, &tasks, None, Some(dns_handler), Box::new(()));
+                    *lock(&b2) = Some(bridge);
+                    node
+                }
             })
         };
 
@@ -2692,16 +2253,14 @@ async fn go_failed_between_bridge_publishes_restarts_and_seals_late_starting_dig
         let rt1 = engine.runtime().unwrap();
         let (hold_reconcile, reload) = pause_setup_after_stage(&engine).await;
 
-        // `Event::Failed` commits atomically while `hold_reconcile` keeps `reconcile` parked
-        // and starter 1 is still parked before `RegisterLaunch`.
-        bridge1.emit_failed("early go failure");
+        bridge1.ends("early node failure");
         tokio::time::timeout(Duration::from_secs(2), async {
             while engine.env.mesh.error().is_none() {
                 tokio::time::sleep(Duration::from_millis(5)).await;
             }
         })
         .await
-        .expect("early go failure did not publish Failed phase");
+        .expect("early node failure did not publish Failed phase");
 
         let lookup = tokio::spawn({
             let dns = rt1.dns.clone();
@@ -2716,7 +2275,6 @@ async fn go_failed_between_bridge_publishes_restarts_and_seals_late_starting_dig
 
         drop(hold_reconcile);
         reload.await.unwrap().unwrap();
-        release_starter1.notify_one();
 
         tokio::time::timeout(Duration::from_secs(2), async {
             while lock(&bridge2_slot).is_none() {
@@ -2724,10 +2282,10 @@ async fn go_failed_between_bridge_publishes_restarts_and_seals_late_starting_dig
             }
         })
         .await
-        .expect("reconcile failed to restart attempt 2 at midway Bridge barrier");
+        .expect("reconcile failed to start attempt 2");
         let b2 = lock(&bridge2_slot).as_ref().unwrap().clone();
-        b2.emit_addrs(r#"{"ipv4":"100.64.0.1"}"#);
-        b2.emit_netmap(
+        b2.runs_on(&["100.64.0.1"]);
+        b2.shows(
             &serde_json::json!({
                 "state": "Running",
                 "self": {"id": "s", "addrs": ["100.64.0.1"]},
@@ -2748,21 +2306,19 @@ async fn go_failed_between_bridge_publishes_restarts_and_seals_late_starting_dig
         up_srv.abort();
     }
 
-    // Part B: After an unleased `Failed` settles a generation to `Settled`, a late `Starting`
-    // NETMAP digest from the independent digestLoop must be rejected by the generation seal
+    // After an unleased `Failed` settles a generation to `Settled`, a late `Starting`
+    // NETMAP digest from the node must be rejected by the generation seal
     // and never revert `claims` back to `Unsettled`.
     {
         let (up_port, up_asked, up_srv) = udp_dns_stub(Ipv4Addr::new(192, 0, 2, 82)).await;
         let bridge_slot: Arc<StdMutex<Option<StubBridge>>> = Arc::new(StdMutex::new(None));
         let starter: TestNodeStarter = {
             let bs = bridge_slot.clone();
-            Arc::new(move |start, tasks, _cancel| {
+            Arc::new(move |start, tasks| {
                 let bs = bs.clone();
-                Box::pin(async move {
-                    let (node, bridge) = spawn_stub(start, &tasks, None, None, Box::new(()));
-                    *lock(&bs) = Some(bridge);
-                    Ok(node)
-                })
+                let (node, bridge) = spawn_stub(start, &tasks, None, None, Box::new(()));
+                *lock(&bs) = Some(bridge);
+                node
             })
         };
 
@@ -2795,7 +2351,7 @@ async fn go_failed_between_bridge_publishes_restarts_and_seals_late_starting_dig
         .await
         .expect("stub bridge did not start");
         let bridge = lock(&bridge_slot).as_ref().unwrap().clone();
-        bridge.emit_failed("unleased node failure");
+        bridge.ends("unleased node failure");
         tokio::time::timeout(Duration::from_secs(2), async {
             while engine.env.mesh.error().is_none() {
                 tokio::time::sleep(Duration::from_millis(5)).await;
@@ -2803,8 +2359,7 @@ async fn go_failed_between_bridge_publishes_restarts_and_seals_late_starting_dig
         })
         .await
         .expect("unleased node failure did not publish Failed phase");
-        // Late `Starting` digest from digestLoop must be dropped by the generation seal.
-        bridge.emit_netmap(r#"{"state":"Starting","self":{"id":"s"}}"#);
+        bridge.shows(r#"{"state":"Starting","self":{"id":"s"}}"#);
 
         let claims = engine.runtime().unwrap().mesh.clone().unwrap();
         assert_eq!(
@@ -2815,9 +2370,8 @@ async fn go_failed_between_bridge_publishes_restarts_and_seals_late_starting_dig
         tokio::time::timeout(Duration::from_millis(200), claims.settled())
             .await
             .expect("sealed failed generation must remain immediately settled");
-        assert_eq!(
-            engine.env.mesh.snapshot().digest.state,
-            "Stopped",
+        assert!(
+            engine.env.mesh.snapshot().digest.own.is_none(),
             "late Starting digest must not regress snapshot view"
         );
         assert!(!engine.env.mesh.running());
@@ -2842,48 +2396,41 @@ async fn ephemeral_in_memory_suffixes_survive_same_slot_restart_without_upstream
     let bridge1_slot: Arc<StdMutex<Option<StubBridge>>> = Arc::new(StdMutex::new(None));
     let bridge2_slot: Arc<StdMutex<Option<StubBridge>>> = Arc::new(StdMutex::new(None));
     let entered2 = Arc::new(tokio::sync::Notify::new());
-    let release2 = Arc::new(tokio::sync::Notify::new());
 
     let starter: TestNodeStarter = {
-        let (att, b1, b2, e2, r2) = (
+        let (att, b1, b2, e2) = (
             attempt.clone(),
             bridge1_slot.clone(),
             bridge2_slot.clone(),
             entered2.clone(),
-            release2.clone(),
         );
-        Arc::new(move |start, tasks, _cancel| {
-            let (att, b1, b2, e2, r2) =
-                (att.clone(), b1.clone(), b2.clone(), e2.clone(), r2.clone());
-            Box::pin(async move {
-                let n = att.fetch_add(1, Ordering::SeqCst) + 1;
-                if n == 1 {
-                    let (node, bridge) = spawn_stub(start, &tasks, None, None, Box::new(()));
-                    bridge.emit_addrs(r#"{"ipv4":"100.64.0.1"}"#);
-                    bridge.emit_netmap(
-                        &serde_json::json!({
-                            "state": "Running",
-                            "self": {"id": "s", "addrs": ["100.64.0.1"]},
-                            "dns": {"forward": ["corp.example"]}
-                        })
-                        .to_string(),
-                    );
-                    *lock(&b1) = Some(bridge);
-                    Ok(node)
-                } else {
-                    e2.notify_one();
-                    r2.notified().await;
-                    let dns_handler: StubDnsHandler = Arc::new(|id, query, bridge| {
-                        let reply = dns_a_reply(query, Some(Ipv4Addr::new(100, 64, 62, 2)));
-                        bridge.dns_answer(id, Ok(&reply));
-                        true
-                    });
-                    let (node, bridge) =
-                        spawn_stub(start, &tasks, None, Some(dns_handler), Box::new(()));
-                    *lock(&b2) = Some(bridge);
-                    Ok(node)
-                }
-            })
+        Arc::new(move |start, tasks| {
+            let (att, b1, b2, e2) = (att.clone(), b1.clone(), b2.clone(), e2.clone());
+            let n = att.fetch_add(1, Ordering::SeqCst) + 1;
+            if n == 1 {
+                let (node, bridge) = spawn_stub(start, &tasks, None, None, Box::new(()));
+                bridge.runs_on(&["100.64.0.1"]);
+                bridge.shows(
+                    &serde_json::json!({
+                        "state": "Running",
+                        "self": {"id": "s", "addrs": ["100.64.0.1"]},
+                        "dns": {"forward": ["corp.example"]}
+                    })
+                    .to_string(),
+                );
+                *lock(&b1) = Some(bridge);
+                node
+            } else {
+                let dns_handler: StubDnsHandler = Arc::new(|query, answer| {
+                    let reply = dns_a_reply(query, Some(Ipv4Addr::new(100, 64, 62, 2)));
+                    let _ = answer.send(Ok(reply));
+                });
+                let (node, bridge) =
+                    spawn_stub(start, &tasks, None, Some(dns_handler), Box::new(()));
+                *lock(&b2) = Some(bridge);
+                e2.notify_one();
+                node
+            }
         })
     };
 
@@ -2926,7 +2473,7 @@ async fn ephemeral_in_memory_suffixes_survive_same_slot_restart_without_upstream
     lock(&bridge1_slot)
         .as_ref()
         .unwrap()
-        .emit_failed("ephemeral control dropped");
+        .ends("ephemeral control dropped");
     tokio::time::timeout(Duration::from_secs(2), async {
         while engine.env.mesh.error().is_none() {
             tokio::time::sleep(Duration::from_millis(5)).await;
@@ -2943,7 +2490,7 @@ async fn ephemeral_in_memory_suffixes_survive_same_slot_restart_without_upstream
     });
 
     // Release reconcile so `SlotEvent::Start` swaps in a fresh `Tailnet` with `remembered = None`
-    // while attempt 2 starter is still paused. Both pre-existing and newly arriving lookups MUST
+    // while node 2 has reported nothing. Both pre-existing and newly arriving lookups MUST
     // inherit `corp.example` in memory and wait with 0 profile upstream queries.
     drop(hold_reconcile);
     reload.await.unwrap().unwrap();
@@ -2970,17 +2517,9 @@ async fn ephemeral_in_memory_suffixes_survive_same_slot_restart_without_upstream
     );
     assert_eq!(up_asked.load(Ordering::SeqCst), 0);
 
-    release2.notify_one();
-    tokio::time::timeout(Duration::from_secs(2), async {
-        while lock(&bridge2_slot).is_none() {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await
-    .expect("ephemeral attempt 2 did not create bridge");
     let b2 = lock(&bridge2_slot).as_ref().unwrap().clone();
-    b2.emit_addrs(r#"{"ipv4":"100.64.0.1"}"#);
-    b2.emit_netmap(
+    b2.runs_on(&["100.64.0.1"]);
+    b2.shows(
         &serde_json::json!({
             "state": "Running",
             "self": {"id": "s", "addrs": ["100.64.0.1"]},
@@ -3026,60 +2565,41 @@ async fn register_launch_rejection_blocks_second_starter_until_old_node_drop_com
     let (up_port, up_asked, up_srv) = udp_dns_stub(Ipv4Addr::new(192, 0, 2, 84)).await;
     let attempt = Arc::new(AtomicUsize::new(0));
     let starter2_entered = Arc::new(AtomicUsize::new(0));
-    let bridge1_ready = Arc::new(tokio::sync::Notify::new());
-    let release_starter1 = Arc::new(tokio::sync::Notify::new());
     let (drop_entered_tx, drop_entered_rx) = std::sync::mpsc::channel::<()>();
     let (drop_release_tx, drop_release_rx) = std::sync::mpsc::channel::<()>();
     let drop_slot = Arc::new(StdMutex::new(Some((drop_entered_tx, drop_release_rx))));
-    let bridge1_slot: Arc<StdMutex<Option<StubBridge>>> = Arc::new(StdMutex::new(None));
     let bridge2_slot: Arc<StdMutex<Option<StubBridge>>> = Arc::new(StdMutex::new(None));
 
     let starter: TestNodeStarter = {
-        let (att, s2e, b1r, rel1, dslot, b1, b2) = (
+        let (att, s2e, dslot, b2) = (
             attempt.clone(),
             starter2_entered.clone(),
-            bridge1_ready.clone(),
-            release_starter1.clone(),
             drop_slot.clone(),
-            bridge1_slot.clone(),
             bridge2_slot.clone(),
         );
-        Arc::new(move |start, tasks, _cancel| {
-            let (att, s2e, b1r, rel1, dslot, b1, b2) = (
-                att.clone(),
-                s2e.clone(),
-                b1r.clone(),
-                rel1.clone(),
-                dslot.clone(),
-                b1.clone(),
-                b2.clone(),
-            );
-            Box::pin(async move {
-                let n = att.fetch_add(1, Ordering::SeqCst) + 1;
-                if n == 1 {
-                    let (entered, release) = lock(&dslot).take().unwrap();
-                    let guard = BlockingDrop {
-                        entered,
-                        release: StdMutex::new(release),
-                    };
-                    let (node, bridge) = spawn_stub(start, &tasks, None, None, Box::new(guard));
-                    *lock(&b1) = Some(bridge);
-                    b1r.notify_one();
-                    rel1.notified().await;
-                    Ok(node)
-                } else {
-                    s2e.fetch_add(1, Ordering::SeqCst);
-                    let dns_handler: StubDnsHandler = Arc::new(|id, query, bridge| {
-                        let reply = dns_a_reply(query, Some(Ipv4Addr::new(100, 64, 63, 3)));
-                        bridge.dns_answer(id, Ok(&reply));
-                        true
-                    });
-                    let (node, bridge) =
-                        spawn_stub(start, &tasks, None, Some(dns_handler), Box::new(()));
-                    *lock(&b2) = Some(bridge);
-                    Ok(node)
-                }
-            })
+        Arc::new(move |start, tasks| {
+            let (att, s2e, dslot, b2) = (att.clone(), s2e.clone(), dslot.clone(), b2.clone());
+            let n = att.fetch_add(1, Ordering::SeqCst) + 1;
+            if n == 1 {
+                let (entered, release) = lock(&dslot).take().unwrap();
+                let guard = BlockingDrop {
+                    entered,
+                    release: StdMutex::new(release),
+                };
+                let (node, bridge) = spawn_stub(start, &tasks, None, None, Box::new(guard));
+                bridge.ends("early failure before RegisterLaunch");
+                node
+            } else {
+                s2e.fetch_add(1, Ordering::SeqCst);
+                let dns_handler: StubDnsHandler = Arc::new(|query, answer| {
+                    let reply = dns_a_reply(query, Some(Ipv4Addr::new(100, 64, 63, 3)));
+                    let _ = answer.send(Ok(reply));
+                });
+                let (node, bridge) =
+                    spawn_stub(start, &tasks, None, Some(dns_handler), Box::new(()));
+                *lock(&b2) = Some(bridge);
+                node
+            }
         })
     };
 
@@ -3106,58 +2626,28 @@ async fn register_launch_rejection_blocks_second_starter_until_old_node_drop_com
     engine.host_setup(setup_request()).await.unwrap();
     engine.start_listeners().await;
 
-    tokio::time::timeout(Duration::from_secs(2), bridge1_ready.notified())
-        .await
-        .expect("attempt 1 did not create stub bridge");
-    let start1_rx = engine
-        .env
-        .mesh
-        .active_starting_receipt()
-        .expect("attempt 1 must have a Starting receipt while blocked in starter 1");
-    assert!(
-        !start1_rx.is_empty(),
-        "attempt 1 Starting receipt must be unfinished while starter 1 is running"
-    );
-    let bridge1 = lock(&bridge1_slot).as_ref().unwrap().clone();
-
-    let rt1 = engine.runtime().unwrap();
-    let (hold_reconcile, reload) = pause_setup_after_stage(&engine).await;
-
+    drop_entered_rx
+        .recv_timeout(Duration::from_secs(2))
+        .expect("node 1 did not come to stop");
     let mut stop_waits = engine
         .env
         .mesh
         .stage_probes()
         .told::<TaskTracker>(Point::StopWaits);
 
-    bridge1.emit_failed("early failure before RegisterLaunch");
-    drop_entered_rx
-        .recv_timeout(Duration::from_secs(2))
-        .expect("attempt 1 supervisor did not dispatch BlockingDrop after Exited cancelled stop");
-    assert!(
-        !start1_rx.is_empty(),
-        "unified attempt 1 receipt must stay unfinished while BlockingDrop is held"
-    );
-
+    engine.host_setup(setup_request()).await.unwrap();
+    let rt2 = engine.runtime().unwrap();
     let lookup = tokio::spawn({
-        let dns = rt1.dns.clone();
+        let dns = rt2.dns.clone();
         async move {
             dns.lookup("db.corp.example", IpVersion::Ipv4, Initiator::Direct)
                 .await
         }
     });
 
-    // Release starter 1 (RegisterLaunch rejects without touching DirReceipts) and release reconcile.
-    release_starter1.notify_one();
-    drop(hold_reconcile);
-    reload.await.unwrap().unwrap();
-
     let pending_rx = stop_waits.next().await;
     assert!(
-        TaskTracker::ptr_eq(&pending_rx, &start1_rx),
-        "second StartTask must wait directly on attempt 1's unified CloseTicket receipt"
-    );
-    assert!(
-        !start1_rx.is_empty(),
+        !pending_rx.is_empty(),
         "attempt 1 receipt must stay Pending while BlockingDrop release barrier is unreleased"
     );
     assert!(
@@ -3185,8 +2675,8 @@ async fn register_launch_rejection_blocks_second_starter_until_old_node_drop_com
     .expect("second starter did not run after rejected Launch finished dropping");
     assert_eq!(starter2_entered.load(Ordering::SeqCst), 1);
     let b2 = lock(&bridge2_slot).as_ref().unwrap().clone();
-    b2.emit_addrs(r#"{"ipv4":"100.64.0.1"}"#);
-    b2.emit_netmap(
+    b2.runs_on(&["100.64.0.1"]);
+    b2.shows(
         &serde_json::json!({
             "state": "Running",
             "self": {"id": "s", "addrs": ["100.64.0.1"]},
@@ -3268,42 +2758,38 @@ async fn retired_in_flight_query_paused_before_recheck_absorbs_late_callbacks() 
             bridge_a_slot.clone(),
             started_b.clone(),
         );
-        Arc::new(move |start, tasks, _cancel| {
+        Arc::new(move |start, tasks| {
             let (aa, ab, ba, sb) = (aa.clone(), ab.clone(), ba.clone(), sb.clone());
-            Box::pin(async move {
-                if start.config().contains("ts-b") {
-                    let dns_handler: StubDnsHandler = Arc::new(move |id, query, bridge| {
-                        ab.fetch_add(1, Ordering::SeqCst);
-                        let reply = dns_a_reply(query, Some(Ipv4Addr::new(100, 64, 20, 2)));
-                        bridge.dns_answer(id, Ok(&reply));
-                        true
-                    });
-                    let (node, bridge) =
-                        spawn_stub(start, &tasks, None, Some(dns_handler), Box::new(()));
-                    bridge.emit_addrs(r#"{"ipv4":"100.64.0.1"}"#);
-                    bridge.emit_netmap(
-                        &serde_json::json!({
-                            "state": "Running",
-                            "self": {"id": "s", "addrs": ["100.64.0.1"]},
-                            "dns": {"forward": ["corp.example"]}
-                        })
-                        .to_string(),
-                    );
-                    sb.fetch_add(1, Ordering::SeqCst);
-                    Ok(node)
-                } else {
-                    let dns_handler: StubDnsHandler = Arc::new(move |id, query, bridge| {
-                        aa.fetch_add(1, Ordering::SeqCst);
-                        let reply = dns_a_reply(query, Some(Ipv4Addr::new(100, 64, 10, 1)));
-                        bridge.dns_answer(id, Ok(&reply));
-                        true
-                    });
-                    let (node, bridge) =
-                        spawn_stub(start, &tasks, None, Some(dns_handler), Box::new(()));
-                    *lock(&ba) = Some(bridge);
-                    Ok(node)
-                }
-            })
+            if start.config().state_dir.ends_with("ts-b") {
+                let dns_handler: StubDnsHandler = Arc::new(move |query, answer| {
+                    ab.fetch_add(1, Ordering::SeqCst);
+                    let reply = dns_a_reply(query, Some(Ipv4Addr::new(100, 64, 20, 2)));
+                    let _ = answer.send(Ok(reply));
+                });
+                let (node, bridge) =
+                    spawn_stub(start, &tasks, None, Some(dns_handler), Box::new(()));
+                bridge.runs_on(&["100.64.0.1"]);
+                bridge.shows(
+                    &serde_json::json!({
+                        "state": "Running",
+                        "self": {"id": "s", "addrs": ["100.64.0.1"]},
+                        "dns": {"forward": ["corp.example"]}
+                    })
+                    .to_string(),
+                );
+                sb.fetch_add(1, Ordering::SeqCst);
+                node
+            } else {
+                let dns_handler: StubDnsHandler = Arc::new(move |query, answer| {
+                    aa.fetch_add(1, Ordering::SeqCst);
+                    let reply = dns_a_reply(query, Some(Ipv4Addr::new(100, 64, 10, 1)));
+                    let _ = answer.send(Ok(reply));
+                });
+                let (node, bridge) =
+                    spawn_stub(start, &tasks, None, Some(dns_handler), Box::new(()));
+                *lock(&ba) = Some(bridge);
+                node
+            }
         })
     };
 
@@ -3424,9 +2910,8 @@ async fn retired_in_flight_query_paused_before_recheck_absorbs_late_callbacks() 
     .await
     .expect("node B did not start");
 
-    // Fire BOTH late A callbacks while the in-flight query is paused right before re-checking.
-    bridge_a.emit_failed("late A failed before in-flight recheck");
-    bridge_a.emit_netmap(r#"{"state":"Stopped","self":{"id":"s"}}"#);
+    bridge_a.ends("late A failed before in-flight recheck");
+    bridge_a.shows(r#"{"state":"Starting","self":{"id":"s"}}"#);
 
     // Release the SAME in-flight query to perform its post-retirement `name()` re-check.
     allow_recheck.notify_one();
@@ -3434,10 +2919,9 @@ async fn retired_in_flight_query_paused_before_recheck_absorbs_late_callbacks() 
         .await
         .expect("in-flight query hung after recheck release")
         .unwrap()
-        .expect_err("in-flight query leaked to profile upstream after late callbacks");
+        .expect_err("in-flight query leaked to profile upstream after late reports");
     assert_eq!(in_flight_err.kind(), std::io::ErrorKind::NotConnected);
 
-    // Control: a fresh query after the late callbacks also fails with NotConnected.
     let fresh_err = resolver_a
         .lookup("db.corp.example", IpVersion::Ipv4, Initiator::Direct)
         .await
@@ -3484,40 +2968,37 @@ async fn ephemeral_explicit_stop_and_start_preserves_in_memory_suffixes_without_
                 starter2_entered.clone(),
                 bridge2_slot.clone(),
             );
-            Arc::new(move |start, tasks, _cancel| {
+            Arc::new(move |start, tasks| {
                 let (att, dslot, s2e, b2) = (att.clone(), dslot.clone(), s2e.clone(), b2.clone());
-                Box::pin(async move {
-                    let n = att.fetch_add(1, Ordering::SeqCst) + 1;
-                    if n == 1 {
-                        let (entered, release) = lock(&dslot).take().unwrap();
-                        let guard = BlockingDrop {
-                            entered,
-                            release: StdMutex::new(release),
-                        };
-                        let (node, bridge) = spawn_stub(start, &tasks, None, None, Box::new(guard));
-                        bridge.emit_addrs(r#"{"ipv4":"100.64.0.1"}"#);
-                        bridge.emit_netmap(
-                            &serde_json::json!({
-                                "state": "Running",
-                                "self": {"id": "s", "addrs": ["100.64.0.1"]},
-                                "dns": {"forward": ["corp.example"]}
-                            })
-                            .to_string(),
-                        );
-                        Ok(node)
-                    } else {
-                        s2e.notify_one();
-                        let dns_handler: StubDnsHandler = Arc::new(|id, query, bridge| {
-                            let reply = dns_a_reply(query, Some(Ipv4Addr::new(100, 64, 64, 4)));
-                            bridge.dns_answer(id, Ok(&reply));
-                            true
-                        });
-                        let (node, bridge) =
-                            spawn_stub(start, &tasks, None, Some(dns_handler), Box::new(()));
-                        *lock(&b2) = Some(bridge);
-                        Ok(node)
-                    }
-                })
+                let n = att.fetch_add(1, Ordering::SeqCst) + 1;
+                if n == 1 {
+                    let (entered, release) = lock(&dslot).take().unwrap();
+                    let guard = BlockingDrop {
+                        entered,
+                        release: StdMutex::new(release),
+                    };
+                    let (node, bridge) = spawn_stub(start, &tasks, None, None, Box::new(guard));
+                    bridge.runs_on(&["100.64.0.1"]);
+                    bridge.shows(
+                        &serde_json::json!({
+                            "state": "Running",
+                            "self": {"id": "s", "addrs": ["100.64.0.1"]},
+                            "dns": {"forward": ["corp.example"]}
+                        })
+                        .to_string(),
+                    );
+                    node
+                } else {
+                    s2e.notify_one();
+                    let dns_handler: StubDnsHandler = Arc::new(|query, answer| {
+                        let reply = dns_a_reply(query, Some(Ipv4Addr::new(100, 64, 64, 4)));
+                        let _ = answer.send(Ok(reply));
+                    });
+                    let (node, bridge) =
+                        spawn_stub(start, &tasks, None, Some(dns_handler), Box::new(()));
+                    *lock(&b2) = Some(bridge);
+                    node
+                }
             })
         };
         (
@@ -3654,8 +3135,8 @@ async fn ephemeral_explicit_stop_and_start_preserves_in_memory_suffixes_without_
     assert_eq!(up_asked.load(Ordering::SeqCst), 0);
 
     let b2 = lock(&bridge2_slot).as_ref().unwrap().clone();
-    b2.emit_addrs(r#"{"ipv4":"100.64.0.1"}"#);
-    b2.emit_netmap(
+    b2.runs_on(&["100.64.0.1"]);
+    b2.shows(
         &serde_json::json!({
             "state": "Running",
             "self": {"id": "s", "addrs": ["100.64.0.1"]},
@@ -3687,35 +3168,32 @@ async fn ephemeral_failed_before_stage_then_same_config_reload_waits_without_ups
 
     let starter: TestNodeStarter = {
         let (att, b1, b2) = (attempt.clone(), bridge1_slot.clone(), bridge2_slot.clone());
-        Arc::new(move |start, tasks, _cancel| {
+        Arc::new(move |start, tasks| {
             let (att, b1, b2) = (att.clone(), b1.clone(), b2.clone());
-            Box::pin(async move {
-                let n = att.fetch_add(1, Ordering::SeqCst) + 1;
-                if n == 1 {
-                    let (node, bridge) = spawn_stub(start, &tasks, None, None, Box::new(()));
-                    bridge.emit_addrs(r#"{"ipv4":"100.64.0.1"}"#);
-                    bridge.emit_netmap(
-                        &serde_json::json!({
-                            "state": "Running",
-                            "self": {"id": "s", "addrs": ["100.64.0.1"]},
-                            "dns": {"forward": ["corp.example"]}
-                        })
-                        .to_string(),
-                    );
-                    *lock(&b1) = Some(bridge);
-                    Ok(node)
-                } else {
-                    let dns_handler: StubDnsHandler = Arc::new(|id, query, bridge| {
-                        let reply = dns_a_reply(query, Some(Ipv4Addr::new(100, 64, 65, 5)));
-                        bridge.dns_answer(id, Ok(&reply));
-                        true
-                    });
-                    let (node, bridge) =
-                        spawn_stub(start, &tasks, None, Some(dns_handler), Box::new(()));
-                    *lock(&b2) = Some(bridge);
-                    Ok(node)
-                }
-            })
+            let n = att.fetch_add(1, Ordering::SeqCst) + 1;
+            if n == 1 {
+                let (node, bridge) = spawn_stub(start, &tasks, None, None, Box::new(()));
+                bridge.runs_on(&["100.64.0.1"]);
+                bridge.shows(
+                    &serde_json::json!({
+                        "state": "Running",
+                        "self": {"id": "s", "addrs": ["100.64.0.1"]},
+                        "dns": {"forward": ["corp.example"]}
+                    })
+                    .to_string(),
+                );
+                *lock(&b1) = Some(bridge);
+                node
+            } else {
+                let dns_handler: StubDnsHandler = Arc::new(|query, answer| {
+                    let reply = dns_a_reply(query, Some(Ipv4Addr::new(100, 64, 65, 5)));
+                    let _ = answer.send(Ok(reply));
+                });
+                let (node, bridge) =
+                    spawn_stub(start, &tasks, None, Some(dns_handler), Box::new(()));
+                *lock(&b2) = Some(bridge);
+                node
+            }
         })
     };
 
@@ -3755,7 +3233,7 @@ async fn ephemeral_failed_before_stage_then_same_config_reload_waits_without_ups
     lock(&bridge1_slot)
         .as_ref()
         .unwrap()
-        .emit_failed("pre-stage ephemeral failure");
+        .ends("pre-stage ephemeral failure");
     tokio::time::timeout(Duration::from_secs(2), async {
         while engine.env.mesh.error().is_none() {
             tokio::time::sleep(Duration::from_millis(5)).await;
@@ -3793,8 +3271,8 @@ async fn ephemeral_failed_before_stage_then_same_config_reload_waits_without_ups
     assert_eq!(up_asked.load(Ordering::SeqCst), 0);
 
     let b2 = lock(&bridge2_slot).as_ref().unwrap().clone();
-    b2.emit_addrs(r#"{"ipv4":"100.64.0.1"}"#);
-    b2.emit_netmap(
+    b2.runs_on(&["100.64.0.1"]);
+    b2.shows(
         &serde_json::json!({
             "state": "Running",
             "self": {"id": "s", "addrs": ["100.64.0.1"]},
@@ -3837,26 +3315,23 @@ async fn slot_rebuild_with_pending_suffix_write_keeps_profile_upstream_dns_at_ze
 
     let starter: TestNodeStarter = {
         let (att, b1, b2) = (attempt.clone(), bridge1_slot.clone(), bridge2_slot.clone());
-        Arc::new(move |start, tasks, _cancel| {
+        Arc::new(move |start, tasks| {
             let (att, b1, b2) = (att.clone(), b1.clone(), b2.clone());
-            Box::pin(async move {
-                let n = att.fetch_add(1, Ordering::SeqCst) + 1;
-                if n == 1 {
-                    let (node, bridge) = spawn_stub(start, &tasks, None, None, Box::new(()));
-                    *lock(&b1) = Some(bridge);
-                    Ok(node)
-                } else {
-                    let dns_handler: StubDnsHandler = Arc::new(|id, query, bridge| {
-                        let reply = dns_a_reply(query, Some(Ipv4Addr::new(100, 64, 66, 6)));
-                        bridge.dns_answer(id, Ok(&reply));
-                        true
-                    });
-                    let (node, bridge) =
-                        spawn_stub(start, &tasks, None, Some(dns_handler), Box::new(()));
-                    *lock(&b2) = Some(bridge);
-                    Ok(node)
-                }
-            })
+            let n = att.fetch_add(1, Ordering::SeqCst) + 1;
+            if n == 1 {
+                let (node, bridge) = spawn_stub(start, &tasks, None, None, Box::new(()));
+                *lock(&b1) = Some(bridge);
+                node
+            } else {
+                let dns_handler: StubDnsHandler = Arc::new(|query, answer| {
+                    let reply = dns_a_reply(query, Some(Ipv4Addr::new(100, 64, 66, 6)));
+                    let _ = answer.send(Ok(reply));
+                });
+                let (node, bridge) =
+                    spawn_stub(start, &tasks, None, Some(dns_handler), Box::new(()));
+                *lock(&b2) = Some(bridge);
+                node
+            }
         })
     };
 
@@ -3897,8 +3372,8 @@ async fn slot_rebuild_with_pending_suffix_write_keeps_profile_upstream_dns_at_ze
         .told::<bool>(Point::SuffixWritten);
     std::fs::set_permissions(&state_dir, std::fs::Permissions::from_mode(0o500)).unwrap();
     let _restore = RestorePerms(state_dir.clone());
-    b1.emit_addrs(r#"{"ipv4":"100.64.0.1"}"#);
-    b1.emit_netmap(
+    b1.runs_on(&["100.64.0.1"]);
+    b1.shows(
         &serde_json::json!({
             "state": "Running",
             "self": {"id": "s", "addrs": ["100.64.0.1"]},
@@ -3918,7 +3393,7 @@ async fn slot_rebuild_with_pending_suffix_write_keeps_profile_upstream_dns_at_ze
 
     // Fail slot 1 (sealing it) and reload same config so Mesh constructs a fresh slot 2 on the
     // same `state_dir`. Restore directory permissions so slot 2 can retry persistence later.
-    b1.emit_failed("slot 1 failed before disk write succeeded");
+    b1.ends("slot 1 failed before disk write succeeded");
     tokio::time::timeout(Duration::from_secs(2), async {
         while engine.env.mesh.error().is_none() {
             tokio::time::sleep(Duration::from_millis(5)).await;
@@ -3959,8 +3434,8 @@ async fn slot_rebuild_with_pending_suffix_write_keeps_profile_upstream_dns_at_ze
     assert_eq!(up_asked.load(Ordering::SeqCst), 0);
 
     let b2 = lock(&bridge2_slot).as_ref().unwrap().clone();
-    b2.emit_addrs(r#"{"ipv4":"100.64.0.1"}"#);
-    b2.emit_netmap(
+    b2.runs_on(&["100.64.0.1"]);
+    b2.shows(
         &serde_json::json!({
             "state": "Running",
             "self": {"id": "s", "addrs": ["100.64.0.1"]},
@@ -4025,7 +3500,7 @@ async fn same_dir_identity_change_waits_for_old_node_stop_and_keeps_profile_upst
             drop1_tx_slot,
             drop1_rx_slot,
         );
-        Arc::new(move |start, tasks, _cancel| {
+        Arc::new(move |start, tasks| {
             let (att, b1, b2, d_tx, d_rx) = (
                 att.clone(),
                 b1.clone(),
@@ -4033,28 +3508,25 @@ async fn same_dir_identity_change_waits_for_old_node_stop_and_keeps_profile_upst
                 d_tx.clone(),
                 d_rx.clone(),
             );
-            Box::pin(async move {
-                let n = att.fetch_add(1, Ordering::SeqCst) + 1;
-                if n == 1 {
-                    let guard = BlockingDrop {
-                        entered: lock(&d_tx).take().unwrap(),
-                        release: StdMutex::new(lock(&d_rx).take()),
-                    };
-                    let (node, bridge) = spawn_stub(start, &tasks, None, None, Box::new(guard));
-                    *lock(&b1) = Some(bridge);
-                    Ok(node)
-                } else {
-                    let dns_handler: StubDnsHandler = Arc::new(|id, query, bridge| {
-                        let reply = dns_a_reply(query, Some(Ipv4Addr::new(100, 64, 77, 7)));
-                        bridge.dns_answer(id, Ok(&reply));
-                        true
-                    });
-                    let (node, bridge) =
-                        spawn_stub(start, &tasks, None, Some(dns_handler), Box::new(()));
-                    *lock(&b2) = Some(bridge);
-                    Ok(node)
-                }
-            })
+            let n = att.fetch_add(1, Ordering::SeqCst) + 1;
+            if n == 1 {
+                let guard = BlockingDrop {
+                    entered: lock(&d_tx).take().unwrap(),
+                    release: StdMutex::new(lock(&d_rx).take()),
+                };
+                let (node, bridge) = spawn_stub(start, &tasks, None, None, Box::new(guard));
+                *lock(&b1) = Some(bridge);
+                node
+            } else {
+                let dns_handler: StubDnsHandler = Arc::new(|query, answer| {
+                    let reply = dns_a_reply(query, Some(Ipv4Addr::new(100, 64, 77, 7)));
+                    let _ = answer.send(Ok(reply));
+                });
+                let (node, bridge) =
+                    spawn_stub(start, &tasks, None, Some(dns_handler), Box::new(()));
+                *lock(&b2) = Some(bridge);
+                node
+            }
         })
     };
 
@@ -4092,8 +3564,8 @@ async fn same_dir_identity_change_waits_for_old_node_stop_and_keeps_profile_upst
     .await
     .unwrap();
     let b1 = lock(&bridge1_slot).as_ref().unwrap().clone();
-    b1.emit_addrs(r#"{"ipv4":"100.64.0.1"}"#);
-    b1.emit_netmap(
+    b1.runs_on(&["100.64.0.1"]);
+    b1.shows(
         &serde_json::json!({
             "state": "Running",
             "self": {"id": "s", "addrs": ["100.64.0.1"]},
@@ -4138,7 +3610,7 @@ async fn same_dir_identity_change_waits_for_old_node_stop_and_keeps_profile_upst
     assert_eq!(
         attempt.load(Ordering::SeqCst),
         1,
-        "node B must NOT start Go while node A's receipt is pending"
+        "node B must NOT start while node A's receipt is pending"
     );
 
     // While A is still stopping and B has not started, B's `rt_B` already holds A's frozen claims
@@ -4174,8 +3646,8 @@ async fn same_dir_identity_change_waits_for_old_node_stop_and_keeps_profile_upst
     .expect("node B did not start after node A stopped");
 
     let b2 = lock(&bridge2_slot).as_ref().unwrap().clone();
-    b2.emit_addrs(r#"{"ipv4":"100.64.0.1"}"#);
-    b2.emit_netmap(
+    b2.runs_on(&["100.64.0.1"]);
+    b2.shows(
         &serde_json::json!({
             "state": "Running",
             "self": {"id": "s", "addrs": ["100.64.0.1"]},
@@ -4220,49 +3692,47 @@ async fn reader_between_mesh_reconcile_and_install_and_frozen_subnet_routing() {
     let starts_cb = starts.clone();
     let b_slot_cb = bridge_b_slot.clone();
     let c_slot_cb = bridge_c_slot.clone();
-    let starter: TestNodeStarter = Arc::new(move |start, tasks, _cancel| {
+    let starter: TestNodeStarter = Arc::new(move |start, tasks| {
         let n = starts_cb.fetch_add(1, Ordering::SeqCst) + 1;
         let b_slot = b_slot_cb.clone();
         let c_slot = c_slot_cb.clone();
-        Box::pin(async move {
-            let (launch, bridge) = spawn_stub(start, &tasks, None, None, Box::new(()));
-            if n == 1 {
-                bridge.emit_addrs(r#"{"ipv4":"100.64.0.1"}"#);
-                bridge.emit_netmap(
-                    &serde_json::json!({
-                        "state": "Running",
-                        "self": {"id": "a", "addrs": ["100.64.0.1"]},
-                        "peers": [{
-                            "id": "p",
-                            "name": "gw",
-                            "addrs": ["100.64.0.2"],
-                            "routes": ["10.99.0.0/24"]
-                        }],
-                        "dns": {
-                            "forward": ["a.example"],
-                            "extra": [{"name": "solo.a.test", "type": "A", "value": "100.64.0.9"}]
-                        }
-                    })
-                    .to_string(),
-                );
-            } else if n == 2 {
-                // Node B stays unconfirmed (no netmap yet) so R2 observes Guarded/Wait, then
-                // fails to enter Sealed.
-                *lock(&b_slot) = Some(bridge);
-            } else {
-                bridge.emit_addrs(r#"{"ipv4":"100.64.0.3"}"#);
-                bridge.emit_netmap(
-                    &serde_json::json!({
-                        "state": "Running",
-                        "self": {"id": "c", "addrs": ["100.64.0.3"]},
-                        "peers": [{"id": "pc", "name": "box", "addrs": ["100.64.0.4"]}]
-                    })
-                    .to_string(),
-                );
-                *lock(&c_slot) = Some(bridge);
-            }
-            Ok(launch)
-        })
+        let (launch, bridge) = spawn_stub(start, &tasks, None, None, Box::new(()));
+        if n == 1 {
+            bridge.runs_on(&["100.64.0.1"]);
+            bridge.shows(
+                &serde_json::json!({
+                    "state": "Running",
+                    "self": {"id": "a", "addrs": ["100.64.0.1"]},
+                    "peers": [{
+                        "id": "p",
+                        "name": "gw",
+                        "addrs": ["100.64.0.2"],
+                        "routes": ["10.99.0.0/24"]
+                    }],
+                    "dns": {
+                        "forward": ["a.example"],
+                        "extra": [{"name": "solo.a.test", "type": "A", "value": "100.64.0.9"}]
+                    }
+                })
+                .to_string(),
+            );
+        } else if n == 2 {
+            // Node B stays unconfirmed (no netmap yet) so R2 observes Guarded/Wait, then
+            // fails to enter Sealed.
+            *lock(&b_slot) = Some(bridge);
+        } else {
+            bridge.runs_on(&["100.64.0.3"]);
+            bridge.shows(
+                &serde_json::json!({
+                    "state": "Running",
+                    "self": {"id": "c", "addrs": ["100.64.0.3"]},
+                    "peers": [{"id": "pc", "name": "box", "addrs": ["100.64.0.4"]}]
+                })
+                .to_string(),
+            );
+            *lock(&c_slot) = Some(bridge);
+        }
+        launch
     });
 
     let dir = tempfile::tempdir().unwrap();
@@ -4285,7 +3755,7 @@ async fn reader_between_mesh_reconcile_and_install_and_frozen_subnet_routing() {
     engine.host_setup(setup_request()).await.unwrap();
     engine.start_listeners().await;
     tokio::time::timeout(Duration::from_secs(2), async {
-        while engine.env.mesh.snapshot().digest.state != "Running" {
+        while engine.env.mesh.snapshot().digest.state != BackendState::Running {
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
     })
@@ -4308,7 +3778,7 @@ async fn reader_between_mesh_reconcile_and_install_and_frozen_subnet_routing() {
         async move { engine.host_setup(setup_request()).await }
     });
     super::commit_tests::until("setup(B) did not reconcile the mesh", || {
-        engine.env.mesh.snapshot().digest.state != "Running"
+        engine.env.mesh.snapshot().digest.state != BackendState::Running
     })
     .await;
 
@@ -4357,7 +3827,7 @@ async fn reader_between_mesh_reconcile_and_install_and_frozen_subnet_routing() {
     .await
     .expect("node B did not spawn");
     let b_bridge = lock(&bridge_b_slot).as_ref().unwrap().clone();
-    b_bridge.emit_failed("b startup failed");
+    b_bridge.ends("b startup failed");
     tokio::time::timeout(Duration::from_secs(2), async {
         while engine.env.mesh.error().is_none() {
             tokio::time::sleep(Duration::from_millis(5)).await;
@@ -4404,7 +3874,7 @@ async fn reader_between_mesh_reconcile_and_install_and_frozen_subnet_routing() {
     std::fs::write(dir.path().join("config.yaml"), cfg_for("node-c", "ts-c")).unwrap();
     engine.host_setup(setup_request()).await.unwrap();
     tokio::time::timeout(Duration::from_secs(2), async {
-        while engine.env.mesh.snapshot().digest.state != "Running" {
+        while engine.env.mesh.snapshot().digest.state != BackendState::Running {
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
     })
@@ -4440,10 +3910,10 @@ async fn reader_between_mesh_reconcile_and_install_and_frozen_subnet_routing() {
     up_srv.abort();
 }
 
-/// - Node A's `cts_stop` stalls past `STOP_TIMEOUT` (10 s) when same-dir Node B is applied:
+/// - Node A's stop stalls past `STOP_TIMEOUT` (10 s) when same-dir Node B is applied:
 ///   `setup(B)` returns `Ok(())` immediately, without falling back to the default.
-/// - (a) B's admission times out -> B enters `Sealed { StopTimedOut }` with 0 Go starts.
-/// - (b)(c) A's Go exits; `stop_listeners` is a no-op on `Sealed` and `drained()` returns.
+/// - (a) B's admission times out -> B enters `Sealed { StopTimedOut }` with 0 node starts.
+/// - (b)(c) A's node exits; `stop_listeners` is a no-op on `Sealed` and `drained()` returns.
 /// - (e) Re-applying the SAME config B adopts the frozen set, passes admission, starts B, and
 ///   confirms cleanly.
 /// - (f) An unrelated directory D is unaffected while another directory is stuck.
@@ -4484,44 +3954,42 @@ async fn same_dir_timeout_handover_seals_and_blocks_start_current_until_reapply(
     let starts_cb = starts.clone();
     let drop_a_cb = drop_a_slot.clone();
     let b_slot_cb = bridge_b_slot.clone();
-    let starter: TestNodeStarter = Arc::new(move |start, tasks, _cancel| {
+    let starter: TestNodeStarter = Arc::new(move |start, tasks| {
         let n = starts_cb.fetch_add(1, Ordering::SeqCst) + 1;
         let drop_a = drop_a_cb.clone();
         let b_slot = b_slot_cb.clone();
-        Box::pin(async move {
-            let guard: Box<dyn Send + 'static> = if n == 1 {
-                Box::new(lock(&drop_a).take().unwrap())
-            } else {
-                Box::new(())
-            };
-            let (launch, bridge) = spawn_stub(start, &tasks, None, None, guard);
-            if n == 1 {
-                bridge.emit_addrs(r#"{"ipv4":"100.64.0.1"}"#);
-                bridge.emit_netmap(
-                    &serde_json::json!({
-                        "state": "Running",
-                        "self": {"id": "a", "addrs": ["100.64.0.1"]},
-                        "peers": [{"id": "pa", "name": "box-a", "addrs": ["100.64.0.2"]}],
-                        "dns": {
-                            "extra": [{"name": "only-a.corp", "type": "A", "value": "100.64.0.9"}]
-                        }
-                    })
-                    .to_string(),
-                );
-            } else {
-                bridge.emit_addrs(r#"{"ipv4":"100.64.0.10"}"#);
-                bridge.emit_netmap(
-                    &serde_json::json!({
-                        "state": "Running",
-                        "self": {"id": "b", "addrs": ["100.64.0.10"]},
-                        "peers": [{"id": "pb", "name": "box-b", "addrs": ["100.64.0.11"]}]
-                    })
-                    .to_string(),
-                );
-                *lock(&b_slot) = Some(bridge);
-            }
-            Ok(launch)
-        })
+        let guard: Box<dyn Send + 'static> = if n == 1 {
+            Box::new(lock(&drop_a).take().unwrap())
+        } else {
+            Box::new(())
+        };
+        let (launch, bridge) = spawn_stub(start, &tasks, None, None, guard);
+        if n == 1 {
+            bridge.runs_on(&["100.64.0.1"]);
+            bridge.shows(
+                &serde_json::json!({
+                    "state": "Running",
+                    "self": {"id": "a", "addrs": ["100.64.0.1"]},
+                    "peers": [{"id": "pa", "name": "box-a", "addrs": ["100.64.0.2"]}],
+                    "dns": {
+                        "extra": [{"name": "only-a.corp", "type": "A", "value": "100.64.0.9"}]
+                    }
+                })
+                .to_string(),
+            );
+        } else {
+            bridge.runs_on(&["100.64.0.10"]);
+            bridge.shows(
+                &serde_json::json!({
+                    "state": "Running",
+                    "self": {"id": "b", "addrs": ["100.64.0.10"]},
+                    "peers": [{"id": "pb", "name": "box-b", "addrs": ["100.64.0.11"]}]
+                })
+                .to_string(),
+            );
+            *lock(&b_slot) = Some(bridge);
+        }
+        launch
     });
 
     let dir = tempfile::tempdir().unwrap();
@@ -4542,7 +4010,7 @@ async fn same_dir_timeout_handover_seals_and_blocks_start_current_until_reapply(
     engine.host_setup(setup_request()).await.unwrap();
     engine.start_listeners().await;
     tokio::time::timeout(Duration::from_secs(2), async {
-        while engine.env.mesh.snapshot().digest.state != "Running" {
+        while engine.env.mesh.snapshot().digest.state != BackendState::Running {
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
     })
@@ -4576,7 +4044,7 @@ async fn same_dir_timeout_handover_seals_and_blocks_start_current_until_reapply(
     assert_eq!(
         starts.load(Ordering::SeqCst),
         1,
-        "B must not start Go on timeout"
+        "B must not start on timeout"
     );
 
     let runtime = engine.runtime().unwrap();
@@ -4603,7 +4071,6 @@ async fn same_dir_timeout_handover_seals_and_blocks_start_current_until_reapply(
         NameClaim::Yes
     );
 
-    // (b)(c) Release A's Go stop; `stop_listeners` + `drained()` returns; B stays unstarted.
     drop_a_rel_tx.send(()).unwrap();
     tokio::time::timeout(Duration::from_secs(3), engine.stop_listeners())
         .await
@@ -4619,7 +4086,7 @@ async fn same_dir_timeout_handover_seals_and_blocks_start_current_until_reapply(
     assert_eq!(
         starts.load(Ordering::SeqCst),
         1,
-        "Sealed slot must reject start_current with zero Go starts"
+        "Sealed slot must reject start_current with zero node starts"
     );
     let rt_sealed = engine.runtime().unwrap();
     let concord_group::Node::Leaf(leaf_b) = rt_sealed.outbounds.node(TAILSCALE).unwrap() else {
@@ -4666,7 +4133,7 @@ async fn same_dir_timeout_handover_seals_and_blocks_start_current_until_reapply(
     //     B, and confirms cleanly.
     engine.host_setup(setup_request()).await.unwrap();
     tokio::time::timeout(Duration::from_secs(2), async {
-        while engine.env.mesh.snapshot().digest.state != "Running" {
+        while engine.env.mesh.snapshot().digest.state != BackendState::Running {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
     })
@@ -4717,13 +4184,11 @@ async fn waited_handover_name_withdrawn_on_confirm_fails_without_profile_dns_or_
     let bridges: Arc<StdMutex<Vec<StubBridge>>> = Arc::new(StdMutex::new(Vec::new()));
     let starter: TestNodeStarter = {
         let bridges = bridges.clone();
-        Arc::new(move |start, tasks, _cancel| {
+        Arc::new(move |start, tasks| {
             let bridges = bridges.clone();
-            Box::pin(async move {
-                let (node, bridge) = spawn_stub(start, &tasks, None, None, Box::new(()));
-                lock(&bridges).push(bridge);
-                Ok(node)
-            })
+            let (node, bridge) = spawn_stub(start, &tasks, None, None, Box::new(()));
+            lock(&bridges).push(bridge);
+            node
         })
     };
 
@@ -4753,12 +4218,12 @@ async fn waited_handover_name_withdrawn_on_confirm_fails_without_profile_dns_or_
     .await
     .unwrap();
     let b_a = lock(&bridges)[0].clone();
-    b_a.emit_addrs(r#"{"ipv4":"100.64.0.1"}"#);
-    b_a.emit_netmap(
+    b_a.runs_on(&["100.64.0.1"]);
+    b_a.shows(
         r#"{"state":"Running","self":{"id":"a","addrs":["100.64.0.1"]},"dns":{"extra":[{"name":"solo.a.test","type":"A","value":"100.64.0.9"}]}}"#,
     );
     tokio::time::timeout(Duration::from_secs(2), async {
-        while engine.env.mesh.snapshot().digest.state != "Running" {
+        while engine.env.mesh.snapshot().digest.state != BackendState::Running {
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
     })
@@ -4823,8 +4288,8 @@ async fn waited_handover_name_withdrawn_on_confirm_fails_without_profile_dns_or_
 
     // 4. Confirm B WITHOUT `solo.a.test`.
     let b_b = lock(&bridges)[1].clone();
-    b_b.emit_addrs(r#"{"ipv4":"100.64.0.2"}"#);
-    b_b.emit_netmap(
+    b_b.runs_on(&["100.64.0.2"]);
+    b_b.shows(
         r#"{"state":"Running","self":{"id":"b","addrs":["100.64.0.2"]},"dns":{"extra":[{"name":"solo.b.test","type":"A","value":"100.64.0.10"}]}}"#,
     );
 
@@ -4893,7 +4358,7 @@ async fn a_stale_mesh_candidate_is_refused_before_the_commit_has_any_effect() {
     let dir = tempfile::tempdir().unwrap();
     std::fs::write(
         dir.path().join("config.yaml"),
-        "mesh:\n  tailscale:\n    enable: true\n    state-dir: ts-a\nrules:\n  - MATCH,DIRECT\n",
+        "mesh:\n  tailscale:\n    enable: true\n    control-url: http://127.0.0.1:9\n    state-dir: ts-a\nrules:\n  - MATCH,DIRECT\n",
     )
     .unwrap();
     // An entry the next profile, which lists no module, would drop from the index.
@@ -4919,7 +4384,7 @@ async fn a_stale_mesh_candidate_is_refused_before_the_commit_has_any_effect() {
     let watchdog_config = engine.watchdog_config();
     std::fs::write(
         dir.path().join("config.yaml"),
-        "mesh:\n  tailscale:\n    enable: true\n    state-dir: ts-a\nmitm:\n  enable: true\n  modules: []\nrules:\n  - MATCH,DIRECT\n",
+        "mesh:\n  tailscale:\n    enable: true\n    control-url: http://127.0.0.1:9\n    state-dir: ts-a\nmitm:\n  enable: true\n  modules: []\nrules:\n  - MATCH,DIRECT\n",
     )
     .unwrap();
 
@@ -4961,8 +4426,7 @@ async fn a_stale_mesh_candidate_is_refused_before_the_commit_has_any_effect() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_faults_name_a_mesh_node_that_failed_until_a_config_without_it() {
-    let starter: concord_mesh::test_support::TestNodeStarter =
-        Arc::new(|_, _, _| Box::pin(async { Err(std::io::Error::other("no tailnet here")) }));
+    let starter = starter_of_ended_nodes("no tailnet here");
     let dir = tempfile::tempdir().unwrap();
     std::fs::create_dir_all(dir.path().join("ts")).unwrap();
     std::fs::write(
@@ -5224,23 +4688,20 @@ impl ClaimRig {
         let bridges: Arc<StdMutex<Vec<_>>> = Arc::default();
         let starter: TestNodeStarter = {
             let (bridges, mesh_asked) = (bridges.clone(), mesh_asked.clone());
-            Arc::new(move |start, tasks, _cancel| {
+            Arc::new(move |start, tasks| {
                 let (bridges, mesh_asked) = (bridges.clone(), mesh_asked.clone());
-                Box::pin(async move {
-                    let dns: StubDnsHandler = Arc::new(move |id, query, bridge| {
-                        mesh_asked.fetch_add(1, Ordering::SeqCst);
-                        let reply = answer.map(|ip| dns_a_reply(query, Some(ip.into())));
-                        bridge.dns_answer(id, reply.as_deref().map_err(|why| *why));
-                        true
-                    });
-                    let (node, bridge) = spawn_stub(start, &tasks, None, Some(dns), Box::new(()));
-                    if stack_up {
-                        bridge.emit_addrs(r#"{"ipv4":"100.64.0.1"}"#);
-                    }
-                    bridge.emit_netmap(CLAIMED_NETMAP);
-                    lock(&bridges).push(bridge);
-                    Ok(node)
-                })
+                let dns: StubDnsHandler = Arc::new(move |query, reply| {
+                    mesh_asked.fetch_add(1, Ordering::SeqCst);
+                    let answered = answer.map(|ip| dns_a_reply(query, Some(ip.into())));
+                    let _ = reply.send(answered.map_err(std::io::Error::other));
+                });
+                let (node, bridge) = spawn_stub(start, &tasks, None, Some(dns), Box::new(()));
+                if stack_up {
+                    bridge.runs_on(&["100.64.0.1"]);
+                }
+                bridge.shows(CLAIMED_NETMAP);
+                lock(&bridges).push(bridge);
+                node
             })
         };
         let dir = tempfile::tempdir().unwrap();
@@ -5281,12 +4742,12 @@ impl ClaimRig {
     }
 
     async fn withdraw(&self) {
-        lock(&self.bridges)[0].emit_netmap(WITHDRAWN_NETMAP);
+        lock(&self.bridges)[0].shows(WITHDRAWN_NETMAP);
         self.until_claim(NameClaim::No).await;
     }
 
     fn bring_stack_up(&self) {
-        lock(&self.bridges)[0].emit_addrs(r#"{"ipv4":"100.64.0.1"}"#);
+        lock(&self.bridges)[0].runs_on(&["100.64.0.1"]);
     }
 
     /// The saved plan for a request to `dst`, with `sniffed` as the name the rules saw.
@@ -5319,6 +4780,7 @@ impl ClaimRig {
         let request = UpstreamRequest {
             flow,
             hold: false,
+            retry: false,
             http: None,
         };
         let dialer = self.engine.env.tunnel.upstream_dialer();
@@ -5371,7 +4833,7 @@ async fn node_udp(relay: Option<&str>) {
         send_packet(&*session, &mut PacketBuf::from_slice(b"query"), dst).await
     };
     send(&peer).await.unwrap();
-    lock(&rig.bridges)[0].emit_netmap(
+    lock(&rig.bridges)[0].shows(
         r#"{"state":"Running","self":{"id":"s","addrs":["100.64.0.1"]},"exit_node":"exit"}"#,
     );
     rig.until_claim(NameClaim::No).await;
@@ -5631,40 +5093,20 @@ async fn mesh_self_dns_ordinary_proxies_dial_the_same_fake_ips_as_apps() {
     }
 }
 
-type LookupNodes =
-    tokio::sync::mpsc::UnboundedReceiver<(bool, concord_mesh::test_support::StubBridge)>;
-
-fn lookup_engine() -> (Arc<Engine>, LookupNodes) {
-    use concord_mesh::test_support::{TestNodeStarter, spawn_stub};
-    let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
-    let starter: TestNodeStarter = Arc::new(move |start, tasks, _| {
-        let tx = tx.clone();
-        Box::pin(async move {
-            let config: serde_json::Value = serde_json::from_str(start.config()).unwrap();
-            let (node, bridge) = spawn_stub(start, &tasks, None, None, Box::new(()));
-            let _ = tx.send((config["via"].as_bool().unwrap(), bridge));
-            Ok(node)
-        })
-    });
-    (engine_with_mesh_starter(quiet_config(), starter), rx)
-}
-
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn mesh_self_dns_control_headscale_and_derp_use_the_proxy_resolver() {
     for host in ["control.example", "headscale.example", "derp.example"] {
-        for via in [false, true] {
-            for bound in [false, true] {
-                for proxy in [false, true] {
-                    for alias in [false, true] {
-                        check_node_question(host, via, bound, proxy, alias).await;
-                    }
+        for bound in [false, true] {
+            for proxy in [false, true] {
+                for alias in [false, true] {
+                    check_node_question(host, bound, proxy, alias).await;
                 }
             }
         }
     }
 }
 
-async fn check_node_question(host: &'static str, via: bool, bound: bool, proxy: bool, alias: bool) {
+async fn check_node_question(host: &'static str, bound: bool, proxy: bool, alias: bool) {
     let dir = tempfile::tempdir().unwrap();
     let (tx, mut queries) = tokio::sync::mpsc::unbounded_channel();
     let mut servers = Vec::new();
@@ -5703,26 +5145,19 @@ async fn check_node_question(host: &'static str, via: bool, bound: bool, proxy: 
   {upstream}"
             ),
         );
-        let config = format!("ipv6: false\n{config}");
-        if via {
-            config.replace(
-                "ephemeral: true",
-                "ephemeral: true\n    dialer-proxy: DIRECT",
-            )
-        } else {
-            config
-        }
+        format!("ipv6: false\n{config}")
     };
-    let (engine, port, mut rx) = if bound {
-        start_mesh_dns_listener(
+    let (engine, port) = if bound {
+        let (engine, port, ()) = start_mesh_dns_listener(
             dir.path(),
-            lookup_engine,
+            stub_mesh_dns_engine,
             profile,
             std::iter::repeat_with(port_to_bind_later),
         )
-        .await
+        .await;
+        (engine, port)
     } else {
-        let (engine, rx) = lookup_engine();
+        let (engine, ()) = stub_mesh_dns_engine();
         std::fs::write(dir.path().join("config.yaml"), profile(external)).unwrap();
         engine
             .init_async(dir.path().to_str().unwrap(), 0)
@@ -5739,45 +5174,39 @@ async fn check_node_question(host: &'static str, via: bool, bound: bool, proxy: 
                 .any(|f| f.service == crate::faults::Service::Dns
                     && f.kind == std::io::ErrorKind::AddrInUse)
         );
-        (engine, external, rx)
+        (engine, external)
     };
-    let (configured, bridge) = tokio::time::timeout(Duration::from_secs(5), rx.recv())
-        .await
-        .unwrap()
-        .unwrap();
-    assert_eq!(configured, via);
-    let result = tokio::task::spawn_blocking(move || bridge.lookup(host))
-        .await
-        .unwrap();
+    let rt = engine.runtime().unwrap();
+    let result = rt
+        .dns
+        .outside_mesh()
+        .lookup(
+            host,
+            concord_common::IpVersion::Dual,
+            concord_common::Initiator::Proxy,
+        )
+        .await;
     let expected = match (bound, alias, proxy) {
         (false, _, _) => Some((20, host)),
         (true, true, _) => Some((11, "target.example")),
         (true, false, true) => Some((10, host)),
         (true, false, false) => None,
     };
-    assert_eq!(
-        result,
-        expected.map(|(last, _)| vec![IpAddr::V4(Ipv4Addr::new(192, 0, 2, last))]),
-        "{host} via={via} bound={bound} proxy={proxy} alias={alias}"
-    );
+    match expected {
+        Some((last, _)) => assert_eq!(
+            result.unwrap().v4,
+            [IpAddr::V4(Ipv4Addr::new(192, 0, 2, last))],
+            "{host} bound={bound} proxy={proxy} alias={alias}"
+        ),
+        None => {
+            let error = result.unwrap_err();
+            assert!(error.to_string().contains("dns.listen"), "{error}");
+        }
+    }
     assert_eq!(
         queries.try_recv().ok(),
         expected.map(|(last, name)| (last, name.to_owned()))
     );
-    let rt = engine.runtime().unwrap();
-    if expected.is_none() {
-        let error = rt
-            .dns
-            .outside_mesh()
-            .lookup(
-                host,
-                concord_common::IpVersion::Ipv4,
-                concord_common::Initiator::Proxy,
-            )
-            .await
-            .unwrap_err();
-        assert!(error.to_string().contains("dns.listen"), "{error}");
-    }
     if bound {
         let fake = udp_query_a((Ipv4Addr::LOCALHOST, port).into(), host).await;
         assert!(rt.dns.is_fake_ip(fake.into()));
@@ -5785,7 +5214,7 @@ async fn check_node_question(host: &'static str, via: bool, bound: bool, proxy: 
     assert_eq!(
         queries.try_recv().ok(),
         None,
-        "{host} via={via} bound={bound} proxy={proxy} alias={alias}"
+        "{host} bound={bound} proxy={proxy} alias={alias}"
     );
     drop(rt);
     engine.shutdown().await;
@@ -5812,20 +5241,20 @@ async fn mesh_self_dns_reload_keeps_ordinary_and_node_answers_separate() {
                 ),
             )
     };
-    let (engine, port, mut rx) = start_mesh_dns_listener(
+    let (engine, port, ()) = start_mesh_dns_listener(
         dir.path(),
-        lookup_engine,
+        stub_mesh_dns_engine,
         |p| profile(p, &format!("127.0.0.1:{p}")),
         std::iter::repeat_with(port_to_bind_later),
     )
     .await;
-    let (_, bridge) = tokio::time::timeout(Duration::from_secs(5), rx.recv())
-        .await
-        .unwrap()
-        .unwrap();
     let node_lookup = |host: &'static str| {
-        let bridge = bridge.clone();
-        tokio::task::spawn_blocking(move || bridge.lookup(host))
+        let resolver = engine.runtime().unwrap().dns.outside_mesh();
+        async move {
+            resolver
+                .lookup(host, IpVersion::Dual, Initiator::Proxy)
+                .await
+        }
     };
     for (i, host) in ["first.example", "second.example", "concurrent.example"]
         .into_iter()
@@ -5846,21 +5275,92 @@ async fn mesh_self_dns_reload_keeps_ordinary_and_node_answers_separate() {
         assert!(runtime.dns.is_fake_ip(fake.into()));
         assert_eq!(ordinary_result.unwrap().v4, [IpAddr::V4(fake)]);
         assert_eq!(ordinary().await.unwrap().v4, [IpAddr::V4(fake)]);
-        let own = own.unwrap().unwrap();
+        let own = own.unwrap().v4;
         assert_eq!(own, [IpAddr::V4(Ipv4Addr::new(192, 0, 2, 10))]);
-        assert_eq!(node_lookup(host).await.unwrap().unwrap(), own);
+        assert_eq!(node_lookup(host).await.unwrap().v4, own);
     }
     assert_eq!(hits.load(Ordering::SeqCst), 3);
     for (upstream, last) in [(format!("127.0.0.1:{proxy}"), 30), (String::new(), 10)] {
         std::fs::write(dir.path().join("config.yaml"), profile(port, &upstream)).unwrap();
         engine.host_setup(setup_request()).await.unwrap();
-        let got = node_lookup("first.example").await.unwrap().unwrap();
+        let got = node_lookup("first.example").await.unwrap().v4;
         assert_eq!(got, [IpAddr::V4(Ipv4Addr::new(192, 0, 2, last))]);
     }
     assert_eq!(hits.load(Ordering::SeqCst), 4);
     assert_eq!(proxy_hits.load(Ordering::SeqCst), 1);
-    drop(bridge);
     engine.shutdown().await;
     server.abort();
     other.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_node_is_told_once_of_each_link_change() {
+    use concord_mesh::test_support::{StubBridge, TestNodeStarter, spawn_stub};
+
+    let node: Arc<StdMutex<Option<StubBridge>>> = Arc::default();
+    let started = node.clone();
+    let starter: TestNodeStarter = Arc::new(move |start, tasks| {
+        let started = started.clone();
+        let (node, bridge) = spawn_stub(start, &tasks, None, None, Box::new(()));
+        *lock(&started) = Some(bridge);
+        node
+    });
+    let dir = tempfile::tempdir().unwrap();
+    let config =
+        "mesh:\n  tailscale:\n    enable: true\n    ephemeral: true\nrules: ['MATCH,DIRECT']\n";
+    std::fs::write(dir.path().join("config.yaml"), config).unwrap();
+    let engine = engine_with_mesh_starter(quiet_config(), starter);
+    let home = dir.path().to_str().unwrap();
+    engine.init_async(home, 0).await.unwrap();
+    engine.host_setup(setup_request()).await.unwrap();
+    engine.start_listeners().await;
+    until("the node starts", || lock(&node).is_some()).await;
+    // The slot takes the node just after its starter returns.
+    let told = || lock(&node).as_ref().unwrap().link_changes();
+    until("the node is reached", || {
+        engine.network_updated(false, true);
+        told() > 0
+    })
+    .await;
+
+    for (what, interface_changed, link_changed, notices) in [
+        ("other resolvers", false, false, 0),
+        ("another link", false, true, 1),
+        ("another network on a named link", true, true, 1),
+        ("another network, unnamed", true, false, 1),
+    ] {
+        let before = told();
+        engine.network_updated(interface_changed, link_changed);
+        assert_eq!(told() - before, notices, "{what}");
+    }
+    engine.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_patch_of_the_dial_switches_reaches_the_running_node() {
+    use concord_mesh::test_support::{TestNodeStarter, spawn_stub};
+
+    type Flags = Box<dyn Fn() -> (bool, bool) + Send + Sync>;
+    let nodes = Arc::new(StdMutex::new(Vec::<Flags>::new()));
+    let started = nodes.clone();
+    let starter: TestNodeStarter = Arc::new(move |start, tasks| {
+        lock(&started).push(Box::new(start.dial_flags()));
+        spawn_stub(start, &tasks, None, None, Box::new(())).0
+    });
+    let (engine, _, _home) = running_as(
+        engine_with_mesh_starter(quiet_config(), starter),
+        "mesh:\n  tailscale:\n    enable: true\n    ephemeral: true\n    control-url: https://headscale.example\nrules:\n  - MATCH,DIRECT\n",
+    )
+    .await;
+    assert!(concord_test_support::eventually(|| !lock(&nodes).is_empty()).await);
+    let flags = || -> Vec<(bool, bool)> { lock(&nodes).iter().map(|read| read()).collect() };
+    assert_eq!(flags(), [(false, true)]);
+    let patch = GeneralPatch {
+        ipv6: Some(false),
+        tcp_concurrent: Some(true),
+        ..GeneralPatch::default()
+    };
+    engine.update(patch.into()).await.unwrap();
+    assert_eq!(flags(), [(true, false)]);
+    engine.shutdown().await;
 }

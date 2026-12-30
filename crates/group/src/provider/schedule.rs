@@ -42,7 +42,14 @@ pub(crate) async fn run(
         (loaded, strong.interval())
     };
     if initial.is_err() {
-        let loaded = retry_until_loaded(interval, &stop, || async {
+        let Some(shared) = provider.upgrade().map(|strong| strong.shared.clone()) else {
+            return;
+        };
+        let moved = || {
+            let epoch = shared.network.current();
+            shared.network.left(epoch)
+        };
+        let loaded = retry_until_loaded(interval, &stop, moved, || async {
             let Some(strong) = provider.upgrade() else {
                 return Attempt::Gone;
             };

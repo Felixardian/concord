@@ -336,7 +336,6 @@ impl HandshakeCore {
         policy: Arc<CertPolicy>,
     ) -> Result<Self, TlsError> {
         let resolved = fingerprint
-            .filter(|fp| *fp != ClientFingerprint::None)
             .unwrap_or(ClientFingerprint::Chrome)
             .resolve_random();
         let spec = match resolved.spec().and_then(Tls13Fingerprint::new) {

@@ -15,16 +15,9 @@ pub(crate) enum TunnelGenErr {
     Io(io::Error),
 }
 
-struct Publication {
-    rev: u64,
-    node: Arc<crate::attempt::NodeSlot>,
-    view: Arc<PublishedView>,
-}
-
 #[must_use]
 pub(crate) struct SlotDeferred {
     slot: TailnetSlot,
-    publish: Option<Publication>,
     stop_launch: Option<CancellationToken>,
     dropped_launch: Option<Arc<Launch>>,
     persist: Option<SuffixWrite>,
@@ -36,15 +29,9 @@ impl SlotPhase {
     fn refusal(&self) -> Option<io::Error> {
         let (kind, why) = match self {
             Self::Staged { .. } | Self::Active { .. } => return None,
-            Self::Closing {
-                plan: ClosePlan::Failed(_) | ClosePlan::Sealed(_),
-                reason: Some(reason),
-                ..
-            } => (io::ErrorKind::Unsupported, reason.as_str()),
-            Self::Closing { .. } => (io::ErrorKind::NotConnected, "tailscale mesh is stopping"),
-            Self::Failed { reason, .. } | Self::Sealed { reason, .. } => {
-                (io::ErrorKind::Unsupported, reason.as_str())
-            }
+            Self::Ended { reason, .. }
+            | Self::Failed { reason, .. }
+            | Self::Sealed { reason, .. } => (io::ErrorKind::Unsupported, reason.as_str()),
             Self::Stopped { .. } => (io::ErrorKind::NotConnected, "tailscale mesh is not running"),
             Self::Retired { .. } => (
                 io::ErrorKind::NotConnected,
@@ -57,12 +44,6 @@ impl SlotPhase {
 
 impl SlotDeferred {
     pub(crate) fn run(self) {
-        if let Some(Publication { rev, node, view }) = self.publish {
-            node.drain();
-            self.slot.probes().hit(Point::Drained);
-            let mut state = self.slot.lock_state();
-            self.slot.publish(&mut state, rev, view);
-        }
         if let Some(stop) = self.stop_launch {
             stop.cancel();
         }
@@ -141,7 +122,6 @@ impl TailnetSlot {
         let state = SlotState {
             generation: 0,
             rev: 0,
-            published_rev: 0,
             phase,
             tailnet,
             staged_leases: 0,
@@ -171,44 +151,29 @@ impl TailnetSlot {
         lock(&self.0.state)
     }
 
-    /// A node active before `step` may still have calls under the old view: the `SlotDeferred`
-    /// publishes the new one after them. Any other view is out before the lock is released, which
-    /// a commit under `Mesh.current` counts on.
+    /// A new view is out before the lock is released, which a commit under `Mesh.current` counts
+    /// on. A call the node took under the old view may still run.
     fn transition(
         &self,
         step: impl FnOnce(&mut SlotState) -> StepOutcome,
     ) -> (ApplyResult, SlotDeferred) {
         let mut state = self.lock_state();
-        let was_active = state.phase.is_active();
         let outcome = step(&mut state);
-        let mut publish = None;
         if outcome.effect.republish() {
-            let (rev, node) = state.bump_rev();
-            let view = Arc::new(state.view());
-            match node.filter(|_| was_active) {
-                Some(node) => publish = Some(Publication { rev, node, view }),
-                None => self.publish(&mut state, rev, view),
-            }
+            state.bump_rev();
+            self.0.view.store(Arc::new(state.view()));
+            bump_watch(&self.0.events);
         }
         drop(state);
         drop(outcome.revoked);
         let deferred = SlotDeferred {
             slot: self.clone(),
-            publish,
             stop_launch: outcome.stop_launch,
             dropped_launch: outcome.dropped_launch,
             persist: outcome.persist,
             notify: outcome.effect.notify(),
         };
         (outcome.result, deferred)
-    }
-
-    fn publish(&self, state: &mut SlotState, rev: u64, view: Arc<PublishedView>) {
-        if state.published_rev < rev {
-            state.published_rev = rev;
-            self.0.view.store(view);
-            bump_watch(&self.0.events);
-        }
     }
 
     pub(crate) fn apply_deferred(&self, event: SlotEvent<'_>) -> (ApplyResult, SlotDeferred) {
@@ -221,60 +186,34 @@ impl TailnetSlot {
         result
     }
 
-    /// Step 1 of 3-step teardown (safe under `Mesh.current` lock; acquires only `SlotInner.state`).
-    pub(crate) fn declare_teardown(&self, event: TeardownEvent) -> Teardown {
-        let (teardown, transitioned, revoked) = self.lock_state().declare_teardown(event);
-        drop(revoked);
-        if transitioned {
-            self.0.notify.notify_waiters();
+    pub(crate) fn close(&self, to: Close) -> SlotDeferred {
+        self.transition(|state| state.close(to)).1
+    }
+
+    pub(crate) fn swap_env(&self, env: &DialEnv, opts: &SockOpts) {
+        if let SlotPhase::Active { gen_env, .. } = &self.lock_state().phase {
+            gen_env.swap(env, opts);
         }
-        teardown
     }
 
-    /// Atomic single-slot-lock decision for `Mesh::start_current`.
-    pub(crate) fn prepare_start_current(&self, env: &DialEnv, opts: &SockOpts) -> SameSlotDecision {
-        self.lock_state().prepare_start_current(env, opts)
-    }
-
-    /// Atomic single-slot-lock decision for same-slot candidate commits.
-    pub(crate) fn prepare_same_slot_commit(
+    /// Whether the node runs, which leaves it as it is on the given environment and takes `lease`.
+    pub(crate) fn keep_running(
         &self,
-        target: CommitTarget,
-        identities: [&NodeIdentity; 2],
-        lease: &AtomicBool,
+        lease: Option<&AtomicBool>,
         env: &DialEnv,
         opts: &SockOpts,
-    ) -> SameSlotDecision {
-        let (decision, transitioned, revoked) = self
-            .lock_state()
-            .prepare_same_slot_commit(target, identities, lease, env, opts);
-        drop(revoked);
-        if transitioned {
-            self.0.notify.notify_waiters();
-        }
-        decision
+    ) -> bool {
+        self.lock_state().keep_running(lease, env, opts)
     }
 
-    /// Step 3 of 3-step teardown returning off-lock effects (safe under `Mesh.current`).
-    pub(crate) fn finish_close_deferred(&self, revoked: Revoked) -> SlotDeferred {
-        self.transition(|state| state.finish_close(revoked)).1
-    }
-
-    /// Step 3 of 3-step teardown (idempotent; acquires only `SlotInner.state` then runs off-lock
-    /// stop cancel / launch drop).
-    pub(crate) fn finish_close(&self, revoked: Revoked) {
-        self.finish_close_deferred(revoked).run();
-    }
-
-    /// Full 3-step teardown executed by `AttemptExit` (always called off `Mesh.current` and
-    /// `SlotInner.state` locks): declare if still `Active` -> off-lock revoke -> idempotent publish.
     pub(crate) fn complete_attempt_exit(&self, attempt: &Attempt, reason: ExitReason) {
-        let _ = self.declare_teardown(TeardownEvent::AttemptFail {
-            attempt_id: attempt.id,
-            generation: attempt.generation,
-            reason,
+        let (_, deferred) = self.transition(|state| {
+            if !state.is_attempt(attempt.id, attempt.generation) {
+                return StepOutcome::rejected();
+            }
+            state.close(Close::Failed(reason))
         });
-        self.finish_close(attempt.teardown().revoke());
+        deferred.run();
     }
 
     #[cfg(any(test, feature = "test-support"))]
@@ -291,8 +230,7 @@ impl TailnetSlot {
 
     #[cfg(any(test, feature = "test-support"))]
     pub(crate) fn is_running(&self) -> bool {
-        let phase = &lock(&self.0.state).phase;
-        phase.is_active() || phase.is_closing()
+        lock(&self.0.state).phase.attempt().is_some()
     }
 
     pub(crate) fn is_sealed_terminal(&self) -> bool {
@@ -389,13 +327,7 @@ impl TailnetSlot {
                 && let Ok((cur, launch)) = slot.controllable()
                 && cur == generation
             {
-                let req = crate::control::traffic(concord_common::mesh::CONTROL_TIMEOUT);
-                let counts = launch
-                    .control(&slot.0.tasks, req)
-                    .await
-                    .ok()
-                    .and_then(|reply| crate::control::parse_traffic(&reply).ok())
-                    .unwrap_or_default();
+                let counts = launch.traffic().await.unwrap_or_default();
                 if slot.is_live_gen(generation) {
                     slot.0.traffic.store(Arc::new((generation, counts)));
                 }
@@ -445,11 +377,13 @@ impl TailnetSlot {
         }
     }
 
-    pub(crate) fn retire_deferred(&self, revoked: Revoked) -> (Arc<FrozenClaims>, SlotDeferred) {
+    pub(crate) fn retire_deferred(&self) -> (Arc<FrozenClaims>, SlotDeferred) {
         let mut frozen = Arc::default();
         let (_, deferred) = self.transition(|state| {
-            let (claims, outcome) = state.retire(revoked);
-            frozen = claims;
+            let outcome = state.retire();
+            if let SlotPhase::Retired { frozen: held } = &state.phase {
+                frozen = held.clone();
+            }
             outcome
         });
         (frozen, deferred)

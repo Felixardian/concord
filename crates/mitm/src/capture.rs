@@ -7,10 +7,15 @@ use concord_common::intercept::{ConnTag, RuleLabel};
 use concord_common::sync::lock;
 use time::OffsetDateTime;
 
+use crate::capture_body::{decode_body, is_coded};
 use crate::limits::{Limits, PRESSURE_NO_BODIES, Pressure};
 use crate::script::HeaderList;
 
-pub use self::ask::{ContentKind, ExchangeFilter, ExchangeQuery, StatusClass};
+pub use concord_proto::types::{
+    MitmAnswer as AnsweredBy, MitmKind as ContentKind, MitmStatus as StatusClass,
+};
+
+pub use self::ask::{ExchangeFilter, ExchangeQuery};
 
 mod ask;
 mod query;
@@ -18,7 +23,9 @@ mod wire;
 
 pub use query::{App, Facets, QueryAnswer, RateBucket};
 use query::{mime_of, split_url};
-pub use wire::{Action, AnsweredBy, Body, Exchange, ExchangeList, ExchangeSummary, RouteNote};
+pub use wire::{
+    Action, Body, BodyPart, Exchange, ExchangeList, ExchangeSummary, MemoryShort, RouteNote,
+};
 
 const EXCHANGE_OVERHEAD: i64 = std::mem::size_of::<Capture>() as i64;
 
@@ -155,10 +162,19 @@ impl CaptureStore {
         inner.by_id.get(&id).map(|c| c.snapshot())
     }
 
-    pub fn find_body(&self, id: i64, response: bool) -> Option<Body> {
+    /// `left` is the memory work may still take, `None` on a host that sets no limit.
+    pub fn find_body(
+        &self,
+        id: i64,
+        response: bool,
+        part: BodyPart,
+        left: impl Fn() -> Option<u64>,
+    ) -> Result<Option<Body>, MemoryShort> {
         let (data, truncated, encoding, limit) = {
             let inner = lock(&self.inner);
-            let capture = inner.by_id.get(&id)?;
+            let Some(capture) = inner.by_id.get(&id) else {
+                return Ok(None);
+            };
             let record = lock(&capture.record);
             let (body, header) = if response {
                 (
@@ -172,16 +188,13 @@ impl CaptureStore {
                 .and_then(|header| header.get("Content-Encoding"))
                 .map(|values| values.join(", "))
                 .unwrap_or_default();
-            (
-                body.data.clone(),
-                body.truncated,
-                encoding,
-                capture.body_limit,
-            )
+            let (truncated, limit) = (body.truncated, capture.body_limit);
+            if !is_coded(&encoding) {
+                return decode_body(&body.data, truncated, "", limit, part, &left).map(Some);
+            }
+            (body.data.clone(), truncated, encoding, limit)
         };
-        Some(crate::capture_body::decode_body(
-            data, truncated, &encoding, limit,
-        ))
+        decode_body(&data, truncated, &encoding, limit, part, &left).map(Some)
     }
 
     /// Lets go of the bodies kept so far, which read as cut short.
@@ -675,6 +688,12 @@ impl CaptureStore {
     pub(crate) fn tracked_bytes(&self) -> i64 {
         lock(&self.inner).bytes
     }
+
+    /// Runs `during` while no exchange can be filed under a connection.
+    pub(crate) fn stalled<T>(&self, during: impl FnOnce() -> T) -> T {
+        let _held = lock(&self.inner);
+        during()
+    }
 }
 
 #[cfg(test)]
@@ -758,10 +777,16 @@ mod tests {
         cap.keep_response(b"12345");
         cap.keep_response(b"6789ab");
         cap.keep_response(b"x");
-        let body = store.find_body(cap.id().unwrap(), true).unwrap();
+        let body = store
+            .find_body(cap.id().unwrap(), true, BodyPart::WHOLE, || None)
+            .unwrap()
+            .unwrap();
         assert_eq!(body.data, b"12345678");
         assert!(body.truncated);
-        let request = store.find_body(cap.id().unwrap(), false).unwrap();
+        let request = store
+            .find_body(cap.id().unwrap(), false, BodyPart::WHOLE, || None)
+            .unwrap()
+            .unwrap();
         assert!(request.data.is_empty() && !request.truncated);
     }
 
@@ -772,12 +797,16 @@ mod tests {
         cap.keep_request(b"kept");
         assert!(pressure.set(PRESSURE_NO_BODIES));
         store.shed();
-        let body = store.find_body(cap.id().unwrap(), false).unwrap();
+        let body = store
+            .find_body(cap.id().unwrap(), false, BodyPart::WHOLE, || None)
+            .unwrap()
+            .unwrap();
         assert!(body.data.is_empty() && body.truncated);
         cap.keep_request(b"more");
         assert!(
             store
-                .find_body(cap.id().unwrap(), false)
+                .find_body(cap.id().unwrap(), false, BodyPart::WHOLE, || None)
+                .unwrap()
                 .unwrap()
                 .data
                 .is_empty()
@@ -791,7 +820,10 @@ mod tests {
         let cap = begin(&store, "https://a.test/");
         cap.set_request_length(i64::MAX);
         cap.keep_request(&[7u8; 100]);
-        let kept = store.find_body(cap.id().unwrap(), false).unwrap();
+        let kept = store
+            .find_body(cap.id().unwrap(), false, BodyPart::WHOLE, || None)
+            .unwrap()
+            .unwrap();
         assert_eq!(kept.data.len(), 100);
     }
 

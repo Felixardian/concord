@@ -1,16 +1,21 @@
 use std::collections::HashMap;
+use std::collections::hash_map::Entry;
 use std::fmt;
+use std::hash::Hash;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use concord_common::sync::lock;
 use tokio::time::Instant;
 
-use crate::limits::SCRIPT_HEAP_PER_BODY;
 use crate::rules::BodyRewrite;
 use crate::script::ScriptError;
+use crate::undecrypted::Undecrypted;
 
 const TELL_AGAIN: Duration = Duration::from_secs(60);
+
+/// Hosts told of at once; past them the counts start over.
+const MAX_TOLD_HOSTS: usize = 256;
 
 /// The copies of a body alive at once while it is worked on: as it came, decoded, as the work
 /// returned it, and on its way out.
@@ -24,7 +29,6 @@ pub(crate) enum Shortage {
     Memory,
     Pressure,
     Bodies,
-    Sessions,
     Size,
     Encoding,
     Depth,
@@ -47,7 +51,6 @@ impl fmt::Display for Shortage {
             Shortage::Turn => "it got no turn in time",
             Shortage::Time => "it did not finish in time",
             Shortage::Failed => "it failed",
-            Shortage::Sessions => "as many connections as allowed are decrypted already",
         })
     }
 }
@@ -78,57 +81,110 @@ struct Told {
     since: u32,
 }
 
+/// What to add to the line of `key`, `None` while the last one is under [`TELL_AGAIN`] old.
+fn due<K: Eq + Hash>(told: &mut HashMap<K, Told>, key: K) -> Option<String> {
+    let now = Instant::now();
+    told.retain(|_, told| told.since > 0 || now.duration_since(told.at) < TELL_AGAIN);
+    let first = Told { at: now, since: 0 };
+    let since = match told.entry(key) {
+        Entry::Vacant(new) => {
+            new.insert(first);
+            0
+        }
+        Entry::Occupied(mut told) if now.duration_since(told.get().at) < TELL_AGAIN => {
+            let since = &mut told.get_mut().since;
+            *since = since.saturating_add(1);
+            return None;
+        }
+        Entry::Occupied(mut told) => told.insert(first).since,
+    };
+    Some(match since {
+        0 => String::new(),
+        more => format!(" ({more} more since last told)"),
+    })
+}
+
+#[derive(Default)]
+struct ToldAll {
+    work: HashMap<(Shortage, String), Told>,
+    hosts: HashMap<(Undecrypted, String), Told>,
+}
+
+pub struct MemoryLine {
+    pub below: u64,
+    pub armed: u64,
+    pub reached: Box<dyn Fn() + Send + Sync>,
+}
+
 pub(crate) struct Room {
-    below: Option<u64>,
-    told: Mutex<HashMap<(Shortage, String), Told>>,
+    line: Option<MemoryLine>,
+    told: Mutex<ToldAll>,
 }
 
 impl Room {
-    pub(crate) fn new(below: Option<u64>) -> Arc<Room> {
+    pub(crate) fn new(line: Option<MemoryLine>) -> Arc<Room> {
         Arc::new(Room {
-            below,
+            line,
             told: Mutex::default(),
         })
     }
 
     /// Where the host sets no memory limit, a body over a size limit is the user's own setting.
     pub(crate) fn minor(&self, why: Shortage) -> bool {
-        self.below.is_none() && why == Shortage::Size
+        self.line.is_none() && why == Shortage::Size
     }
 
     pub(crate) fn left(&self) -> Option<u64> {
-        let below = self.below?;
-        Some(below.saturating_sub(concord_platform::process_memory_reach()?))
+        let line = self.line.as_ref()?;
+        self.check();
+        Some(
+            line.below
+                .saturating_sub(concord_platform::process_memory_reach()?),
+        )
+    }
+
+    /// The host's watchdog reads the footprint, so this does too.
+    pub(crate) fn check(&self) {
+        if let Some(line) = &self.line
+            && concord_platform::process_memory_footprint().is_some_and(|used| used >= line.armed)
+        {
+            (line.reached)();
+        }
     }
 
     pub(crate) fn tell(&self, why: Shortage, work: &str, host: &str) {
-        let now = Instant::now();
-        let mut told = lock(&self.told);
-        told.retain(|_, told| told.since > 0 || now.duration_since(told.at) < TELL_AGAIN);
-        let since = match told.get_mut(&(why, work.to_owned())) {
-            Some(told) if now.duration_since(told.at) < TELL_AGAIN => {
-                told.since = told.since.saturating_add(1);
-                return;
-            }
-            Some(told) => {
-                told.at = now;
-                std::mem::take(&mut told.since)
-            }
-            None => {
-                let first = Told { at: now, since: 0 };
-                told.insert((why, work.to_owned()), first);
-                0
-            }
-        };
-        drop(told);
-        let more = match since {
-            0 => String::new(),
-            more => format!(" ({more} more since last told)"),
+        let Some(more) = due(&mut lock(&self.told).work, (why, work.to_owned())) else {
+            return;
         };
         if self.minor(why) {
             tracing::info!("[MITM] {work} left {host} as it came: {why}{more}");
         } else {
             tracing::warn!("[MITM] {work} left {host} as it came: {why}{more}");
+        }
+    }
+
+    pub(crate) fn tell_undecrypted(
+        &self,
+        why: Undecrypted,
+        host: &str,
+        error: Option<&dyn fmt::Display>,
+    ) {
+        let more = {
+            let hosts = &mut lock(&self.told).hosts;
+            let key = (why, host.to_owned());
+            if hosts.len() >= MAX_TOLD_HOSTS && !hosts.contains_key(&key) {
+                hosts.clear();
+            }
+            due(hosts, key)
+        };
+        let Some(more) = more else {
+            return;
+        };
+        let error = error.map(|error| format!(": {error}")).unwrap_or_default();
+        if why.is_shortage() {
+            tracing::warn!("[MITM] {host} is not decrypted: {why}{error}{more}");
+        } else {
+            tracing::info!("[MITM] {host} is not decrypted: {why}{error}{more}");
         }
     }
 }
@@ -137,19 +193,13 @@ pub(crate) fn fits(left: Option<u64>, bytes: usize) -> bool {
     left.is_none_or(|left| bytes as u64 <= left)
 }
 
-/// The heap a script over `body` bytes gets of the `slot` it holds. One that works on a body
-/// needs [`SCRIPT_HEAP_PER_BODY`] of it beside the body's copies, and does not run without.
-/// One that has none may only reject or answer, so it runs whatever is `left`.
-pub(crate) fn script_heap(left: Option<u64>, body: usize, slot: u64) -> Option<u64> {
-    let Some(left) = left else {
-        return Some(slot);
+pub(crate) fn script_heap(left: Option<u64>, has_body: bool, slot: u64) -> Option<u64> {
+    let left = match left {
+        None => slot,
+        Some(left) if has_body => left,
+        Some(left) => left.max(SCRIPT_BASE),
     };
-    if body == 0 {
-        return Some(left.max(SCRIPT_BASE).min(slot));
-    }
-    let left = left.checked_sub(body.saturating_mul(BODY_COPIES) as u64)?;
-    let needed = body.saturating_mul(SCRIPT_HEAP_PER_BODY as usize) as u64;
-    (left >= needed.saturating_add(SCRIPT_BASE).min(slot)).then(|| left.min(slot))
+    (left > 0).then(|| left.min(slot))
 }
 
 pub(crate) fn rewrites(rules: &[Arc<BodyRewrite>]) -> String {
@@ -167,13 +217,21 @@ pub(crate) fn rewrites(rules: &[Arc<BodyRewrite>]) -> String {
 mod tests {
     use super::*;
 
+    fn line(below: u64) -> Option<MemoryLine> {
+        Some(MemoryLine {
+            below,
+            armed: below,
+            reached: Box::new(|| {}),
+        })
+    }
+
     #[test]
     fn work_fits_up_to_the_line_and_anywhere_without_one() {
         assert!(fits(Some(12), 12));
         assert!(!fits(Some(12), 13));
         assert!(!fits(Some(0), 1));
         assert!(fits(None, usize::MAX));
-        assert_eq!(Room::new(Some(1)).left(), Some(0));
+        assert_eq!(Room::new(line(1)).left(), Some(0));
         assert_eq!(Room::new(None).left(), None);
     }
 
@@ -199,7 +257,7 @@ mod tests {
     async fn large_bodies_without_a_memory_limit_are_one_info_line_a_minute() {
         let said = crate::testing::Diagnostics::installed();
         let (warnings, guard) = crate::testing::capture_warnings();
-        let bounded = Room::new(Some(1));
+        let bounded = Room::new(line(1));
         bounded.tell(Shortage::Size, "script Video", "a.test");
         drop(guard);
         assert_eq!(lock(&warnings).len(), 1);
@@ -221,15 +279,15 @@ mod tests {
     }
 
     #[test]
-    fn a_script_with_a_body_needs_its_heap_and_one_without_always_runs() {
+    fn a_script_with_a_body_gets_what_is_left_and_one_without_always_runs() {
         const MIB: u64 = 1 << 20;
-        let heap = |left: u64, body| script_heap(Some(left * MIB), body, 12 * MIB);
         let slot = 12 * MIB;
-        assert_eq!(heap(23, 1 << 20), Some(slot));
-        assert_eq!(heap(12, 1 << 20), None);
-        assert_eq!(heap(12, 256 << 10), Some(11 * MIB));
-        assert_eq!(heap(1, 0), Some(SCRIPT_BASE));
-        assert_eq!(heap(23, 0), Some(slot));
-        assert_eq!(script_heap(None, 1 << 30, slot), Some(slot));
+        let heap = |left: u64, has_body| script_heap(Some(left * MIB), has_body, slot);
+        assert_eq!(heap(23, true), Some(slot));
+        assert_eq!(heap(3, true), Some(3 * MIB));
+        assert_eq!(heap(0, true), None);
+        assert_eq!(heap(0, false), Some(SCRIPT_BASE));
+        assert_eq!(heap(23, false), Some(slot));
+        assert_eq!(script_heap(None, true, slot), Some(slot));
     }
 }

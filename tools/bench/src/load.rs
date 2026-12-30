@@ -4,6 +4,7 @@
 use std::collections::{BTreeMap, HashMap};
 use std::future::Future;
 use std::net::SocketAddr;
+use std::ops::Range;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
@@ -242,7 +243,7 @@ impl Windows {
         let server = self.server.map(Window::close);
         let origin = self.origin.map(Window::close);
         let client = self.client.close();
-        let mut peak = probe::peak(&self.sampler.finish());
+        let mut peak = self.sampler.finish();
         if let Some(now) = probe::memory(self.core_pid, false) {
             peak.footprint = peak.footprint.max(now.footprint);
         }
@@ -696,17 +697,17 @@ async fn udp(ctx: &Ctx, size: usize, window: usize, flows: usize) -> Io<Metrics>
     let end = measure_from + ctx.duration;
     let tasks: Vec<_> = opened
         .into_iter()
-        .map(|flow| tokio::spawn(udp_flow(flow, size, window, measure_from, end)))
+        .map(|flow| tokio::spawn(udp_flow(flow, size, window, measure_from..end)))
         .collect();
     tokio::time::sleep_until(measure_from.into()).await;
     let windows = Windows::open(ctx.pids);
-    let started = Instant::now();
+    tokio::time::sleep_until(end.into()).await;
+    let closed = windows.close();
     let mut tallies = Vec::with_capacity(flows);
     for task in tasks {
         tallies.push(task.await.map_err(|e| format!("udp flow: {e}"))??);
     }
-    let elapsed = started.elapsed().as_secs_f64();
-    let closed = windows.close();
+    let elapsed = ctx.duration.as_secs_f64();
     let received: u64 = tallies.iter().map(|t| t.received).sum();
     if received == 0 {
         return Err("no UDP packet came back".into());
@@ -735,14 +736,8 @@ async fn udp(ctx: &Ctx, size: usize, window: usize, flows: usize) -> Io<Metrics>
     Ok(m)
 }
 
-/// Counts only packets sent from `measure_from` on, and stops at `end`.
-async fn udp_flow(
-    flow: Udp,
-    size: usize,
-    window: usize,
-    measure_from: Instant,
-    end: Instant,
-) -> Io<UdpTally> {
+/// Counts the packets whose send ended inside `measured`, and waits for each to come back or be lost.
+async fn udp_flow(flow: Udp, size: usize, window: usize, measured: Range<Instant>) -> Io<UdpTally> {
     let header = flow.header_len();
     let mut packet = vec![0u8; header + size];
     let mut buf = vec![0u8; 65_536];
@@ -750,45 +745,42 @@ async fn udp_flow(
     let mut seq = 0u64;
     let mut tally = UdpTally::default();
     loop {
-        let now = Instant::now();
-        if now >= end {
-            break;
-        }
-        let measuring = now >= measure_from;
-        while inflight.len() < window {
+        while inflight.len() < window && Instant::now() < measured.end {
             seq += 1;
             packet[header..header + 8].copy_from_slice(&seq.to_le_bytes());
             match flow.send(&mut packet).await {
                 Err(err) if interface_queue_full(&err) => break,
                 sent => sent.map_err(io("udp send"))?,
             }
-            inflight.insert(seq, Instant::now());
-            if measuring {
-                tally.sent += 1;
-            }
+            let sent = Instant::now();
+            inflight.insert(seq, sent);
+            tally.sent += u64::from(measured.contains(&sent));
         }
-        match tokio::time::timeout(Duration::from_millis(20), flow.recv(&mut buf)).await {
-            Ok(Ok(payload)) if payload.len() >= 8 => {
-                let id = u64::from_le_bytes(payload[..8].try_into().unwrap_or_default());
-                if let Some(at) = inflight.remove(&id)
-                    && at >= measure_from
-                {
-                    tally.received += 1;
-                    tally.rtts.push(at.elapsed().as_nanos() as u64);
-                }
-            }
-            Ok(Ok(_)) => {}
-            Ok(Err(err)) => return Err(format!("udp recv: {err}")),
-            Err(_) => {}
+        if inflight.is_empty() && Instant::now() >= measured.end {
+            break;
         }
+        let answer = tokio::time::timeout(Duration::from_millis(20), flow.recv(&mut buf)).await;
         let now = Instant::now();
         inflight.retain(|_, at| {
             let keep = now.duration_since(*at) < LOSS_AFTER;
-            if !keep && *at >= measure_from {
+            if !keep && measured.contains(at) {
                 tally.lost += 1;
             }
             keep
         });
+        match answer {
+            Ok(Ok(payload)) if payload.len() >= 8 => {
+                let id = u64::from_le_bytes(payload[..8].try_into().unwrap_or_default());
+                if let Some(at) = inflight.remove(&id)
+                    && measured.contains(&at)
+                {
+                    tally.received += 1;
+                    tally.rtts.push(now.duration_since(at).as_nanos() as u64);
+                }
+            }
+            Ok(Err(err)) => return Err(format!("udp recv: {err}")),
+            Ok(Ok(_)) | Err(_) => {}
+        }
     }
     Ok(tally)
 }
@@ -819,7 +811,48 @@ async fn udp_crr_once(entry: Entry, target: SocketAddr) -> Result<u64, String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{Entry, error_kinds, interface_queue_full, mitm, page_sizes};
+    use super::{
+        Duration, Entry, Instant, Udp, UdpTally, error_kinds, interface_queue_full, mitm,
+        page_sizes, udp_flow,
+    };
+
+    const WINDOW: Duration = Duration::from_millis(100);
+
+    /// One flow of two packets at a time against a peer that answers when `echo` is set.
+    async fn udp_tally(echo: bool, warmup: Duration, window: Duration) -> UdpTally {
+        let peer = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let flow = Udp::open(Entry::Tun, peer.local_addr().unwrap())
+            .await
+            .unwrap();
+        let peer = tokio::spawn(async move {
+            let mut buf = [0u8; 64];
+            while let Ok((n, from)) = peer.recv_from(&mut buf).await {
+                if echo {
+                    peer.send_to(&buf[..n], from).await.unwrap();
+                }
+            }
+        });
+        let start = Instant::now() + warmup;
+        let tally = udp_flow(flow, 16, 2, start..start + window).await.unwrap();
+        peer.abort();
+        tally
+    }
+
+    #[tokio::test]
+    async fn packets_still_out_when_the_window_closes_are_waited_for_and_lost() {
+        let tally = udp_tally(false, Duration::ZERO, WINDOW).await;
+        assert_eq!((tally.sent, tally.received, tally.lost), (2, 0, 2));
+    }
+
+    #[tokio::test]
+    async fn only_packets_sent_inside_the_window_count() {
+        let warmup_only = udp_tally(true, WINDOW, Duration::ZERO).await;
+        assert_eq!((warmup_only.sent, warmup_only.received), (0, 0));
+        let tally = udp_tally(true, WINDOW, WINDOW).await;
+        assert!(tally.received > 0);
+        assert_eq!(tally.sent, tally.received + tally.lost);
+        assert_eq!(tally.rtts.len() as u64, tally.received);
+    }
 
     #[test]
     fn a_full_interface_queue_is_backpressure_only_on_darwin() {

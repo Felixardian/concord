@@ -7,9 +7,7 @@
     "icon": "https://cdn.example.com/icon.png",
     "homepage": "https://example.com/sample",
     "category": "Samples",
-    "system": "iOS",
-    "requirement": null,
-    "argumentsDesc": null
+    "system": "iOS"
   },
   "off": null,
   "arguments": [
@@ -107,15 +105,15 @@
     "58": "BodyRewriteDef { response: true, pattern: \"^https:\\\\/\\\\/api\\\\.a\\\\.test\\\\/v2\\\\/feed\", conditions: HeadConditionsDef { request: None, response: Some(\"^(?=\\\\S+ 200(?: |\\\\r\\\\n))\") }, action: Jq(\"del(.data.promo, .data.items[0].ad)\") }"
   },
   "map-local": {
-    "37": "MapLocalDef { pattern: \"^https:\\\\/\\\\/api\\\\.a\\\\.test\\\\/v1\\\\/video\", conditions: HeadConditionsDef { request: None, response: None }, body: Text, data: \"\", status: 200, header: {\"content-type\": \"video/mp4\"}, content_type: \"video/mp4\", request: false }",
-    "51": "MapLocalDef { pattern: \"^https:\\\\/\\\\/api\\\\.a\\\\.test\\\\/v1\\\\/mock\", conditions: HeadConditionsDef { request: None, response: None }, body: Text, data: \"{}\", status: 200, header: {\"content-type\": \"application/json\"}, content_type: \"application/json\", request: false }",
-    "52": "MapLocalDef { pattern: \"^https:\\\\/\\\\/api\\\\.a\\\\.test\\\\/v1\\\\/mockfile\", conditions: HeadConditionsDef { request: None, response: None }, body: File { base64: false }, data: \"https://cdn.example.com/blank.json\", status: 200, header: {\"content-type\": \"application/json\"}, content_type: \"application/json\", request: false }",
-    "54": "MapLocalDef { pattern: \"(?i:^https:\\\\/\\\\/api\\\\.a\\\\.test\\\\/v2\\\\/promo)\", conditions: HeadConditionsDef { request: None, response: None }, body: Text, data: \"\", status: 404, header: {\"content-type\": \"text/plain; charset=utf-8\"}, content_type: \"text/plain; charset=utf-8\", request: false }",
-    "56": "MapLocalDef { pattern: \"^https:\\\\/\\\\/api\\\\.a\\\\.test\\\\/v2\\\\/splash\\\\?\", conditions: HeadConditionsDef { request: None, response: None }, body: Text, data: \"{\\\"code\\\":0,\\\"data\\\":{\\\"list\\\":[]}}\", status: 200, header: {\"content-type\": \"application/json\"}, content_type: \"application/json\", request: false }",
-    "57": "MapLocalDef { pattern: \"^https://api\\\\.a\\\\.test/v2/status$\", conditions: HeadConditionsDef { request: None, response: None }, body: Base64([0, 0, 0, 0]), data: \"\", status: 200, header: {\"content-type\": \"text/plain; charset=utf-8\"}, content_type: \"text/plain; charset=utf-8\", request: false }"
+    "37": "MapLocalDef { pattern: \"^https:\\\\/\\\\/api\\\\.a\\\\.test\\\\/v1\\\\/video\", conditions: HeadConditionsDef { request: None, response: None }, body: Text, data: \"\", status: 200, header: {}, content_type: \"video/mp4\", request: false }",
+    "51": "MapLocalDef { pattern: \"^https:\\\\/\\\\/api\\\\.a\\\\.test\\\\/v1\\\\/mock\", conditions: HeadConditionsDef { request: None, response: None }, body: Text, data: \"{}\", status: 200, header: {}, content_type: \"application/json\", request: false }",
+    "52": "MapLocalDef { pattern: \"^https:\\\\/\\\\/api\\\\.a\\\\.test\\\\/v1\\\\/mockfile\", conditions: HeadConditionsDef { request: None, response: None }, body: File { base64: false }, data: \"https://cdn.example.com/blank.json\", status: 200, header: {}, content_type: \"application/json\", request: false }",
+    "54": "MapLocalDef { pattern: \"(?i:^https:\\\\/\\\\/api\\\\.a\\\\.test\\\\/v2\\\\/promo)\", conditions: HeadConditionsDef { request: None, response: None }, body: Text, data: \"\", status: 404, header: {}, content_type: \"text/plain; charset=utf-8\", request: false }",
+    "56": "MapLocalDef { pattern: \"^https:\\\\/\\\\/api\\\\.a\\\\.test\\\\/v2\\\\/splash\\\\?\", conditions: HeadConditionsDef { request: None, response: None }, body: Text, data: \"{\\\"code\\\":0,\\\"data\\\":{\\\"list\\\":[]}}\", status: 200, header: {}, content_type: \"application/json\", request: false }",
+    "57": "MapLocalDef { pattern: \"^https://api\\\\.a\\\\.test/v2/status$\", conditions: HeadConditionsDef { request: None, response: None }, body: Base64([0, 0, 0, 0]), data: \"AAAAAA==\", status: 200, header: {}, content_type: \"text/plain; charset=utf-8\", request: false }"
   },
   "request-body-mock": {
-    "53": "MapLocalDef { pattern: \"^https:\\\\/\\\\/api\\\\.a\\\\.test\\\\/v1\\\\/mockreq\", conditions: HeadConditionsDef { request: None, response: None }, body: Text, data: \"ok\", status: 200, header: {\"content-type\": \"text/plain; charset=utf-8\"}, content_type: \"text/plain; charset=utf-8\", request: true }"
+    "53": "MapLocalDef { pattern: \"^https:\\\\/\\\\/api\\\\.a\\\\.test\\\\/v1\\\\/mockreq\", conditions: HeadConditionsDef { request: None, response: None }, body: Text, data: \"ok\", status: 200, header: {}, content_type: \"text/plain; charset=utf-8\", request: true }"
   },
   "script": {
     "62": "ScriptDef { name: \"Sample response\", path: \"https://cdn.example.com/response.js\", kind: HttpResponse, pattern: Some(\"(?i)^https:\\\\/\\\\/api\\\\.a\\\\.test\\\\/v1\\\\/(feed|list)\\\\?\"), conditions: HeadConditionsDef { request: None, response: None }, requires_body: true, body_mode: Text, full_header: false, max_size: 0, cronexp: \"\", event: \"\", timeout: Some(10.0), argument: Some(Object {\"feed_enable\": Bool(true), \"region\": String(\"US\"), \"limit\": String(\"5\")}) }",

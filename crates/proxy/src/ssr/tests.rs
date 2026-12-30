@@ -27,7 +27,9 @@ use super::cipher::SsrCipher;
 use super::obfs::ObfsFactory;
 use super::protocol::{ProtocolFactory, Sha1V4Decoder, Sha1V4Encoder, adler32};
 use super::stream::codec;
+use super::{SsrUdp, stream_udp};
 use crate::ctx::{BuildCtx, BuildError};
+use crate::dgram::Encoder as _;
 use crate::testing::{LoopbackHop, send_round, test_env, test_env_with};
 
 fn pattern(len: usize) -> Vec<u8> {
@@ -129,6 +131,57 @@ async fn echo(env: &DialEnv, outbound: &dyn Outbound, size: usize) {
     read.read_to_end(&mut rest).await.unwrap();
     assert!(rest.is_empty(), "the shutdown must end the read half");
     assert_eq!(got, expected, "{size} bytes");
+}
+
+fn datagrams(protocol: &str) -> SsrUdp {
+    let cipher = SsrCipher::pick("aes-128-ctr", "pw").unwrap();
+    let clock = ctx().clock.clone();
+    let protocol = ProtocolFactory::pick(protocol, cipher.key.clone(), 0, "", clock).unwrap();
+    SsrUdp {
+        cipher,
+        protocol: protocol.packet(),
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_datagram_the_socket_refuses_is_sealed_again_in_place() {
+    for protocol in ["origin", "auth_aes128_md5", "auth_aes128_sha1"] {
+        crate::dgram::assert_sealed_anew_in_place(datagrams(protocol), 16).await;
+    }
+    let chacha = stream_udp(SsrCipher::pick("chacha20", "pw").unwrap());
+    crate::dgram::assert_sealed_anew_in_place(chacha, 8).await;
+}
+
+#[test]
+fn the_largest_datagram_unseals_to_what_it_was() {
+    let largest = pattern(65507);
+    let dst = Address::new("203.0.113.9", 443);
+    for protocol in ["auth_aes128_md5", "auth_aes128_sha1"] {
+        let codec = datagrams(protocol);
+        let mut pkt = PacketBuf::from_slice(&largest);
+        codec.encode(&mut pkt, &dst).unwrap();
+        codec.unframe().unwrap()(&codec, &mut pkt).unwrap();
+        assert!(pkt.as_slice() == largest, "{protocol}");
+    }
+}
+
+#[test]
+fn a_datagram_without_room_for_its_whole_tail_is_refused_uncut() {
+    let payload = pattern(PacketBuf::CAPACITY - PacketBuf::DEFAULT_HEADROOM - 7);
+    let dst = Address::new("203.0.113.9", 443);
+    for protocol in ["auth_aes128_md5", "auth_aes128_sha1"] {
+        let mut pkt = PacketBuf::take();
+        pkt.extend_from_slice(&payload);
+        assert_eq!(pkt.spare_mut().len(), 7);
+        assert!(datagrams(protocol).encode(&mut pkt, &dst).is_err());
+        assert!(pkt.as_slice().ends_with(&payload), "{protocol}");
+    }
+}
+
+#[test]
+fn a_chain_datagram_is_never_sealed_in_place() {
+    assert!(datagrams("auth_chain_a").unframe().is_none());
 }
 
 async fn udp_echo(env: &DialEnv, outbound: &dyn Outbound) {

@@ -1,7 +1,5 @@
-use std::sync::atomic::AtomicU64;
-
 use super::*;
-use crate::test_node::{TestNode, TestState};
+use crate::test_node::{Reply, TestNode, TestState};
 use crate::testing::{AdmissionProbe, Tracked};
 use crate::tunnel::Bridge;
 
@@ -12,7 +10,7 @@ struct Rig {
     tracked: Tracked,
     mesh: Arc<Mesh>,
     bridges: Bridges,
-    logout: Arc<AtomicU64>,
+    logouts: Arc<Mutex<Vec<Reply<()>>>>,
     probe: Arc<AdmissionProbe>,
 }
 
@@ -20,31 +18,27 @@ impl Rig {
     fn new() -> Self {
         let tracked = Tracked::new();
         let bridges = Bridges::default();
-        let logout = Arc::new(AtomicU64::new(0));
-        let (seen, asked) = (bridges.clone(), logout.clone());
-        let starter: NodeStarter = Arc::new(move |start, tasks, _cancel| {
+        let logouts = Arc::new(Mutex::new(Vec::new()));
+        let (seen, asked) = (bridges.clone(), logouts.clone());
+        let starter: NodeStarter = Arc::new(move |start, _, tasks| {
             let (seen, asked) = (seen.clone(), asked.clone());
-            Box::pin(async move {
-                let (launch, bridge) = Launch::spawn_with(start, &tasks, |_bridge| {
-                    let state = Arc::new(TestState::default());
-                    *lock(&state.on_control) = Some(Box::new(move |id, req| {
-                        if req.contains("logout") {
-                            assert!(req.contains("timeout_ms"), "{req}");
-                            asked.store(id, Ordering::SeqCst);
-                        }
-                        true
-                    }));
-                    Ok(ManagedNode::Test(TestNode::new(state)))
-                })?;
-                lock(&seen).push(bridge);
-                Ok(launch)
-            })
+            let launch = Launch::spawn_with(start, &tasks, |_bridge| {
+                let state = Arc::new(TestState::default());
+                *lock(&state.on_ask) = Some(Box::new(move |ask| {
+                    if let Ask::Logout(reply) = ask {
+                        lock(&asked).push(reply);
+                    }
+                }));
+                TestNode::new(state).ready()
+            })?;
+            lock(&seen).push(launch.bridge.clone());
+            Some(launch)
         });
         Rig {
-            mesh: Mesh::with_starter(test_platform(), tracked.tasks.clone(), starter),
+            mesh: Mesh::with_starter(test_platform(), tracked.tasks.clone(), starter, None),
             tracked,
             bridges,
-            logout,
+            logouts,
             probe: Arc::default(),
         }
     }
@@ -85,8 +79,8 @@ impl Rig {
     async fn running(&self, udp: &[u16]) -> Arc<Bridge> {
         self.apply(self.spec("first").await, udp).await;
         let node = self.node(0).await;
-        node.event(Event::Netmap(r#"{"state":"Running","self":{"id":"s"}}"#));
-        node.event(Event::Addrs(r#"{"ipv4":"100.64.0.1"}"#));
+        node.shows(r#"{"state":"Running","self":{"id":"s"}}"#);
+        node.runs_on(&["100.64.0.1"]);
         until(|| self.probe.open() == udp.len()).await;
         node
     }
@@ -96,9 +90,10 @@ impl Rig {
         tokio::spawn(async move { mesh.logout().await })
     }
 
-    async fn logout_id(&self) -> u64 {
-        until(|| self.logout.load(Ordering::SeqCst) != 0).await;
-        self.logout.load(Ordering::SeqCst)
+    /// The reply the node owes for the logout it was asked for.
+    async fn asked(&self) -> Reply<()> {
+        until(|| !lock(&self.logouts).is_empty()).await;
+        lock(&self.logouts).remove(0)
     }
 
     async fn finish(self) {
@@ -137,7 +132,7 @@ async fn a_table_that_comes_with_another_node_never_reaches_the_old_one() {
     rig.apply(rig.spec("second").await, &[123]).await;
     assert_eq!((rig.probe.opened(), rig.probe.open()), (1, 0));
     let new = rig.node(1).await;
-    new.event(Event::Addrs(r#"{"ipv4":"100.64.0.9"}"#));
+    new.runs_on(&["100.64.0.9"]);
     until(|| rig.probe.open() == 1).await;
     assert_eq!(rig.probe.opened(), 2);
     rig.finish().await;
@@ -151,7 +146,7 @@ async fn a_table_that_comes_with_a_restart_in_the_same_slot_never_reaches_the_ol
         .await;
     assert_eq!((rig.probe.opened(), rig.probe.open()), (1, 0));
     let new = rig.node(1).await;
-    new.event(Event::Addrs(r#"{"ipv4":"100.64.0.9"}"#));
+    new.runs_on(&["100.64.0.9"]);
     until(|| rig.probe.open() == 2).await;
     assert_eq!(rig.probe.opened(), 3);
     rig.finish().await;
@@ -163,7 +158,7 @@ async fn a_restart_that_comes_with_no_ports_does_not_inherit_the_old_ones() {
     let _old = rig.running(&[53]).await;
     rig.apply(rig.spec_in("second", "first").await, &[]).await;
     let new = rig.node(1).await;
-    new.event(Event::Addrs(r#"{"ipv4":"100.64.0.9"}"#));
+    new.runs_on(&["100.64.0.9"]);
     tokio::time::sleep(Duration::from_millis(100)).await;
     assert_eq!((rig.probe.opened(), rig.probe.open()), (1, 0));
     rig.apply(rig.spec_in("second", "first").await, &[123])
@@ -177,20 +172,10 @@ async fn a_restart_that_comes_with_no_ports_does_not_inherit_the_old_ones() {
 async fn a_node_told_to_stop_running_loses_its_entries_until_it_sends_addresses_again() {
     let rig = Rig::new();
     let node = rig.running(&[53]).await;
-    node.event(Event::State("Stopped"));
+    node.wanted(Wanted::Idle);
     assert_eq!(rig.probe.open(), 0);
-    node.event(Event::Addrs(r#"{"ipv4":"100.64.0.1"}"#));
+    node.runs_on(&["100.64.0.1"]);
     until(|| rig.probe.open() == 1).await;
-    rig.finish().await;
-}
-
-#[tokio::test]
-async fn other_node_states_keep_the_entries() {
-    let rig = Rig::new();
-    let node = rig.running(&[53]).await;
-    node.event(Event::State("Starting"));
-    node.event(Event::State("Running"));
-    assert_eq!(rig.probe.open(), 1);
     rig.finish().await;
 }
 
@@ -199,7 +184,7 @@ async fn a_logout_revokes_before_the_node_is_asked_and_holds_plans_until_it_answ
     let rig = Rig::new();
     let node = rig.running(&[53]).await;
     let logout = rig.start_logout();
-    let id = rig.logout_id().await;
+    let reply = rig.asked().await;
     assert_eq!(rig.probe.open(), 0);
 
     let spec = rig.spec("first").await;
@@ -209,7 +194,7 @@ async fn a_logout_revokes_before_the_node_is_asked_and_holds_plans_until_it_answ
     let early = tokio::time::timeout(Duration::from_millis(200), waiting.as_mut()).await;
     assert!(early.is_err(), "a plan was admitted during the logout");
 
-    node.control_reply(id, Ok("{}"));
+    reply.send(Ok(())).unwrap();
     logout.await.unwrap().unwrap();
     let plan = waiting.await.unwrap();
     plan.apply();
@@ -220,7 +205,7 @@ async fn a_logout_revokes_before_the_node_is_asked_and_holds_plans_until_it_answ
         "the logged-out stack was opened again"
     );
 
-    node.event(Event::Addrs(r#"{"ipv4":"100.64.0.1"}"#));
+    node.runs_on(&["100.64.0.1"]);
     until(|| rig.probe.open() == 1).await;
     rig.finish().await;
 }
@@ -228,16 +213,16 @@ async fn a_logout_revokes_before_the_node_is_asked_and_holds_plans_until_it_answ
 #[tokio::test]
 async fn a_logout_whose_caller_gave_up_still_holds_plans_until_the_node_answers() {
     let rig = Rig::new();
-    let node = rig.running(&[53]).await;
+    let _node = rig.running(&[53]).await;
     let logout = rig.start_logout();
-    let id = rig.logout_id().await;
+    let reply = rig.asked().await;
     logout.abort();
     let _ = logout.await;
 
     let right = rig.mesh.inner.commit_right.clone();
     tokio::time::sleep(Duration::from_millis(200)).await;
     assert!(right.try_lock().is_err());
-    node.control_reply(id, Ok("{}"));
+    reply.send(Ok(())).unwrap();
     until(|| right.try_lock().is_ok()).await;
     rig.finish().await;
 }
@@ -245,9 +230,9 @@ async fn a_logout_whose_caller_gave_up_still_holds_plans_until_the_node_answers(
 #[tokio::test]
 async fn a_logout_the_node_has_not_answered_holds_plans_past_the_callers_deadline() {
     let rig = Rig::new();
-    let node = rig.running(&[53]).await;
+    let _node = rig.running(&[53]).await;
     let logout = rig.start_logout();
-    let id = rig.logout_id().await;
+    let reply = rig.asked().await;
 
     tokio::time::pause();
     tokio::time::advance(concord_common::mesh::CONTROL_TIMEOUT + Duration::from_secs(1)).await;
@@ -265,7 +250,7 @@ async fn a_logout_the_node_has_not_answered_holds_plans_past_the_callers_deadlin
         "a plan was admitted before the node answered"
     );
 
-    node.control_reply(id, Ok("{}"));
+    reply.send(Ok(())).unwrap();
     let plan = waiting.await.unwrap();
     plan.apply();
     tokio::time::sleep(Duration::from_millis(100)).await;
@@ -278,11 +263,35 @@ async fn a_logout_the_node_has_not_answered_holds_plans_past_the_callers_deadlin
 }
 
 #[tokio::test]
+async fn a_queued_logout_whose_caller_gave_up_never_reaches_the_next_node() {
+    let rig = Rig::new();
+    let _node = rig.running(&[]).await;
+    let first = rig.start_logout();
+    let reply = rig.asked().await;
+    {
+        let mut queued = std::pin::pin!(rig.mesh.logout());
+        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+        assert!(std::future::Future::poll(queued.as_mut(), &mut cx).is_pending());
+    }
+    reply.send(Ok(())).unwrap();
+    first.await.unwrap().unwrap();
+
+    rig.apply(rig.spec("second").await, &[]).await;
+    let next = rig.node(1).await;
+    next.shows(r#"{"state":"Running","self":{"id":"s"}}"#);
+    until(|| rig.mesh.inner.active.load().controllable().is_ok()).await;
+    // Taken only once whatever still waited for it has run.
+    drop(rig.mesh.inner.commit_right.lock().await);
+    assert!(lock(&rig.logouts).is_empty());
+    rig.finish().await;
+}
+
+#[tokio::test]
 async fn a_logout_the_node_never_answers_ends_with_the_node() {
     let rig = Rig::new();
     let _node = rig.running(&[53]).await;
     let logout = rig.start_logout();
-    rig.logout_id().await;
+    let _unanswered = rig.asked().await;
     let right = rig.mesh.inner.commit_right.clone();
     assert!(right.try_lock().is_err());
 
@@ -297,11 +306,12 @@ async fn a_failed_logout_leaves_the_table_empty_until_the_next_apply() {
     let rig = Rig::new();
     let node = rig.running(&[53]).await;
     let logout = rig.start_logout();
-    let id = rig.logout_id().await;
-    node.control_reply(id, Err(io::Error::other("control plane unreachable")));
+    let reply = rig.asked().await;
+    let refused = io::Error::other("control plane unreachable");
+    reply.send(Err(refused)).unwrap();
     logout.await.unwrap().unwrap_err();
 
-    node.event(Event::Addrs(r#"{"ipv4":"100.64.0.1"}"#));
+    node.runs_on(&["100.64.0.1"]);
     tokio::time::sleep(Duration::from_millis(100)).await;
     assert_eq!(rig.probe.open(), 0);
     rig.apply(rig.spec("first").await, &[53]).await;

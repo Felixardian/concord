@@ -8,6 +8,7 @@ use shadowsocks::crypto::v1::{Cipher, openssl_bytes_to_key};
 
 use super::stream::{Decode, Encode, codec};
 use crate::ctx::BuildError;
+use crate::ss::crypto::parse_method;
 
 const KDF_LEN_DUMMY: usize = 16;
 
@@ -106,22 +107,15 @@ impl SsrCipher {
             return Ok(cipher);
         }
         let upper = name.to_ascii_uppercase();
-        let kind = match upper.as_str() {
-            "NONE" | "DUMMY" => {
-                return Ok(SsrCipher {
-                    kind: None,
-                    key: kdf(password.as_bytes(), KDF_LEN_DUMMY),
-                });
-            }
-            "RC4-MD5" => CipherKind::SS_RC4_MD5,
-            "AES-128-CTR" => CipherKind::AES_128_CTR,
-            "AES-192-CTR" => CipherKind::AES_192_CTR,
-            "AES-256-CTR" => CipherKind::AES_256_CTR,
-            "AES-128-CFB" => CipherKind::AES_128_CFB128,
-            "AES-192-CFB" => CipherKind::AES_192_CFB128,
-            "AES-256-CFB" => CipherKind::AES_256_CFB128,
-            "CHACHA20-IETF" => CipherKind::CHACHA20,
-            other if is_aead(other) => {
+        if matches!(upper.as_str(), "NONE" | "DUMMY") {
+            return Ok(SsrCipher {
+                kind: None,
+                key: kdf(password.as_bytes(), KDF_LEN_DUMMY),
+            });
+        }
+        let kind = match parse_method(&name.to_ascii_lowercase()) {
+            Ok(kind) if kind.is_stream() => kind,
+            _ if is_aead(&upper) => {
                 return Err(BuildError::invalid(format!(
                     "{name} is not none or a supported stream cipher in ssr"
                 )));
@@ -195,10 +189,6 @@ impl SsrCipher {
         KeyStream::new(kind, &self.key, &iv)?
             .apply(packet.as_mut_slice(), false)
             .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "bad packet"))
-    }
-
-    pub(crate) fn headroom(&self) -> usize {
-        self.iv_len()
     }
 }
 

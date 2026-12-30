@@ -14,6 +14,7 @@ use std::time::{Duration, Instant};
 
 use concord_common::InboundKind;
 use concord_common::serve::{InboundCx, Peer, ServeFuture};
+use concord_config::congestion::{BbrProfile, Congestion};
 use concord_config::listener::ShadowQuicServer;
 use concord_quic::{
     Brutal, CONN_WINDOW, DatagramHub, ObfsSpec, QuicStream, SERVER_STREAMS, STREAM_WINDOW,
@@ -44,17 +45,16 @@ use crate::shadowquic::wire::{
 };
 use crate::util::parse_bps;
 
-/// `listener/shadowquic/server.go:88-95`: default 30 s idle timeout, 1400 B datagram frame, 32 cwnd.
+/// `listener/shadowquic/server.go:88-95`: default 30 s idle timeout, 1400 B datagram frame.
 const DEFAULT_MAX_IDLE: Duration = Duration::from_millis(30_000);
 const DEFAULT_MAX_DATAGRAM_FRAME: u64 = 1400;
-const DEFAULT_CWND: u32 = 32;
 /// `transport/shadowquic/extension_brutal.go:20`.
 const BRUTAL_NEGOTIATION_TIMEOUT: Duration = Duration::from_secs(10);
 
 pub(super) struct ShadowQuic {
     shared_crypto: Arc<JlsQuicShared>,
     upstream: UpstreamTarget,
-    congestion: String,
+    congestion: Congestion,
     send_bps: u64,
     receive_bps: u64,
     ignore_client_bandwidth: bool,
@@ -64,7 +64,7 @@ pub(super) struct ShadowQuic {
     conn_window: u64,
     mtu_discovery: bool,
     cwnd: u32,
-    bbr_profile: String,
+    bbr_profile: BbrProfile,
 }
 
 impl ShadowQuic {
@@ -105,7 +105,7 @@ impl ShadowQuic {
         Ok(Self {
             shared_crypto,
             upstream,
-            congestion: server.congestion.clone(),
+            congestion: server.congestion,
             send_bps: parse_bps(&server.up),
             receive_bps: parse_bps(&server.down),
             ignore_client_bandwidth: server.ignore_client_bandwidth,
@@ -117,17 +117,13 @@ impl ShadowQuic {
             stream_window: or_default(server.recv_window_conn, STREAM_WINDOW),
             conn_window: or_default(server.recv_window, CONN_WINDOW),
             mtu_discovery: !server.disable_mtu_discovery,
-            cwnd: if server.cwnd == 0 {
-                DEFAULT_CWND
-            } else {
-                server.cwnd
-            },
-            bbr_profile: server.bbr_profile.clone(),
+            cwnd: server.cwnd,
+            bbr_profile: server.bbr_profile,
         })
     }
 
     fn initial_controller(&self) -> Arc<dyn ControllerFactory + Send + Sync> {
-        controller(&self.congestion, &self.bbr_profile, self.cwnd)
+        controller(self.congestion, self.bbr_profile, self.cwnd)
     }
 
     fn build_server_config(
@@ -169,7 +165,7 @@ impl ShadowQuic {
             (true, true, 0) => BrutalNegotiation::Skipped,
             (false, true, _) | (_, _, 0) => {
                 controllers.rebuild(bbr_factory(
-                    bbr_profile(&self.bbr_profile),
+                    bbr_profile(self.bbr_profile),
                     bbr_window(self.cwnd),
                 ));
                 BrutalNegotiation::Bbr

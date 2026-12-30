@@ -1,18 +1,17 @@
 use std::future::Future;
 use std::io;
 use std::net::{IpAddr, SocketAddr};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock, Weak};
 
 use async_trait::async_trait;
 use concord_common::dial::{DnsHop, THROUGH};
 use concord_common::mesh::{MeshClaims, policy_for};
-use concord_common::packet::PacketBuf;
 use concord_common::{
     Address, BoxStream, CoreError, Initiator, PacketSession, SockOpts, SocketFactory, Tasks,
-    recv_packet, send_packet,
+    recv_packet, send_slice,
 };
 use concord_quic::SessionSocket;
-use hickory_proto::op::Message;
 use quinn::{AsyncUdpSocket, Runtime, TokioRuntime};
 use tokio::net::UdpSocket;
 use tokio::task::JoinHandle;
@@ -120,7 +119,8 @@ pub(crate) type BoundListener = Arc<dyn Fn() -> Option<SocketAddr> + Send + Sync
 
 pub(crate) enum Opened<T> {
     Link(T),
-    Reply(Message),
+    /// The upstream is this resolver's own listener, so it is asked directly.
+    Local(Arc<Resolver>),
 }
 
 pub(crate) struct Shared {
@@ -130,7 +130,7 @@ pub(crate) struct Shared {
     pub dialer: Weak<dyn UpstreamTunnel>,
     pub sock_opts: SockOpts,
     pub trust: Arc<concord_tls::TrustStore>,
-    pub ipv6: bool,
+    ipv6: AtomicBool,
     pub tasks: Tasks,
     pub mesh: Option<Arc<dyn MeshClaims>>,
 }
@@ -143,10 +143,18 @@ impl Shared {
             dialer: deps.dialer.clone(),
             sock_opts: deps.sock_opts.clone(),
             trust: deps.trust.clone(),
-            ipv6: deps.ipv6,
+            ipv6: AtomicBool::new(deps.ipv6),
             tasks: deps.tasks.clone(),
             mesh: deps.mesh.clone(),
         }
+    }
+
+    pub(crate) fn ipv6(&self) -> bool {
+        self.ipv6.load(Ordering::Relaxed)
+    }
+
+    pub(crate) fn set_ipv6(&self, enabled: bool) {
+        self.ipv6.store(enabled, Ordering::Relaxed);
     }
 }
 
@@ -178,9 +186,7 @@ impl UdpLink {
         match self {
             UdpLink::Socket(sock) => sock.send(data).await.map(|_| ()),
             UdpLink::Session { session, peer } => {
-                let mut packet = PacketBuf::with_headroom(session.headroom());
-                packet.extend_from_slice(data);
-                send_packet(session.as_ref(), &mut packet, &Address::Socket(*peer)).await
+                send_slice(session.as_ref(), data, &Address::Socket(*peer)).await
             }
         }
     }
@@ -248,13 +254,13 @@ impl Connector {
             return Ok(vec![concord_common::addr::unmap(ip)]);
         }
         if let Some(mesh) = crate::mesh::holder(self.shared.mesh.as_deref(), host).await? {
-            let found = crate::mesh::lookup(mesh, host, true, self.shared.ipv6).await?;
+            let found = crate::mesh::lookup(mesh, host, true, self.shared.ipv6()).await?;
             return Ok(found.v4.into_iter().chain(found.v6).collect());
         }
         let Some(group) = &self.bootstrap else {
             return Err(CoreError::IpNotFound(host.to_string()).into());
         };
-        let ips = group.lookup_ips(host, self.shared.ipv6, cx).await?;
+        let ips = group.lookup_ips(host, self.shared.ipv6(), cx).await?;
         if ips.is_empty() {
             return Err(CoreError::IpNotFound(host.to_string()).into());
         }
@@ -318,7 +324,7 @@ impl Connector {
         }
     }
 
-    async fn local(&self, peer: SocketAddr, req: &Message, cx: Cx) -> Option<io::Result<Message>> {
+    fn local(&self, peer: SocketAddr, cx: Cx) -> Option<io::Result<Arc<Resolver>>> {
         let (bound, resolver) = self.shared.listener.get()?;
         if self.via != Via::Direct {
             return None;
@@ -334,30 +340,26 @@ impl Connector {
         if Instant::now() >= cx.deadline {
             return Some(Err(crate::client::timed_out()));
         }
-        let Some(resolver) = resolver.upgrade() else {
-            return Some(Err(io::ErrorKind::NotConnected.into()));
-        };
-        Some(Box::pin(resolver.serve(req, crate::enhance::Origin::Upstream(cx))).await)
+        Some(
+            resolver
+                .upgrade()
+                .ok_or_else(|| io::ErrorKind::NotConnected.into()),
+        )
     }
 
     pub(crate) async fn tcp(&self, host: &str, port: u16, cx: Cx) -> io::Result<BoxStream> {
         let server = Address::new(host, port);
-        self.tcp_with(&server, cx, std::convert::identity, |_| {
-            std::future::ready(None)
-        })
-        .await
+        self.tcp_with(&server, cx, std::convert::identity, |_| None)
+            .await
     }
 
     pub(crate) async fn plain_tcp(
         &self,
         server: &Address,
         cx: Cx,
-        req: &Message,
     ) -> io::Result<Opened<BoxStream>> {
-        self.tcp_with(server, cx, Opened::Link, |peer| async move {
-            self.local(peer, req, cx)
-                .await
-                .map(|r| r.map(Opened::Reply))
+        self.tcp_with(server, cx, Opened::Link, |peer| {
+            self.local(peer, cx).map(|r| r.map(Opened::Local))
         })
         .await
     }
@@ -380,12 +382,12 @@ impl Connector {
         }
     }
 
-    async fn tcp_with<T, F: Future<Output = Option<io::Result<T>>>>(
+    async fn tcp_with<T>(
         &self,
         server: &Address,
         cx: Cx,
         link: fn(BoxStream) -> T,
-        local: impl Fn(SocketAddr) -> F,
+        local: impl Fn(SocketAddr) -> Option<io::Result<T>>,
     ) -> io::Result<T> {
         let dialer = self.dialer();
         let lookup = self.bootstrap_lookup(cx);
@@ -405,7 +407,7 @@ impl Connector {
                         .map(link)
                 }
                 None => {
-                    if let Some(result) = local(peer).await {
+                    if let Some(result) = local(peer) {
                         return result;
                     }
                     self.shared
@@ -445,12 +447,7 @@ impl Connector {
         Ok((TokioRuntime.wrap_udp_socket(sock.into_std()?)?, peer))
     }
 
-    pub(crate) async fn udp(
-        &self,
-        server: &Address,
-        cx: Cx,
-        req: &Message,
-    ) -> io::Result<Opened<UdpLink>> {
+    pub(crate) async fn udp(&self, server: &Address, cx: Cx) -> io::Result<Opened<UdpLink>> {
         let dialer = self.dialer();
         let peers = self.peers(server, cx).await?;
         let peer = *peers
@@ -461,8 +458,8 @@ impl Connector {
             let session = via_outbound(&name, dialer.bind_udp(&name, &dest)).await?;
             return Ok(Opened::Link(UdpLink::Session { session, peer }));
         }
-        if let Some(result) = self.local(peer, req, cx).await {
-            return result.map(Opened::Reply);
+        if let Some(result) = self.local(peer, cx) {
+            return result.map(Opened::Local);
         }
         let sock = self.shared.sockets.bind_udp(peer.ip(), &self.opts())?;
         // Connected, so a server that is down answers with a refusal at once rather

@@ -168,13 +168,18 @@ struct EchoSink {
 impl FlowSink for EchoSink {
     fn tcp(&self, _flow: FlowKey, _stream: BoxStream) {}
 
-    fn udp(&self, flow: FlowKey, payload: &[u8], reply: &Arc<dyn UdpReply>) {
+    fn udp(
+        &self,
+        flow: FlowKey,
+        payload: concord_common::UdpPayload<'_>,
+        reply: &Arc<dyn UdpReply>,
+    ) {
         self.most_reply_owners
             .0
             .fetch_max(Arc::strong_count(reply), Ordering::Relaxed);
         let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
         let from = concord_common::Address::Socket(flow.dst);
-        let _ = reply.poll_write_back(&mut cx, payload, &from);
+        let _ = reply.poll_write_back(&mut cx, None, payload.as_slice(), &from);
         self.packets.0.fetch_add(1, Ordering::Relaxed);
     }
 }
@@ -186,7 +191,13 @@ impl FlowSink for TcpSink {
         let _ = self.0.send(stream);
     }
 
-    fn udp(&self, _flow: FlowKey, _payload: &[u8], _reply: &Arc<dyn UdpReply>) {}
+    fn udp(
+        &self,
+        _flow: FlowKey,
+        _payload: concord_common::UdpPayload<'_>,
+        _reply: &Arc<dyn UdpReply>,
+    ) {
+    }
 }
 
 async fn pump_udp(net: &FakeNet, datagram: &[u8], out: &mut [u8], count: usize) {

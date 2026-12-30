@@ -2,11 +2,14 @@ use std::future::{pending, ready};
 use std::time::Duration;
 
 use super::owner::first_answer;
-use super::tests::{A, B, C, at, base, cands, left, names, pair, penalty, pick, state, timeout};
+use super::tests::{
+    A, B, C, at, base, cands, dial_failed, left, names, pair, penalty, pick, state, timeout,
+};
 use super::*;
 
 fn site_timeout(state: &SmartState, now: Stamp, node: &str, site: &str) -> Actions {
-    state.dial_failed(
+    dial_failed(
+        state,
         now,
         node,
         Some(site),
@@ -75,7 +78,7 @@ fn an_arbitration_from_before_a_network_change_settles_nothing() {
     let old = timeout(&state, t0, "a", false)
         .arbitrate
         .expect("an arbitration starts");
-    state.reset_network();
+    state.reset_network(false);
     pick(&state, t0, None, &cands(&names, &[10, 20]));
     let new = timeout(&state, t0, "a", false)
         .arbitrate
@@ -221,7 +224,7 @@ fn the_live_members_left_are_the_redial_order_before_the_ejected() {
         timeout(&state, t0, "c", true);
     }
     let tried = [names[A].clone()];
-    let order = state.retry_order(t0, &all.view(), &tried);
+    let order = state.retry_order(t0, None, &all.view(), &tried);
     let mut live = state.live_untried(t0, all.names(), &tried, |_| false);
     for end in 0..names.len() {
         let prefix = state.live_untried(t0, all.names(), &tried, |index| index == end);

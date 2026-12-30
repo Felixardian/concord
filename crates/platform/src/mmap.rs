@@ -1,6 +1,5 @@
 use std::io;
 use std::ops::Deref;
-use std::path::Path;
 #[cfg(unix)]
 use std::ptr::NonNull;
 
@@ -30,16 +29,7 @@ unsafe impl Send for MappedFile {}
 unsafe impl Sync for MappedFile {}
 
 impl MappedFile {
-    pub fn open(path: &Path) -> io::Result<MappedFile> {
-        MappedFile::from_file(&std::fs::File::open(path)?)
-    }
-
-    /// [`MappedFile::open`] for a file already open, which is left at its start.
-    pub fn from_file(file: &std::fs::File) -> io::Result<MappedFile> {
-        Self::from_file_bounded(file, u64::MAX)
-    }
-
-    /// As [`from_file`](Self::from_file), refusing files larger than `limit` bytes.
+    /// Refuses a file larger than `limit` bytes, and leaves it at its start.
     pub fn from_file_bounded(file: &std::fs::File, limit: u64) -> io::Result<MappedFile> {
         use std::io::Seek as _;
 
@@ -67,11 +57,6 @@ impl MappedFile {
             _ => false,
         }
     }
-}
-
-/// [`MappedFile::open`] as the type a byte-source consumer stores.
-pub fn open_read_only(path: &Path) -> io::Result<Box<dyn AsRef<[u8]> + Send + Sync>> {
-    MappedFile::open(path).map(|file| Box::new(file) as Box<dyn AsRef<[u8]> + Send + Sync>)
 }
 
 #[cfg(unix)]
@@ -132,6 +117,11 @@ impl Drop for MappedFile {
 mod tests {
     use super::*;
 
+    fn open(path: &std::path::Path) -> MappedFile {
+        let file = std::fs::File::open(path).unwrap();
+        MappedFile::from_file_bounded(&file, u64::MAX).unwrap()
+    }
+
     fn file(dir: &tempfile::TempDir, name: &str, bytes: &[u8]) -> std::path::PathBuf {
         let path = dir.path().join(name);
         std::fs::write(&path, bytes).unwrap();
@@ -142,7 +132,7 @@ mod tests {
     fn open_reads_the_file() {
         let dir = tempfile::tempdir().unwrap();
         let path = file(&dir, "db", b"0123456789");
-        let map = MappedFile::open(&path).unwrap();
+        let map = open(&path);
         assert_eq!(&*map, b"0123456789");
         assert_eq!(
             map.is_mapped(),
@@ -155,14 +145,8 @@ mod tests {
     fn an_empty_file_is_an_empty_slice() {
         let dir = tempfile::tempdir().unwrap();
         let path = file(&dir, "db", b"");
-        let map = MappedFile::open(&path).unwrap();
+        let map = open(&path);
         assert!(map.is_empty());
-    }
-
-    #[test]
-    fn a_missing_file_is_an_error() {
-        let dir = tempfile::tempdir().unwrap();
-        assert!(MappedFile::open(&dir.path().join("none")).is_err());
     }
 
     #[test]
@@ -183,10 +167,10 @@ mod tests {
     fn a_rename_over_the_file_leaves_the_open_mapping_on_the_old_contents() {
         let dir = tempfile::tempdir().unwrap();
         let path = file(&dir, "db", b"old contents");
-        let old = MappedFile::open(&path).unwrap();
+        let old = open(&path);
         let staged = file(&dir, "db.tmp", b"new contents, longer");
         std::fs::rename(&staged, &path).unwrap();
-        let new = MappedFile::open(&path).unwrap();
+        let new = open(&path);
         assert_eq!(&*old, b"old contents");
         assert_eq!(&*new, b"new contents, longer");
         assert!(old.is_mapped() && new.is_mapped());

@@ -41,17 +41,6 @@ async fn elevated_uninit_embedded_control_fails_closed_while_standalone_reads_ou
             .is_empty(),
         "uninitialized elevated embedded Control must reject config.validate"
     );
-    assert!(
-        embedded
-            .config_decrypt(ConfigDecryptParams {
-                profile: pref.clone(),
-                key: String::new(),
-                output: Output::Inline { inline: true },
-            })
-            .await
-            .is_err(),
-        "uninitialized elevated embedded Control must reject config.decrypt"
-    );
     embedded.shutdown().await;
 
     // On Windows SYSTEM/Admin (where process_is_elevated() is true even with default options),
@@ -66,14 +55,14 @@ async fn elevated_uninit_embedded_control_fails_closed_while_standalone_reads_ou
         });
         let win_embedded = Control::new(engine, bus, ControlOptions::default());
         assert!(
-            win_embedded
-                .config_decrypt(ConfigDecryptParams {
+            !win_embedded
+                .config_validate(ConfigValidateParams {
                     profile: pref.clone(),
-                    key: String::new(),
-                    output: Output::Inline { inline: true },
                 })
                 .await
-                .is_err(),
+                .unwrap()
+                .issues
+                .is_empty(),
             "elevated Windows process must fail closed before core.init even with default options"
         );
         win_embedded.shutdown().await;
@@ -205,6 +194,25 @@ async fn elevated_windows_standalone_init_uses_unprivileged_home_while_embedded_
     embedded.shutdown().await;
 }
 
+/// `10.0.0.0/8`, in a zstd frame of one raw block.
+#[cfg(unix)]
+fn one_range_mrs() -> Vec<u8> {
+    let mut body = b"MRS\x01\x01".to_vec();
+    body.extend(1i64.to_be_bytes());
+    body.extend(0i64.to_be_bytes());
+    body.push(1);
+    body.extend(1i64.to_be_bytes());
+    for address in ["::ffff:10.0.0.0", "::ffff:10.255.255.255"] {
+        body.extend(address.parse::<std::net::Ipv6Addr>().unwrap().octets());
+    }
+    let size = u8::try_from(body.len()).unwrap();
+    let block = (u32::from(size) << 3 | 1).to_le_bytes();
+    let mut frame = vec![0x28, 0xb5, 0x2f, 0xfd, 0x20, size];
+    frame.extend(&block[..3]);
+    frame.extend(body);
+    frame
+}
+
 #[cfg(unix)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn elevated_control_rpcs_reject_outside_home_hard_links_and_symlink_parents() {
@@ -243,31 +251,7 @@ async fn elevated_control_rpcs_reject_outside_home_hard_links_and_symlink_parent
     symlink(outside.path(), dir.path().join("linkdir")).unwrap();
     let link_yaml = dir.path().join("linkdir/ext.yaml");
 
-    // Valid subscription files (.sub) for convert_subscription positive + 3 negative controls.
-    let sub_text = "socks5://1.2.3.4:1080#s1\n";
-    let ok_sub = dir.path().join("ok.sub");
-    let orig_sub = dir.path().join("orig.sub");
-    let hard_sub = dir.path().join("hard.sub");
-    let ext_sub = outside.path().join("ext.sub");
-    std::fs::write(&ok_sub, sub_text).unwrap();
-    std::fs::write(&orig_sub, sub_text).unwrap();
-    std::fs::hard_link(&orig_sub, &hard_sub).unwrap();
-    std::fs::write(&ext_sub, sub_text).unwrap();
-    let link_sub = dir.path().join("linkdir/ext.sub");
-
-    // Valid compiled .mrs file for rule_set_dump positive + 3 negative controls.
-    let rules_dir = dir.path().join("providers/rules");
-    std::fs::create_dir_all(&rules_dir).unwrap();
-    std::fs::write(rules_dir.join("ok.yaml"), "payload:\n  - example.com\n").unwrap();
-    control
-        .rule_set_compile(RuleSetCompileParams {
-            name: "ok.yaml".into(),
-            url: None,
-            refuse_empty: false,
-        })
-        .await
-        .unwrap();
-    let mrs_bytes = std::fs::read(rules_dir.join("ok.yaml.mrs")).unwrap();
+    let mrs_bytes = one_range_mrs();
     let ok_mrs = dir.path().join("ok.mrs");
     let orig_mrs = dir.path().join("orig.mrs");
     let hard_mrs = dir.path().join("hard.mrs");
@@ -294,35 +278,6 @@ async fn elevated_control_rpcs_reject_outside_home_hard_links_and_symlink_parent
     );
     assert!(
         control
-            .config_decrypt(ConfigDecryptParams {
-                profile: pref(&ok_yaml),
-                key: String::new(),
-                output: Output::Inline { inline: true },
-            })
-            .await
-            .is_ok()
-    );
-    assert!(
-        control
-            .profile_inspect(ProfileParams {
-                profile: pref(&ok_yaml)
-            })
-            .await
-            .is_ok()
-    );
-    assert_eq!(
-        control
-            .convert_subscription(ConvertSubscriptionParams {
-                profile: pref(&ok_sub)
-            })
-            .await
-            .unwrap()
-            .proxies
-            .len(),
-        1
-    );
-    assert!(
-        control
             .rule_set_dump(RuleSetDumpParams {
                 profile: pref(&ok_mrs),
                 output: Output::Inline { inline: true },
@@ -331,7 +286,7 @@ async fn elevated_control_rpcs_reject_outside_home_hard_links_and_symlink_parent
             .unwrap()
             .text
             .unwrap()
-            .contains("example.com")
+            .contains("10.0.0.0/8")
     );
 
     // External path, hard link, and symlink parent are rejected across all read RPCs.
@@ -345,36 +300,6 @@ async fn elevated_control_rpcs_reject_outside_home_hard_links_and_symlink_parent
             !issues.is_empty(),
             "config.validate must reject {}",
             bad.display()
-        );
-        assert!(
-            control
-                .config_decrypt(ConfigDecryptParams {
-                    profile: pref(bad),
-                    key: String::new(),
-                    output: Output::Inline { inline: true },
-                })
-                .await
-                .is_err(),
-            "config.decrypt must reject {}",
-            bad.display()
-        );
-        assert!(
-            control
-                .profile_inspect(ProfileParams { profile: pref(bad) })
-                .await
-                .is_err()
-        );
-    }
-    for bad_sub in [&ext_sub, &hard_sub, &link_sub] {
-        assert!(
-            control
-                .convert_subscription(ConvertSubscriptionParams {
-                    profile: pref(bad_sub)
-                })
-                .await
-                .is_err(),
-            "convert.subscription must reject {}",
-            bad_sub.display()
         );
     }
     for bad_mrs in [&ext_mrs, &hard_mrs, &link_mrs] {

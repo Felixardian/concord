@@ -1,7 +1,12 @@
+#[cfg(target_os = "macos")]
 use std::mem::offset_of;
+use std::net::Ipv4Addr;
 
 use super::ifaces;
-use super::select::{Candidate, pick};
+use super::select::Candidate;
+#[cfg(target_os = "macos")]
+use super::select::pick;
+#[cfg(target_os = "macos")]
 use crate::InterfaceInfo;
 
 const RTF_UP: i32 = 0x1;
@@ -11,6 +16,19 @@ const RTF_BLACKHOLE: i32 = 0x1000;
 const RTF_IFSCOPE: i32 = 0x100_0000;
 const AF_INET: u8 = 2;
 const AF_INET6: u8 = 30;
+const HEADER: usize = 92;
+const INDEX_AT: usize = 4;
+const FLAGS_AT: usize = 8;
+const ADDRS_AT: usize = 12;
+
+/// `libc` has the header for macOS alone; iOS has the same.
+#[cfg(target_os = "macos")]
+const _: () = {
+    assert!(HEADER == size_of::<libc::rt_msghdr>());
+    assert!(INDEX_AT == offset_of!(libc::rt_msghdr, rtm_index));
+    assert!(FLAGS_AT == offset_of!(libc::rt_msghdr, rtm_flags));
+    assert!(ADDRS_AT == offset_of!(libc::rt_msghdr, rtm_addrs));
+};
 
 fn read<const N: usize>(buf: &[u8], at: usize) -> Option<[u8; N]> {
     buf.get(at..at.checked_add(N)?)?.try_into().ok()
@@ -39,19 +57,25 @@ fn is_default_destination(sockaddr: &[u8]) -> bool {
         && sockaddr.iter().skip(4).all(|byte| *byte == 0)
 }
 
-pub fn parse_dump(buf: &[u8]) -> Vec<(u32, i32)> {
-    let header = std::mem::size_of::<libc::rt_msghdr>();
+#[derive(Debug, PartialEq, Eq)]
+pub struct Route {
+    index: u32,
+    flags: i32,
+    gateway: Option<Ipv4Addr>,
+}
+
+pub fn parse_dump(buf: &[u8]) -> Vec<Route> {
     let mut routes = Vec::new();
     let mut at = 0;
     while let Some(length) = read::<2>(buf, at).map(u16::from_ne_bytes) {
         let length = usize::from(length);
-        let Some(message) = buf.get(at..at + length).filter(|_| length >= header) else {
+        let Some(message) = buf.get(at..at + length).filter(|_| length >= HEADER) else {
             break;
         };
         at += length;
-        let index = read::<2>(message, offset_of!(libc::rt_msghdr, rtm_index));
-        let flags = read::<4>(message, offset_of!(libc::rt_msghdr, rtm_flags));
-        let addrs = read::<4>(message, offset_of!(libc::rt_msghdr, rtm_addrs));
+        let index = read::<2>(message, INDEX_AT);
+        let flags = read::<4>(message, FLAGS_AT);
+        let addrs = read::<4>(message, ADDRS_AT);
         let (Some(index), Some(flags), Some(addrs)) = (index, flags, addrs) else {
             continue;
         };
@@ -59,10 +83,15 @@ pub fn parse_dump(buf: &[u8]) -> Vec<(u32, i32)> {
         if flags & RTF_UP == 0 || flags & (RTF_HOST | RTF_REJECT | RTF_BLACKHOLE) != 0 {
             continue;
         }
-        let [destination, _, netmask] = sockaddr_slots(message, header, addrs);
+        let [destination, gateway, netmask] = sockaddr_slots(message, HEADER, addrs);
         let mask_is_zero = netmask.is_none_or(|mask| mask.iter().skip(4).all(|byte| *byte == 0));
         if destination.is_some_and(is_default_destination) && mask_is_zero {
-            routes.push((u32::from(u16::from_ne_bytes(index)), flags));
+            let gateway = gateway.filter(|gateway| gateway.get(1) == Some(&AF_INET));
+            routes.push(Route {
+                index: u32::from(u16::from_ne_bytes(index)),
+                flags,
+                gateway: gateway.and_then(|gateway| Some(read::<4>(gateway, 4)?.into())),
+            });
         }
     }
     routes
@@ -110,18 +139,23 @@ fn dump_routes() -> Option<Vec<u8>> {
     None
 }
 
-pub fn default_interface(excluded: &[String]) -> Option<InterfaceInfo> {
-    let candidates: Vec<Candidate> = parse_dump(&dump_routes()?)
+pub fn candidates() -> Vec<Candidate> {
+    parse_dump(&dump_routes().unwrap_or_default())
         .into_iter()
-        .filter_map(|(index, flags)| {
+        .filter_map(|route| {
             Some(Candidate {
-                name: ifaces::name_of(index)?,
+                name: ifaces::name_of(route.index)?,
+                gateway: route.gateway,
                 metric: 0,
-                scoped: flags & RTF_IFSCOPE != 0,
+                scoped: route.flags & RTF_IFSCOPE != 0,
             })
         })
-        .collect();
-    ifaces::by_name(&pick(&candidates, excluded)?.name)
+        .collect()
+}
+
+#[cfg(target_os = "macos")]
+pub fn default_interface(excluded: &[String]) -> Option<InterfaceInfo> {
+    ifaces::by_name(&pick(&candidates(), excluded)?.name)
 }
 
 #[cfg(test)]
@@ -141,26 +175,13 @@ mod tests {
     }
 
     fn message(index: u16, flags: i32, addrs: &[Vec<u8>], bits: i32) -> Vec<u8> {
-        let header = std::mem::size_of::<libc::rt_msghdr>();
-        let mut bytes = vec![0u8; header];
+        let mut bytes = vec![0u8; HEADER];
         let put = |bytes: &mut Vec<u8>, at: usize, value: &[u8]| {
             bytes[at..at + value.len()].copy_from_slice(value)
         };
-        put(
-            &mut bytes,
-            offset_of!(libc::rt_msghdr, rtm_index),
-            &index.to_ne_bytes(),
-        );
-        put(
-            &mut bytes,
-            offset_of!(libc::rt_msghdr, rtm_flags),
-            &flags.to_ne_bytes(),
-        );
-        put(
-            &mut bytes,
-            offset_of!(libc::rt_msghdr, rtm_addrs),
-            &bits.to_ne_bytes(),
-        );
+        put(&mut bytes, INDEX_AT, &index.to_ne_bytes());
+        put(&mut bytes, FLAGS_AT, &flags.to_ne_bytes());
+        put(&mut bytes, ADDRS_AT, &bits.to_ne_bytes());
         for addr in addrs {
             bytes.extend_from_slice(addr);
             bytes.resize(bytes.len().next_multiple_of(4), 0);
@@ -198,9 +219,14 @@ mod tests {
         ));
         dump.extend(message(10, RTF_UP | RTF_REJECT, &[default, gateway], 0b011));
 
+        let route = |index, flags| Route {
+            index,
+            flags,
+            gateway: Some([192, 168, 1, 1].into()),
+        };
         assert_eq!(
             parse_dump(&dump),
-            vec![(7, RTF_UP | 2), (9, RTF_UP | RTF_IFSCOPE | 2)]
+            [route(7, RTF_UP | 2), route(9, RTF_UP | RTF_IFSCOPE | 2)]
         );
     }
 
@@ -211,6 +237,7 @@ mod tests {
         assert_eq!(parse_dump(&[]), vec![]);
     }
 
+    #[cfg(target_os = "macos")]
     #[test]
     fn the_live_routing_table_parses() {
         let table = dump_routes().unwrap();

@@ -11,7 +11,7 @@ use futures_util::future::{BoxFuture, join_all};
 use super::ctx::{Ctx, ProbeError};
 use super::fetch::{ProbeRequest, ProbeResult, Until, acquire};
 use super::rules::{self, Patterns};
-use super::{BROWSER_USER_AGENT, DEFAULT_PROBE_TIMEOUT, Prober, timeout_from_millis};
+use super::{BROWSER_USER_AGENT, Prober, timeout_or_default};
 
 /// A sweep runs a few checks at a time so it cannot take every probe slot. It
 /// therefore runs in waves, and a rule like Disney+ spends several requests in
@@ -39,7 +39,6 @@ pub const COMING_SOON: &str = "coming-soon";
 pub const TIMEOUT: &str = "timeout";
 pub const FAILED: &str = "failed";
 
-/// A blank status means a rule has yet to judge the answer.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct ServiceItem {
     pub name: String,
@@ -200,13 +199,13 @@ impl Prober {
         &self,
         proxy: &str,
         names: &[String],
-        timeout_ms: i64,
+        timeout: Option<Duration>,
     ) -> Vec<ServiceItem> {
         let wanted = self.services.selected(names);
         if wanted.is_empty() {
             return Vec::new();
         }
-        let timeout = timeout_from_millis(timeout_ms, DEFAULT_PROBE_TIMEOUT);
+        let timeout = timeout_or_default(timeout);
         let sweep = Ctx::new(timeout.checked_mul(SWEEP_BUDGET_FACTOR).unwrap_or(timeout));
 
         let (contexts, _claimed) = self.claim_services(&sweep, &wanted);
@@ -309,9 +308,10 @@ fn status_of(error: ProbeError) -> &'static str {
     }
 }
 
+/// What the request itself shows: `failed` for an answer until a rule reads more in it.
 pub fn item_from(result: &ProbeResult) -> ServiceItem {
     ServiceItem {
-        status: result.error.map_or("", status_of),
+        status: result.error.map_or(FAILED, status_of),
         delay: result.delay,
         chains: result.chains.clone(),
         ..ServiceItem::default()
@@ -327,8 +327,8 @@ pub fn status_from_code(code: u16) -> &'static str {
 }
 
 /// The result a rule goes on to judge, when the request got an answer.
-pub fn answered<'r>(item: &ServiceItem, result: &'r ProbeResult) -> Option<&'r ProbeResult> {
-    item.status.is_empty().then_some(result)
+pub fn answered(result: &ProbeResult) -> Option<&ProbeResult> {
+    result.error.is_none().then_some(result)
 }
 
 pub fn trace_value(body: &str, key: &str) -> String {

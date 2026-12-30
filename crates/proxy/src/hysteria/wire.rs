@@ -186,50 +186,6 @@ pub(super) fn parse_udp(datagram: &[u8]) -> io::Result<UdpMessage<'_>> {
     })
 }
 
-/// Puts the pieces of one datagram back together. Like the reference
-/// client it follows one fragmented datagram at a time per connection.
-#[derive(Default)]
-pub(super) struct Defrag {
-    message: u16,
-    pieces: Vec<Option<Vec<u8>>>,
-    count: usize,
-}
-
-impl Defrag {
-    /// The whole payload once `message` is complete; a datagram that was never
-    /// split comes back as it is.
-    pub(super) fn feed(&mut self, message: &UdpMessage<'_>) -> Option<Vec<u8>> {
-        if message.fragments <= 1 {
-            return Some(message.data.to_vec());
-        }
-        if message.fragment >= message.fragments {
-            return None;
-        }
-        let index = usize::from(message.fragment);
-        if message.message != self.message || self.pieces.len() != usize::from(message.fragments) {
-            self.message = message.message;
-            self.pieces = vec![None; usize::from(message.fragments)];
-            self.count = 0;
-        }
-        let slot = self.pieces.get_mut(index)?;
-        if slot.is_some() {
-            return None;
-        }
-        *slot = Some(message.data.to_vec());
-        self.count += 1;
-        if self.count < self.pieces.len() {
-            return None;
-        }
-        let whole = std::mem::take(&mut self.pieces)
-            .into_iter()
-            .flatten()
-            .flatten()
-            .collect();
-        self.count = 0;
-        Some(whole)
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -316,43 +272,5 @@ mod tests {
         assert!(parse_udp(&wire).is_err());
         assert!(parse_udp(&wire[..5]).is_err());
         assert!(parse_udp(&[]).is_err());
-    }
-
-    #[test]
-    fn fragments_join_in_any_order() {
-        let mut defrag = Defrag::default();
-        let pieces: [&[u8]; 3] = [b"aa", b"bb", b"c"];
-        let wires: Vec<Vec<u8>> = pieces
-            .iter()
-            .enumerate()
-            .map(|(i, piece)| datagram(&header("h", 9, i as u8, 3, piece.len()), piece))
-            .collect();
-        let mut whole = None;
-        for index in [2, 0, 1] {
-            let message = parse_udp(&wires[index]).unwrap();
-            whole = defrag.feed(&message);
-            if index != 1 {
-                assert!(whole.is_none());
-            }
-        }
-        assert_eq!(whole.unwrap(), b"aabbc");
-    }
-
-    #[test]
-    fn a_new_message_id_drops_the_unfinished_one() {
-        let mut defrag = Defrag::default();
-        let first = datagram(&header("h", 1, 0, 2, 1), b"x");
-        assert!(defrag.feed(&parse_udp(&first).unwrap()).is_none());
-        let other = datagram(&header("h", 2, 1, 2, 1), b"y");
-        assert!(defrag.feed(&parse_udp(&other).unwrap()).is_none());
-        let rest = datagram(&header("h", 2, 0, 2, 1), b"z");
-        assert_eq!(defrag.feed(&parse_udp(&rest).unwrap()).unwrap(), b"zy");
-    }
-
-    #[test]
-    fn a_fragment_past_the_count_is_ignored() {
-        let mut defrag = Defrag::default();
-        let wire = datagram(&header("h", 1, 5, 2, 1), b"x");
-        assert!(defrag.feed(&parse_udp(&wire).unwrap()).is_none());
     }
 }

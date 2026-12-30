@@ -4,20 +4,24 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use bytes::Bytes;
+use concord_common::linger::DRAIN_TIMEOUT;
+use concord_common::resets::Ticket;
+use concord_common::stream_buffer::ReadRoom;
 use concord_common::sync::lock;
-use concord_common::{BoxRead, BoxStream, BoxWrite, Tasks};
+use concord_common::{BoxRead, BoxStream, Tasks};
 use futures_util::future::BoxFuture;
 use futures_util::task::AtomicWaker;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::AsyncReadExt;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot};
 use tokio::task::JoinHandle;
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
 mod stream;
+mod writer;
 
-use self::stream::YamuxStream;
+use self::stream::{YamuxStream, return_credit};
+use self::writer::{Outbound, Queued, write_frames};
 use super::MuxSession;
 use super::inbox::Inbox;
 use crate::h2io::{StreamGuard, reserve_stream};
@@ -49,49 +53,20 @@ const WRITER_SLOTS: (usize, usize) = (QUEUE, MAX_INCOMING_STREAMS);
 const GO_AWAY_NORMAL: u32 = 0;
 const GO_AWAY_PROTOCOL_ERROR: u32 = 1;
 /// sing-mux's `StreamOpenTimeout`, its `TCPTimeout` (`session.go:148`, `protocol.go:30`).
-const STREAM_TIMEOUT: Duration = super::DEFAULT_TCP_TIMEOUT;
+const STREAM_TIMEOUT: Duration = super::TCP_TIMEOUT;
 
-fn header(kind: u8, flags: u16, sid: u32, length: u32) -> Vec<u8> {
+const HEADER: usize = 12;
+
+fn header(kind: u8, flags: u16, sid: u32, length: u32) -> [u8; HEADER] {
     let [f0, f1] = flags.to_be_bytes();
     let [s0, s1, s2, s3] = sid.to_be_bytes();
     let [l0, l1, l2, l3] = length.to_be_bytes();
-    vec![0, kind, f0, f1, s0, s1, s2, s3, l0, l1, l2, l3]
+    [0, kind, f0, f1, s0, s1, s2, s3, l0, l1, l2, l3]
 }
 
-fn opening_frame(flag: u16, sid: u32) -> Vec<u8> {
+fn opening_frame(flag: u16, sid: u32) -> [u8; HEADER] {
     let delta = RECV_WINDOW - PEER_ASSUMED_WINDOW;
     header(TYPE_WINDOW_UPDATE, flag, sid, delta)
-}
-
-/// What the session writer takes from its queue, in order.
-enum Outbound {
-    Frame(Vec<u8>),
-    /// Answered once every frame queued ahead of it is written and flushed.
-    Flushed(oneshot::Sender<()>),
-}
-
-impl From<Vec<u8>> for Outbound {
-    fn from(frame: Vec<u8>) -> Self {
-        Outbound::Frame(frame)
-    }
-}
-
-type Queued = (Outbound, OwnedSemaphorePermit);
-
-async fn write_frames(mut io: BoxWrite, mut rx: mpsc::Receiver<Queued>) -> io::Result<()> {
-    while let Some((next, place)) = rx.recv().await {
-        drop(place);
-        let frame = match next {
-            Outbound::Frame(frame) => frame,
-            Outbound::Flushed(done) => {
-                let _ = done.send(());
-                continue;
-            }
-        };
-        io.write_all(&frame).await?;
-        io.flush().await?;
-    }
-    Ok(())
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -182,6 +157,7 @@ struct Core {
     tx: mpsc::Sender<Queued>,
     room: Arc<Semaphore>,
     controls: Arc<Semaphore>,
+    reads: ReadRoom,
     /// Ends the session's tasks, and with them the connection.
     stop: CancellationToken,
     /// The peer has said it takes no more streams; those open carry on.
@@ -209,9 +185,7 @@ impl Core {
         self.stop.cancel();
         lock(&self.accept).take();
         for entry in streams.values() {
-            entry
-                .inbox
-                .fail(io::ErrorKind::BrokenPipe, "yamux session closed");
+            entry.inbox.abandon("yamux session closed");
             let mut flow = lock(&entry.flow);
             if !matches!(flow.end, End::Gone(_)) {
                 flow.end = End::Gone(io::ErrorKind::ConnectionReset);
@@ -314,12 +288,21 @@ enum Role {
 pub(super) struct YamuxSession {
     reserved: Arc<AtomicUsize>,
     core: Arc<Core>,
+    /// With one, a dropped session writes out what it queued unless a reset ends the ticket.
+    resets: Option<Ticket>,
     tasks: Vec<JoinHandle<()>>,
 }
 
 impl YamuxSession {
-    pub fn client(io: BoxStream, tasks: &Tasks, reserved: Arc<AtomicUsize>) -> Self {
-        Self::start(io, Role::Client(reserved), tasks)
+    pub fn client(
+        io: BoxStream,
+        tasks: &Tasks,
+        reserved: Arc<AtomicUsize>,
+        resets: Option<Ticket>,
+    ) -> Self {
+        let mut session = Self::start(io, Role::Client(reserved), tasks);
+        session.resets = resets;
+        session
     }
 
     /// A session that takes the streams its peer opens, as `yamux.Server`; its own would
@@ -354,6 +337,7 @@ impl YamuxSession {
             tx,
             room: Arc::new(Semaphore::new(writes)),
             controls: Arc::new(Semaphore::new(replies)),
+            reads: ReadRoom::default(),
             stop,
             remote_go_away: AtomicBool::new(false),
             ping: Mutex::new(None),
@@ -382,6 +366,7 @@ impl YamuxSession {
         YamuxSession {
             reserved,
             core,
+            resets: None,
             tasks: vec![reader, writer, keepalive],
         }
     }
@@ -627,9 +612,10 @@ async fn receive(
         flow.buffered += length;
     }
     let len = usize::try_from(length).map_err(|_| invalid("yamux: length"))?;
-    let mut payload = vec![0; len];
-    io.read_exact(&mut payload).await?;
-    if !entry.inbox.push(Bytes::from(payload)) {
+    let mut payload = core.reads.take(len)?;
+    io.read_exact(payload.spare_mut()).await?;
+    payload.advance(len)?;
+    if !entry.inbox.push(payload) {
         return_credit(core, entry, len);
     }
     Ok(())
@@ -677,27 +663,6 @@ enum Admission {
     Taken(Arc<Entry>),
 }
 
-/// Gives the peer back the window of `n` bytes the stream no longer holds, once enough is free.
-fn return_credit(core: &Arc<Core>, entry: &Arc<Entry>, n: usize) {
-    let n = u32::try_from(n).unwrap_or(u32::MAX);
-    let delta = {
-        let mut flow = lock(&entry.flow);
-        flow.buffered = flow.buffered.saturating_sub(n);
-        if !matches!(flow.end, End::Live { local, remote_open } if local == Half::Open || remote_open)
-        {
-            return;
-        }
-        let window = flow.credit + flow.buffered;
-        let delta = RECV_WINDOW.saturating_sub(window);
-        if delta < RECV_WINDOW / 2 {
-            return;
-        }
-        flow.credit += delta;
-        delta
-    };
-    core.require_control(header(TYPE_WINDOW_UPDATE, 0, entry.sid, delta));
-}
-
 async fn discard(io: &mut BoxRead, mut left: u32) -> io::Result<()> {
     let mut sink = [0u8; 4096];
     while left > 0 {
@@ -713,7 +678,19 @@ async fn discard(io: &mut BoxRead, mut left: u32) -> io::Result<()> {
 
 impl Drop for YamuxSession {
     fn drop(&mut self) {
-        self.core.close();
+        let closing = CloseOnDrop(self.core.clone());
+        let (done, written) = oneshot::channel();
+        if let Some(resets) = self.resets.take()
+            && self.core.control(Outbound::Ended(done)).is_ok()
+        {
+            self.core.tasks.spawn(async move {
+                let _closing = closing;
+                tokio::select! {
+                    () = resets.reset() => {}
+                    _ = tokio::time::timeout(DRAIN_TIMEOUT, written) => {}
+                }
+            });
+        }
     }
 }
 
@@ -795,13 +772,15 @@ fn after(id: u32) -> Option<u32> {
 mod tests {
     use std::time::Duration;
 
+    use bytes::Bytes;
+    use concord_common::BoxWrite;
     use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, duplex};
 
     use super::*;
 
     impl YamuxSession {
         fn new(io: BoxStream, tasks: &Tasks) -> Self {
-            Self::client(io, tasks, Arc::default())
+            Self::client(io, tasks, Arc::default(), None)
         }
     }
 
@@ -852,7 +831,7 @@ mod tests {
         }
     }
 
-    fn syn(sid: u32) -> Vec<u8> {
+    fn syn(sid: u32) -> [u8; HEADER] {
         header(TYPE_WINDOW_UPDATE, FLAG_SYN, sid, 0)
     }
 
@@ -1270,7 +1249,7 @@ mod tests {
         let mut stream = session.open().await.unwrap();
         let (_, _, sid, _) = next_header(&mut far).await;
 
-        let mut refused = header(TYPE_DATA, FLAG_SYN | FLAG_ACK, sid, 1);
+        let mut refused = header(TYPE_DATA, FLAG_SYN | FLAG_ACK, sid, 1).to_vec();
         refused.push(b'x');
         far.write_all(&refused).await.unwrap();
         far.write_all(&header(TYPE_PING, FLAG_SYN, 0, 1))
@@ -1378,7 +1357,7 @@ mod tests {
         );
         let mut stream = session.open().await.unwrap();
         let (_, _, sid, _) = next_header(&mut far_read).await;
-        let mut wire = header(TYPE_GO_AWAY, 0, 0, GO_AWAY_NORMAL);
+        let mut wire = header(TYPE_GO_AWAY, 0, 0, GO_AWAY_NORMAL).to_vec();
         wire.extend(header(TYPE_DATA, FLAG_ACK, sid, 1));
         wire.push(b'x');
         far_write.write_all(&wire).await.unwrap();
@@ -1502,7 +1481,7 @@ mod tests {
                 .unwrap();
             drop(stream);
             assert_eq!(next_header(&mut far_read).await.1, FLAG_FIN);
-            let mut data = header(TYPE_DATA, 0, sid, RECV_WINDOW);
+            let mut data = header(TYPE_DATA, 0, sid, RECV_WINDOW).to_vec();
             data.resize(data.len() + RECV_WINDOW as usize, 7);
             far_write.write_all(&data).await.unwrap();
             if let Some(flags) = answer {
@@ -1584,7 +1563,7 @@ mod tests {
                 assert!(matches!(flow.end, End::Dropped), "{then:?}");
                 assert!(flow.syn_slot.is_none(), "{then:?}");
             }
-            let mut data = header(TYPE_DATA, 0, sid, RECV_WINDOW);
+            let mut data = header(TYPE_DATA, 0, sid, RECV_WINDOW).to_vec();
             data.resize(data.len() + RECV_WINDOW as usize, 7);
             far_write.write_all(&data).await.unwrap();
             match then {
@@ -1643,7 +1622,7 @@ mod tests {
         let filler = header(TYPE_PING, FLAG_ACK, 0, 0);
         loop {
             while let Ok(place) = session.core.room.clone().try_acquire_owned() {
-                session.core.enqueue(place, filler.clone()).unwrap();
+                session.core.enqueue(place, filler).unwrap();
             }
             tokio::time::sleep(Duration::from_millis(1)).await;
             if session.core.room.available_permits() == 0 {
@@ -2132,7 +2111,7 @@ mod tests {
         let mut body = [0; 1];
         far_read.read_exact(&mut body).await.unwrap();
         assert_eq!(&body, b"y");
-        let mut data = header(TYPE_DATA, 0, sid, 1);
+        let mut data = header(TYPE_DATA, 0, sid, 1).to_vec();
         data.push(b'x');
         far_write.write_all(&data).await.unwrap();
         let mut got = [0u8; 1];
@@ -2190,7 +2169,7 @@ mod tests {
         let mut stream = session.open().await.unwrap();
         let (_, _, sid, _) = next_header(&mut far_read).await;
         for (flags, body) in [(FLAG_FIN, b"a"), (FLAG_FIN | FLAG_ACK, b"b")] {
-            let mut frame = header(TYPE_DATA, flags, sid, 1);
+            let mut frame = header(TYPE_DATA, flags, sid, 1).to_vec();
             frame.extend_from_slice(body);
             far_write.write_all(&frame).await.unwrap();
         }

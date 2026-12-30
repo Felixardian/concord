@@ -4,21 +4,18 @@ use std::sync::atomic::AtomicBool;
 
 use aws_lc_rs::aead;
 use concord_common::sync::lock;
-use rustls::crypto::cipher::{AeadKey, Iv, MessageDecrypter, MessageEncrypter};
+use rustls::crypto::cipher::{AeadKey, Iv, MessageEncrypter};
 use rustls::kernel::KernelConnection;
 use rustls::{
     ConnectionTrafficSecrets, ExtractedSecrets, ProtocolVersion, SupportedCipherSuite,
     Tls12CipherSuite,
 };
 
-use crate::ciphers::Tls12GcmSeal;
+use crate::ciphers::{RecordOpener, Scheme, Tls12GcmSeal};
+use crate::error::invalid_data;
 
 pub(super) fn tls_error(err: rustls::Error) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, err)
-}
-
-pub(super) fn invalid(message: &'static str) -> io::Error {
-    io::Error::new(io::ErrorKind::InvalidData, message)
 }
 
 fn key_iv(secrets: ConnectionTrafficSecrets) -> io::Result<(AeadKey, Iv)> {
@@ -26,7 +23,7 @@ fn key_iv(secrets: ConnectionTrafficSecrets) -> io::Result<(AeadKey, Iv)> {
         ConnectionTrafficSecrets::Aes128Gcm { key, iv }
         | ConnectionTrafficSecrets::Aes256Gcm { key, iv }
         | ConnectionTrafficSecrets::Chacha20Poly1305 { key, iv } => Ok((key, iv)),
-        _ => Err(invalid("tls: cipher suite has no record layer")),
+        _ => Err(invalid_data("tls: cipher suite has no record layer")),
     }
 }
 
@@ -39,7 +36,7 @@ fn tls12_iv(suite: &Tls12CipherSuite, iv: &Iv) -> io::Result<(Vec<u8>, Vec<u8>)>
     let explicit = iv.get(shape.fixed_iv_len..shape.fixed_iv_len + shape.explicit_nonce_len);
     match (fixed, explicit) {
         (Some(fixed), Some(explicit)) => Ok((fixed.to_vec(), explicit.to_vec())),
-        _ => Err(invalid("tls: short iv")),
+        _ => Err(invalid_data("tls: short iv")),
     }
 }
 
@@ -70,25 +67,25 @@ pub(crate) fn encrypter(
     })
 }
 
-pub(crate) fn decrypter(
+pub(crate) fn opener(
     suite: SupportedCipherSuite,
     secrets: ConnectionTrafficSecrets,
-) -> io::Result<Box<dyn MessageDecrypter>> {
+) -> io::Result<RecordOpener> {
+    let (tls12, algorithm) = match &secrets {
+        ConnectionTrafficSecrets::Aes128Gcm { .. } => (Scheme::Tls12Gcm, &aead::AES_128_GCM),
+        ConnectionTrafficSecrets::Aes256Gcm { .. } => (Scheme::Tls12Gcm, &aead::AES_256_GCM),
+        _ => (Scheme::Tls12ChaCha, &aead::CHACHA20_POLY1305),
+    };
+    let scheme = suite.tls13().map_or(tls12, |_| Scheme::Tls13);
     let (key, iv) = key_iv(secrets)?;
-    Ok(match suite {
-        SupportedCipherSuite::Tls13(suite) => suite.aead_alg.decrypter(key, iv),
-        SupportedCipherSuite::Tls12(suite) => {
-            let (fixed, _) = tls12_iv(suite, &iv)?;
-            suite.aead_alg.decrypter(key, &fixed)
-        }
-    })
+    RecordOpener::new(scheme, algorithm, key.as_ref(), iv)
 }
 
 /// Derives the next traffic key of one direction for a TLS 1.3 KeyUpdate; sequence numbers
 /// restart at zero.
 pub(crate) trait KeySchedule: std::marker::Send {
     fn next_tx(&mut self) -> io::Result<Box<dyn MessageEncrypter>>;
-    fn next_rx(&mut self) -> io::Result<Box<dyn MessageDecrypter>>;
+    fn next_rx(&mut self) -> io::Result<RecordOpener>;
 }
 
 struct RustlsSchedule<D> {
@@ -102,9 +99,9 @@ impl<D: std::marker::Send> KeySchedule for RustlsSchedule<D> {
         encrypter(self.suite, secrets, 0)
     }
 
-    fn next_rx(&mut self) -> io::Result<Box<dyn MessageDecrypter>> {
+    fn next_rx(&mut self) -> io::Result<RecordOpener> {
         let (_, secrets) = self.kernel.update_rx_secret().map_err(tls_error)?;
-        decrypter(self.suite, secrets)
+        opener(self.suite, secrets)
     }
 }
 
@@ -114,7 +111,7 @@ pub(crate) struct Keys {
     /// Records one key may seal before it must be replaced.
     pub(crate) limit: u64,
     pub(crate) tx: (u64, Box<dyn MessageEncrypter>),
-    pub(crate) rx: (u64, Box<dyn MessageDecrypter>),
+    pub(crate) rx: (u64, RecordOpener),
     pub(crate) schedule: Box<dyn KeySchedule>,
 }
 
@@ -134,7 +131,7 @@ impl Keys {
             tls13: kernel.protocol_version() == ProtocolVersion::TLSv1_3,
             limit,
             tx: (tx_seq, encrypter(suite, tx, tx_seq)?),
-            rx: (rx_seq, decrypter(suite, rx)?),
+            rx: (rx_seq, opener(suite, rx)?),
             schedule: Box::new(RustlsSchedule { kernel, suite }),
         })
     }

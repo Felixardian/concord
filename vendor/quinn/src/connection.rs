@@ -268,6 +268,16 @@ impl Future for ConnectionDriver {
         let mut keep_going = match conn.drive_transmit(cx) {
             Ok(keep_going) => keep_going,
             Err(err) => {
+                // Concord: upstream leaves the handles waiting for a connection nothing drives.
+                let reason = proto::TransportError {
+                    code: proto::TransportErrorCode::INTERNAL_ERROR,
+                    frame: None,
+                    reason: err.to_string(),
+                };
+                conn.terminate(reason.into(), &self.conn.shared);
+                // The endpoint goes on routing the peer's packets here for as long as a handle lives.
+                conn.conn_events.close();
+                while conn.conn_events.try_recv().is_ok() {}
                 conn.let_go_of_socket();
                 return Poll::Ready(Err(err));
             }

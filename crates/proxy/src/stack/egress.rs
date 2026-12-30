@@ -1,63 +1,46 @@
 use std::collections::VecDeque;
-use std::io;
+use std::io::{self, IoSlice};
 use std::net::SocketAddr;
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
 
 use concord_netstack::Egress;
 use concord_netstack::wire::{
-    L4Checksum, UDP_HEADER, build_udp, fragment_count, ip_header_len, write_fragment,
+    IPV6_HEADER, L4Checksum, UDP_HEADER, build_udp, emit_udp_head, fragment_count, ip_header_len,
+    write_fragment,
 };
 use gotatun::packet::{Ip, Packet, PacketBufPool};
 use gotatun::tun::{IpRecv, MtuWatcher};
-use tokio::sync::{Notify, mpsc};
+use tokio::sync::mpsc;
 
-use crate::util::lock;
+use super::direct::DirectTx;
 
-/// The MTU tsnet gives its TUN device (`tstun.DefaultTUNMTU`), the one path that takes GSO frames.
+/// The MTU Tailscale gives its TUN device (`tstun.DefaultTUNMTU`).
 pub const TAILSCALE_MTU: usize = 1280;
 pub const OUTBOUND_QUEUE: usize = 1024;
-pub const GSO_MAX_SEGMENTS: usize = 128;
+pub(super) const GSO_MAX_SEGMENTS: usize = 128;
 pub(super) const MAX_TX_BACKLOG: usize = 256;
 pub(super) const GSO_SEGMENT_LIMIT: usize = 61_440;
-pub(super) const GSO_POOL_LIMIT: usize =
-    ((MAX_TX_BACKLOG + OUTBOUND_QUEUE) * TAILSCALE_MTU).div_ceil(GSO_SEGMENT_LIMIT);
 
-pub struct Outbound {
-    pub packet: Packet,
-    pub gso_size: u16,
-    units: u16,
-}
-
-impl Outbound {
-    /// Queue units held by this frame: 1 for a plain `PacketBufPool` packet (4 KiB backing
-    /// buffer), or `ceil(buf_capacity / mtu)` for a GSO buffer (~52 for a 64 KiB buffer at MTU 1280).
-    pub(super) fn units(&self) -> usize {
-        usize::from(self.units)
-    }
-}
-
-/// Outbound queue, buffer pools, and capacity accounting shared across `Inner`'s send paths.
 pub(super) struct TxState {
-    pub(super) queue: VecDeque<Outbound>,
-    pub(super) units: usize,
-    pub(super) pool: PacketBufPool,
-    pub(super) gso_pool: Arc<Mutex<Vec<Packet>>>,
+    pub(super) queue: VecDeque<Packet>,
+    pool: PacketBufPool,
     pub(super) mtu: usize,
-    pub(super) gso: bool,
+    headroom: usize,
     ident: u32,
+    pub(super) direct: Option<Box<dyn DirectTx>>,
+    /// A packet for `direct` that has no payload to be taken from where it lies.
+    scratch: Vec<u8>,
 }
 
 impl TxState {
-    pub(super) fn new(gso_pool: Arc<Mutex<Vec<Packet>>>, mtu: usize, gso: bool) -> Self {
+    pub(super) fn new(mtu: usize, headroom: usize, direct: Option<Box<dyn DirectTx>>) -> Self {
         Self {
             queue: VecDeque::new(),
-            units: 0,
             pool: PacketBufPool::new(0),
-            gso_pool,
             mtu,
-            gso,
+            headroom,
             ident: rand::random(),
+            direct,
+            scratch: Vec::new(),
         }
     }
 
@@ -79,6 +62,14 @@ impl TxState {
         let len = ip_header_len(dst.ip()) + UDP_HEADER + data.len();
         let mtu = self.mtu;
         if len <= mtu {
+            if let Some(direct) = &mut self.direct {
+                let mut head = [0; IPV6_HEADER + UDP_HEADER];
+                let len = emit_udp_head(&mut head, src, dst, data, L4Checksum::Full)
+                    .map_err(|_| unsendable())?;
+                let head = head.get(..len).unwrap_or_default();
+                direct.send(head, &[IoSlice::new(data)], 0);
+                return Ok(());
+            }
             let queued = self.enqueue(0, &mut |buf| build(buf));
             return queued.then_some(()).ok_or_else(unsendable);
         }
@@ -94,79 +85,65 @@ impl TxState {
     }
 
     pub(super) fn has_room(&self) -> bool {
-        self.queue.is_empty() || self.units < MAX_TX_BACKLOG
-    }
-
-    pub(super) fn pop(&mut self) -> Option<Outbound> {
-        let item = self.queue.pop_front()?;
-        self.units = self.units.saturating_sub(item.units());
-        Some(item)
-    }
-
-    pub(super) fn push_front(&mut self, item: Outbound) {
-        self.units += item.units();
-        self.queue.push_front(item);
+        match &self.direct {
+            Some(direct) => direct.has_room(),
+            None => self.queue.len() < MAX_TX_BACKLOG,
+        }
     }
 
     fn enqueue(&mut self, segment: u16, build: &mut dyn FnMut(&mut [u8]) -> Option<usize>) -> bool {
-        let (room, mut packet) = if segment > 0 {
-            let room = usize::from(u16::MAX);
-            let mut packet = lock(&self.gso_pool).pop().unwrap_or_default();
-            packet.buf_mut().resize(room, 0);
-            (room, packet)
-        } else {
-            let mut packet = self.pool.get();
-            packet.buf_mut().resize(self.mtu, 0);
-            (self.mtu, packet)
-        };
-        if let Some(len) = packet.get_mut(..room).and_then(build) {
-            packet.truncate(len);
-            let units = if segment > 0 {
-                let cap = packet.buf_mut().capacity();
-                u16::try_from(cap.div_ceil(self.mtu.max(1)).max(1)).unwrap_or(u16::MAX)
-            } else {
-                1
+        if let Some(direct) = &mut self.direct {
+            let mut frame = Vec::new();
+            let (packet, room) = match segment {
+                0 => (&mut self.scratch, self.mtu),
+                _ => (&mut frame, usize::from(u16::MAX)),
             };
-            let outbound = Outbound {
-                packet,
-                gso_size: segment,
-                units,
-            };
-            self.units += outbound.units();
-            self.queue.push_back(outbound);
-            return true;
-        }
-        if segment > 0 {
-            let mut pool = lock(&self.gso_pool);
-            if pool.len() < GSO_POOL_LIMIT {
-                pool.push(packet);
+            packet.resize(room, 0);
+            let built = build(packet).and_then(|len| packet.get(..len));
+            if let Some(packet) = built {
+                direct.send(packet, &[], segment);
             }
+            return built.is_some();
         }
-        false
+        let start = self.headroom;
+        let mut packet = self.pool.get();
+        packet.buf_mut().resize(start + self.mtu, 0);
+        let Some(len) = packet.get_mut(start..).and_then(build) else {
+            return false;
+        };
+        packet.truncate(start + len);
+        self.queue.push_back(packet);
+        true
     }
 }
 
-/// Builds the stack's packets into buffers from gotatun's pool, at most one MTU each unless GSO
-/// is enabled for this tunnel.
+/// Only a carrier with a queue of its own takes frames above the MTU, which it cuts itself.
 impl Egress for TxState {
     fn gso_checksum(&self) -> L4Checksum {
-        if self.gso {
-            L4Checksum::Pseudo
-        } else {
-            L4Checksum::Full
-        }
+        L4Checksum::Pseudo
     }
 
     fn segment_limit(&self) -> usize {
-        if self.gso { GSO_SEGMENT_LIMIT } else { 0 }
+        match self.direct {
+            Some(_) => GSO_SEGMENT_LIMIT,
+            None => 0,
+        }
     }
 
     fn max_segments(&self) -> usize {
-        if self.gso {
-            GSO_MAX_SEGMENTS
-        } else {
-            usize::MAX
+        GSO_MAX_SEGMENTS
+    }
+
+    fn sums_in_place(&self, _len: usize) -> bool {
+        self.direct.is_some()
+    }
+
+    fn send_in_place(&mut self, segment: u16, head: &[u8], payload: &[IoSlice<'_>]) -> bool {
+        match &mut self.direct {
+            Some(direct) if direct.has_room() => direct.send(head, payload, segment),
+            _ => return false,
         }
+        true
     }
 
     fn send(&mut self, build: &mut dyn FnMut(&mut [u8]) -> Option<usize>) -> bool {
@@ -187,72 +164,22 @@ impl Egress for TxState {
 }
 
 pub struct StackRecv {
-    pub(super) rx: mpsc::Receiver<Outbound>,
-    pub(super) gso_pool: Arc<Mutex<Vec<Packet>>>,
-    pub(super) channel_units: Arc<AtomicUsize>,
-    pub(super) tx_space: Arc<Notify>,
-    pub(super) gso: bool,
+    pub(super) rx: mpsc::Receiver<Packet>,
     pub(super) mtu: MtuWatcher,
 }
 
 impl StackRecv {
-    fn release_units(&self, units: usize) {
-        if self.gso && units > 0 {
-            self.channel_units.fetch_sub(units, Ordering::AcqRel);
-            self.tx_space.notify_one();
-        }
-    }
-
     /// Waits for the stack's next packet and takes up to `max` in all into `out`, for a
     /// carrier that seals and sends a batch at a time.
-    pub(crate) async fn recv_many(&mut self, out: &mut Vec<Packet>, max: usize) -> io::Result<()> {
-        if max == 0 {
-            return Ok(());
-        }
-        let Some(first) = self.rx.recv().await else {
+    pub async fn recv_many(&mut self, out: &mut Vec<Packet>, max: usize) -> io::Result<()> {
+        if max > 0 && self.rx.recv_many(out, max).await == 0 {
             return Err(io::Error::from(io::ErrorKind::UnexpectedEof));
-        };
-        let mut freed = first.units();
-        out.push(first.packet);
-        while out.len() < max {
-            match self.rx.try_recv() {
-                Ok(more) => {
-                    freed += more.units();
-                    out.push(more.packet);
-                }
-                Err(_) => break,
-            }
-        }
-        self.release_units(freed);
-        Ok(())
-    }
-
-    /// Like `recv_many`, preserving each frame's TCP GSO segment size for carriers that split it.
-    pub async fn recv_many_gso(&mut self, out: &mut Vec<Outbound>, max: usize) -> io::Result<()> {
-        let before = out.len();
-        if self.rx.recv_many(out, max).await == 0 {
-            return Err(io::Error::from(io::ErrorKind::UnexpectedEof));
-        }
-        if self.gso {
-            let freed: usize = out
-                .get(before..)
-                .unwrap_or_default()
-                .iter()
-                .map(Outbound::units)
-                .sum();
-            self.release_units(freed);
         }
         Ok(())
     }
 
-    /// Returns sent GSO buffers to the lazy pool so steady-state sends avoid 64 KiB allocations.
-    pub fn recycle_gso(&self, batch: &mut Vec<Outbound>) {
-        let mut pool = lock(&self.gso_pool);
-        for item in batch.drain(..) {
-            if item.gso_size > 0 && pool.len() < GSO_POOL_LIMIT {
-                pool.push(item.packet);
-            }
-        }
+    pub(crate) fn is_empty(&self) -> bool {
+        self.rx.is_empty()
     }
 }
 
@@ -262,11 +189,10 @@ impl IpRecv for StackRecv {
         _pool: &mut PacketBufPool,
     ) -> io::Result<impl Iterator<Item = Packet<Ip>> + Send + 'a> {
         loop {
-            let Some(outbound) = self.rx.recv().await else {
+            let Some(packet) = self.rx.recv().await else {
                 return Err(io::Error::from(io::ErrorKind::UnexpectedEof));
             };
-            self.release_units(outbound.units());
-            if let Ok(ip) = outbound.packet.try_into_ip() {
+            if let Ok(ip) = packet.try_into_ip() {
                 return Ok(std::iter::once(ip));
             }
         }

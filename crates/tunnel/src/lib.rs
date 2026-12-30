@@ -20,8 +20,9 @@ mod usage;
 use concord_common::intercept;
 
 pub use dns_upstream::DnsUpstreams;
-pub use runtime::{LiveOptions, Runtime, Tunnel, TunnelStatus};
-pub use runtime::{NetworkSlot, Parts as RuntimeParts};
+pub use route::MatchedRule;
+pub use runtime::{LiveOptions, NetworkSlot, RouteMatch, Runtime, Tunnel, TunnelStatus};
+pub use runtime::Parts as RuntimeParts;
 pub use table::{ConnTable, Registration, Tracked};
 pub use udp::ConnectionMemory;
 pub use usage::{SLOT_SECONDS, UsageBytes, UsageKey};

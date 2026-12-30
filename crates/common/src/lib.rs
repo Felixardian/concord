@@ -10,6 +10,9 @@ pub mod cidr;
 pub mod clock;
 pub mod console;
 pub mod domain;
+pub mod escape;
+mod excerpt;
+pub mod http_text;
 pub mod meta;
 pub mod options;
 pub mod pressure;
@@ -18,6 +21,7 @@ pub mod redirect;
 pub mod sync;
 mod timing;
 pub mod tls_wire;
+pub mod varint;
 #[cfg(feature = "io")]
 pub mod waiters;
 mod window;
@@ -46,6 +50,8 @@ pub mod flow;
 pub mod fuzzing;
 #[cfg(feature = "io")]
 pub mod http_date;
+#[cfg(feature = "io")]
+pub mod idle;
 #[cfg(feature = "io")]
 pub mod intercept;
 #[cfg(feature = "io")]
@@ -90,6 +96,7 @@ pub const PRODUCT_NAME: &str = match option_env!("CONCORD_PRODUCT_NAME") {
 
 pub use addr::{Address, Host, IpVersion, Network, ip4p_target};
 pub use clock::ClockOffset;
+pub use excerpt::Excerpt;
 pub use meta::{
     DnsMode, FlowKey, FlowMeta, HttpFacts, InboundInfo, InboundKind, NetworkIdentity, NetworkType,
     ProcessInfo, RouteState, Special, UdpFlow, next_conn,
@@ -108,30 +115,30 @@ pub use error::{CoreError, Joined, io_error, is_refused, no_retry, shared};
 #[cfg(feature = "io")]
 pub use event::{
     Change, CoreEvent, DelayResult, DnsRecord, EventSink, Fetch, GeneralView, Initiator, LogRecord,
-    NullSink, Origin, Refresh, ResourceKind, ResourcePhase, ResourceUpdate, RouteStamp, RouteView,
-    SUPERSEDED, ScriptNotification, StateChange, TrafficDelta, TunView, first_load,
+    NullSink, Origin, Picks, Refresh, ResourceKind, ResourcePhase, ResourceUpdate, RouteStamp,
+    RouteView, SUPERSEDED, ScriptNotification, StateChange, TrafficDelta, TunView, first_load,
 };
 #[cfg(feature = "io")]
 pub use flow::{
     Answer, FlowHandler, IcmpAnswer, Replies, ReplyOut, ReplySource, SocketWatch, SocketWatcher,
-    UdpAssoc, UdpReply, open_udp_assoc,
+    UdpAssoc, UdpReply, UdpRound, open_udp_assoc,
 };
 #[cfg(feature = "io")]
 pub use outbound::{
-    DialCx, DialEnv, Found, HostResolver, LookupIps, MeshName, NameAnswer, NodeDialer, Outbound,
-    OutboundInfo, SockOpts, SocketFactory, Underlay, arrange, candidates,
+    DialCx, DialEnv, Found, HostResolver, IdleConnections, LookupIps, MeshName, NameAnswer,
+    NodeDialer, Outbound, OutboundInfo, SockOpts, SocketFactory, Underlay, arrange, candidates,
 };
 pub use outbound_kind::OutboundKind;
 #[cfg(feature = "io")]
 pub use owned_tcp::{Guarded, OwnedTcp, TcpRead};
 #[cfg(feature = "io")]
 pub use packet::{
-    Datagram, PacketBuf, PacketSession, PacketSessionExt, RecvBatch, SendFuture, UdpIp, UdpPayload,
-    recv_packet, send_packet,
+    Datagram, PacketBuf, PacketSession, PacketSessionExt, RecvBatch, RoundPayload, SendFuture,
+    UdpIp, UdpPayload, recv_packet, send_packet, send_slice,
 };
 #[cfg(feature = "io")]
 pub use stream::{
-    Attached, BoxRead, BoxStream, BoxWrite, DirectIo, PeekedStream, RawSocket, Stream,
+    Attached, BoxRead, BoxStream, BoxWrite, DirectIo, IoSide, PeekedStream, RawSocket, Stream,
     split_with_lock,
 };
 #[cfg(feature = "io")]

@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -6,6 +6,7 @@ use concord_common::ConnRecord;
 use concord_engine::{
     DelayTarget, Engine, GroupView, NodeStateView, NodeView, ProxyView, ProxyViews, StatusRanges,
 };
+use concord_proto::StreamPolicy;
 use concord_proto::types::{
     ConnectionSnapshot, DelayRunEvent, GroupInfo, MeshStatus, NodeInfo, ProxyDelta, ProxyGroups,
     Traffic,
@@ -18,7 +19,7 @@ use tokio_util::task::AbortOnDropHandle;
 use crate::bus::{ConnStream, EventBus};
 use crate::control::mesh::MeshBinding;
 use crate::convert;
-use crate::stream::{Delivery, EventStream, PolicyQueue, QueueStream, Subscription, policy_of};
+use crate::stream::{Delivery, EventStream, PolicyQueue, QueueStream, Subscription};
 
 const DEFAULT_INTERVAL_MS: u32 = 1000;
 const PROXY_DEBOUNCE: Duration = Duration::from_millis(250);
@@ -64,12 +65,18 @@ pub fn traffic(
     Subscription::new(Some(snapshot), events.boxed())
 }
 
-fn snapshot_of(records: &[Arc<ConnRecord>]) -> ConnectionSnapshot {
+fn snapshot_of(mut records: Vec<Arc<ConnRecord>>, limit: Option<u32>) -> ConnectionSnapshot {
+    let left_out = limit.map_or(0, |limit| records.len().saturating_sub(limit as usize));
+    if left_out > 0 {
+        records.sort_unstable_by_key(|record| record.seq);
+        records.drain(..left_out);
+    }
     ConnectionSnapshot {
         connections: records
             .iter()
             .map(|record| convert::connection_info(record))
             .collect(),
+        more: (left_out > 0).then(|| u32::try_from(left_out).unwrap_or(u32::MAX)),
     }
 }
 
@@ -77,25 +84,16 @@ pub fn connections(
     engine: &Engine,
     bus: &EventBus,
     counters: bool,
+    limit: Option<u32>,
 ) -> Subscription<ConnectionSnapshot, concord_proto::types::ConnectionDelta> {
     let live: ConnStream = bus.watch_connections(counters);
     let due = live.due();
     let records = engine.connections();
-    let mut known: Option<HashSet<u64>> = Some(records.iter().map(|record| record.seq).collect());
-    let snapshot = snapshot_of(&records);
-    let events = live.filter_map(move |mut delivery| {
-        let keep = match (&mut delivery, known.take()) {
-            (Delivery::Event { data, .. }, Some(seen)) => {
-                data.opened.retain(|opened| !seen.contains(&opened.id));
-                !(data.opened.is_empty() && data.closed.is_empty() && data.counters.is_empty())
-            }
-            _ => true,
-        };
-        std::future::ready(keep.then_some(delivery))
-    });
+    // Those left out as well, or an open told meanwhile would name them as new.
+    live.list(&records);
     Subscription {
         due,
-        ..Subscription::new(Some(snapshot), events.boxed())
+        ..Subscription::new(Some(snapshot_of(records, limit)), live.boxed())
     }
 }
 
@@ -136,10 +134,6 @@ pub fn profile_proxies(
         states.push(state);
     }
     (proxies, states)
-}
-
-pub fn proxy_groups(engine: &Engine) -> ProxyGroups {
-    ProxyGroups::from(&engine.proxy_views())
 }
 
 /// What the client holds, to send only what differs.
@@ -265,7 +259,7 @@ pub fn delay_run(
     timeout: u64,
     concurrency: Option<u32>,
 ) -> EventStream<DelayRunEvent> {
-    let queue = PolicyQueue::new(policy_of("delay.run"), proxies.len() + 8);
+    let queue = PolicyQueue::new(StreamPolicy::Resync, proxies.len() + 8);
     let sink = CloseOnDrop(queue.clone());
     let width = concurrency.map_or(usize::MAX, |width| width.max(1) as usize);
     let driver = engine.tasks().spawn(async move {
@@ -302,6 +296,7 @@ mod tests {
                 name,
                 kind,
                 provider: provider.map(Arc::from),
+                dialer_proxy: None,
             }),
         )
     }
@@ -315,6 +310,7 @@ mod tests {
                 kind: concord_engine::GroupKind::Select,
                 now: Some(now.to_string()),
                 all: Some(members),
+                more: None,
                 test_url: String::new(),
                 expected_status: None,
                 fixed: None,

@@ -89,7 +89,6 @@ async fn memory_pair(
         &StackConfig {
             addrs: vec![SERVER_TUNNEL_IP.into()],
             mtu: 1408,
-            gso: false,
         },
         None,
         &test_tasks(),

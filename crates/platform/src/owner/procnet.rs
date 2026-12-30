@@ -33,10 +33,6 @@ fn parse_v6(hex: &str) -> Option<IpAddr> {
 
 /// The kernel prints addresses as native-endian words, so the column positions
 /// of `local_address`, `uid` and `inode` are fixed for the tcp and udp tables.
-pub fn parse_table(text: &str, ipv6: bool) -> Vec<ProcNetEntry> {
-    rows(text, ipv6, None).collect()
-}
-
 fn rows(text: &str, ipv6: bool, wanted: Option<u16>) -> impl Iterator<Item = ProcNetEntry> {
     text.lines().skip(1).filter_map(move |line| {
         let mut fields = line.split_whitespace();
@@ -58,7 +54,7 @@ fn rows(text: &str, ipv6: bool, wanted: Option<u16>) -> impl Iterator<Item = Pro
     })
 }
 
-fn mapped_or_equal(found: IpAddr, wanted: IpAddr) -> bool {
+pub(super) fn mapped_or_equal(found: IpAddr, wanted: IpAddr) -> bool {
     match (found, wanted) {
         (IpAddr::V6(v6), IpAddr::V4(v4)) => v6.to_ipv4_mapped() == Some(v4),
         _ => found == wanted,
@@ -137,6 +133,10 @@ fn lookup_in(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn parse_table(text: &str, ipv6: bool) -> Vec<ProcNetEntry> {
+        rows(text, ipv6, None).collect()
+    }
 
     const TCP: &str = "  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode\n\
         0: 0100007F:1F90 00000000:0000 0A 00000000:00000000 00:00000000 00000000  1000        0 11111 1 0 100 0\n\

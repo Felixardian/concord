@@ -43,7 +43,7 @@ impl Exit {
         let urls = vec![self.url.clone()];
         let engine = &self.rig.engine;
         engine
-            .probe_outbound_ip(String::new(), urls, 5000, token)
+            .probe_outbound_ip(String::new(), urls, Some(Duration::from_secs(5)), token)
             .await
     }
 
@@ -120,7 +120,7 @@ async fn a_rule_set_update_beside_an_unrelated_switch_asks_again() {
     let providers = exit.rig.engine.providers();
     let content = format!("DST-PORT,{}\n", exit.port);
     let (loaded, ()) = tokio::join!(
-        providers.side_load("local", content),
+        providers.side_load("local", None, content),
         exit.select("Other", "n2")
     );
     loaded.unwrap();
@@ -159,7 +159,7 @@ async fn a_chain_whose_walk_does_not_fix_the_exit_offers_nothing_to_reuse() {
         let answer = exit
             .rig
             .engine
-            .probe_outbound_ip(String::new(), urls, 5000, None)
+            .probe_outbound_ip(String::new(), urls, Some(Duration::from_secs(5)), None)
             .await;
         assert_eq!(answer.body, BODY, "{kind}: {answer:?}");
         assert_eq!(answer.chains, ["n1", "S", "G"], "{kind}: {answer:?}");
@@ -287,7 +287,12 @@ async fn a_route_that_would_need_dns_asks_in_full_and_sends_no_query() {
     ];
     let engine = &exit.rig.engine;
     let answer = engine
-        .probe_outbound_ip(String::new(), urls, 5000, first.route.clone())
+        .probe_outbound_ip(
+            String::new(),
+            urls,
+            Some(Duration::from_secs(5)),
+            first.route.clone(),
+        )
         .await;
     assert!(!answer.reused && answer.error.is_none(), "{answer:?}");
     assert_eq!(answer.chains, ["n2"], "{answer:?}");

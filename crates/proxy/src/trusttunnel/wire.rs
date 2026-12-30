@@ -1,8 +1,7 @@
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 
-use base64::Engine;
-use base64::engine::general_purpose::STANDARD;
+use concord_common::basic;
 use concord_common::{Address, CORE_NAME, PacketBuf};
 use http::header::{HeaderValue, PROXY_AUTHORIZATION, USER_AGENT};
 use http::{Method, Request};
@@ -47,9 +46,8 @@ impl Requests {
             HeaderValue::try_from(text)
                 .map_err(|err| BuildError::invalid(format!("trusttunnel header: {err}")))
         };
-        let token = STANDARD.encode(format!("{username}:{password}"));
         Ok(Requests {
-            authorization: value(format!("Basic {token}"))?,
+            authorization: value(basic::encode(format!("{username}:{password}")))?,
             tcp_agent: value(format!("{platform} {CORE_NAME}/{version}"))?,
             udp_agent: value(format!("{platform} {UDP_HOST}"))?,
             check_agent: value(platform.to_owned())?,

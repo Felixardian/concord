@@ -1,7 +1,7 @@
 use std::collections::{BTreeMap, HashSet};
 use std::sync::atomic::Ordering;
 
-use crate::capture::{ContentKind, ExchangeFilter, ExchangeQuery, StatusClass};
+use crate::capture::{ContentKind, ExchangeFilter, ExchangeQuery, StatusClass, ask};
 use concord_common::intercept::ConnTag;
 use concord_common::sync::lock;
 use time::OffsetDateTime;
@@ -75,11 +75,11 @@ impl View<'_> {
 
     pub(super) fn status(&self) -> StatusClass {
         let summary = &self.exchange.summary;
-        StatusClass::of(summary.status, &summary.error, summary.pending)
+        ask::status_class(summary.status, &summary.error, summary.pending)
     }
 
     pub(super) fn kind(&self) -> ContentKind {
-        ContentKind::of(&self.exchange.summary.content_type)
+        ask::content_kind(&self.exchange.summary.content_type)
     }
 
     fn app(&self) -> &str {
@@ -213,7 +213,10 @@ impl Facets {
             return;
         }
         if passes.method && passes.kind && passes.app {
-            *self.status.entry(view.status().name()).or_default() += 1;
+            *self
+                .status
+                .entry(ask::status_name(view.status()))
+                .or_default() += 1;
         }
         if passes.status && passes.kind && passes.app {
             bump(
@@ -222,7 +225,7 @@ impl Facets {
             );
         }
         if passes.status && passes.method && passes.app {
-            *self.kind.entry(view.kind().name()).or_default() += 1;
+            *self.kind.entry(ask::kind_name(view.kind())).or_default() += 1;
         }
         if passes.status && passes.method && passes.kind {
             bump(&mut self.app, view.app());
@@ -290,7 +293,7 @@ impl CaptureStore {
                     if start >= from {
                         let bucket = rate.entry(start - start.rem_euclid(1000)).or_default();
                         bucket.0 += 1;
-                        bucket.1 += usize::from(view.status().is_error());
+                        bucket.1 += usize::from(ask::is_error(view.status()));
                     }
                 }
                 if !fresh || query.before.is_some_and(|before| view.id() >= before) {

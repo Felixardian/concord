@@ -8,10 +8,10 @@ use std::task::{Context, Poll};
 
 use bytes::{Buf, BytesMut};
 use concord_common::serve::{InboundCx, Peer};
-use concord_common::waiters::{Ticket, send_future};
+use concord_common::waiters::Ticket;
 use concord_common::{
-    Address, BoxRead, BoxStream, InboundInfo, PacketBuf, SendFuture, UdpFlow, UdpPayload, UdpReply,
-    next_conn, open_udp_assoc,
+    Address, BoxRead, BoxStream, InboundInfo, PacketBuf, UdpFlow, UdpPayload, UdpReply, next_conn,
+    open_udp_assoc,
 };
 use tokio::io::AsyncReadExt;
 
@@ -26,8 +26,8 @@ struct SourceReply {
     outbox: Arc<StreamOutbox<()>>,
 }
 
-impl SourceReply {
-    fn poll_send(
+impl UdpReply for SourceReply {
+    fn poll_write_back(
         &self,
         cx: &mut Context<'_>,
         ticket: Option<&mut Ticket>,
@@ -37,21 +37,6 @@ impl SourceReply {
         self.outbox.poll_enqueue(cx, ticket, |(), frames| {
             write_reply(frames, payload, from, &self.source)
         })
-    }
-}
-
-impl UdpReply for SourceReply {
-    fn poll_write_back(
-        &self,
-        cx: &mut Context<'_>,
-        payload: &[u8],
-        from: &Address,
-    ) -> Poll<io::Result<()>> {
-        self.poll_send(cx, None, payload, from)
-    }
-
-    fn write_back<'a>(&'a self, payload: &'a [u8], from: &'a Address) -> SendFuture<'a> {
-        send_future(move |cx, ticket| self.poll_send(cx, ticket, payload, from))
     }
 }
 

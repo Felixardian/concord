@@ -25,7 +25,6 @@ pub(super) struct ServerUdpRole {
 
 impl SessionRole for ServerUdpRole {
     const KINDS: &'static Kinds = &meta::SERVER;
-    const DEFER_DATA: bool = false;
     const REPLY_OPEN_ON_IN: bool = true;
 
     fn die(&self) -> &CancellationToken {

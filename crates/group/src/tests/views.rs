@@ -23,7 +23,7 @@ proxy-groups:
 fn group(rig: &Rig, name: &str) -> crate::GroupView {
     match rig
         .out
-        .views()
+        .views(&Excerpt::default(), None)
         .proxies
         .into_iter()
         .find(|(key, _)| key.as_ref() == name)
@@ -38,7 +38,7 @@ async fn the_group_list_puts_global_first_and_keeps_config_order() {
     let rig = Rig::new(CONFIG);
     let all: Vec<String> = rig
         .out
-        .views()
+        .views(&Excerpt::default(), None)
         .all
         .iter()
         .map(|name| name.to_string())
@@ -49,7 +49,7 @@ async fn the_group_list_puts_global_first_and_keeps_config_order() {
 #[tokio::test]
 async fn proxies_list_builtins_nodes_provider_nodes_and_groups_without_ghosts() {
     let rig = Rig::new(CONFIG);
-    let views = rig.out.views();
+    let views = rig.out.views(&Excerpt::default(), None);
     let keys: Vec<&str> = views
         .proxies
         .iter()
@@ -65,18 +65,15 @@ async fn proxies_list_builtins_nodes_provider_nodes_and_groups_without_ghosts() 
 }
 
 #[tokio::test]
-async fn a_provider_node_wins_a_name_it_shares_with_a_config_node() {
+async fn the_profiles_own_wins_a_name_it_shares_with_a_provider_node() {
     let rig = Rig::new(CONFIG);
-    let views = rig.out.views();
-    let (_, view) = views
-        .proxies
-        .iter()
-        .find(|(name, _)| name.as_ref() == "a")
-        .unwrap();
-    let ProxyView::Node(node) = view else {
-        panic!("a node");
-    };
-    assert_eq!(node.provider.as_deref(), Some("p"));
+    let views = rig.out.views(&Excerpt::default(), None);
+    let named = views.proxies.iter().filter(|(name, _)| &**name == "a");
+    let providers = named.map(|(_, view)| match view {
+        ProxyView::Node(node) => node.provider.as_deref(),
+        ProxyView::Group(_) => panic!("a node"),
+    });
+    assert_eq!(providers.collect::<Vec<_>>(), [None]);
 }
 
 #[tokio::test]
@@ -193,8 +190,9 @@ proxy-groups:
         "PASS-RULE",
         "a",
         "b",
-        "p_clash",
         "second_only",
+        "p_clash",
+        "shadow_group",
         "inner",
         "nested",
         "gone",
@@ -205,7 +203,7 @@ proxy-groups:
     ];
 
     let _ = crate::group::take_listing_calls();
-    let views = rig.out.views();
+    let views = rig.out.views(&Excerpt::default(), None);
     assert!(crate::group::take_listing_calls() > 0);
     let view_names: Vec<&str> = views
         .proxies
@@ -280,7 +278,7 @@ proxy-groups:
     assert_eq!(crate::group::take_listing_calls(), 0);
     assert_eq!(crate::group::take_url_test_scans(), 1);
     assert!(
-        !states
+        states
             .iter()
             .any(|state| state.name.as_ref() == "shadow_fb")
     );
@@ -308,7 +306,7 @@ proxy-groups: [{name: g, type: select, use: [p]}]",
     );
     let names: Vec<_> = rig
         .out
-        .views()
+        .views(&Excerpt::default(), None)
         .proxies
         .into_iter()
         .filter(|(name, _)| matches!(&**name, "same" | "between"))
@@ -316,6 +314,29 @@ proxy-groups: [{name: g, type: select, use: [p]}]",
         .collect();
     assert_eq!(names, ["between", "same"]);
     assert!(matches!(rig.resolve("same"), Resolved::Route(_)));
+}
+
+#[tokio::test]
+async fn a_node_the_core_does_not_run_hides_no_provider_node_of_its_name() {
+    let rig = Rig::new(
+        "proxies:
+  - {name: E, type: zerotier}
+proxy-providers:
+  p:
+    type: inline
+    payload:
+      - {name: first, type: direct}
+      - {name: E, type: direct}
+proxy-groups: [{name: g, type: select, use: [p]}]",
+    );
+    let views = rig.out.views(&Excerpt::default(), None);
+    let named = views.proxies.iter().find(|(name, _)| &**name == "E");
+    let Some((_, ProxyView::Node(node))) = named else {
+        panic!("E is not listed");
+    };
+    assert_eq!(node.provider.as_deref(), Some("p"));
+    rig.out.select("g", "E").await.unwrap();
+    assert_eq!(group(&rig, "g").now.as_deref(), Some("E"));
 }
 
 const LISTED: &str = "mesh:
@@ -351,6 +372,7 @@ proxy-providers:
       - {name: i1, type: trojan, server: example.com, port: 443, password: p}
       - {name: ut, type: direct}
       - {name: fb, type: zerotier}
+      - {name: gone, type: direct}
   emptied: {type: file, path: p.yaml, override: {override-expr: ['.udp = true']}}
 proxy-groups:
   - {name: sel, type: select, proxies: [a, REJECT-IMG, b, ut], use: [p, q]}
@@ -437,7 +459,7 @@ async fn a_profile_lists_the_same_without_a_core() {
         let loaded = provider.updated_at().is_some() && !is_inline;
         assert_eq!(listed.loaded, loaded, "{}", def.name);
     }
-    let mut views = rig.out.views();
+    let mut views = rig.out.views(&Excerpt::default(), None);
     for (_, view) in &mut views.proxies {
         if let ProxyView::Group(group) = view
             && group.kind != GroupKind::Select
@@ -459,4 +481,101 @@ async fn a_profile_lists_the_same_without_a_core() {
         assert_eq!(listed, shown);
     }
     assert_eq!(listing.views.proxies.len(), views.proxies.len());
+    let mut names = listing.views.proxies.iter().map(|(name, _)| &**name);
+    assert!(names.any(|name| name == "gone"));
+}
+
+/// One of every kind a `proxies` entry can be.
+const KINDS: [&str; 26] = [
+    "direct",
+    "reject",
+    "dns",
+    "rematch, target-rematch-name: next",
+    "easytier, network-name: n, peers: ['tcp://192.0.2.1:11010']",
+    "ss, cipher: aes-128-gcm, password: p",
+    "vmess, uuid: 6d2b0c0e-0000-4000-8000-000000000000, alterId: 0, cipher: auto",
+    "vless, uuid: 6d2b0c0e-0000-4000-8000-000000000000",
+    "trojan, password: p",
+    "hysteria2, password: p",
+    "tuic, uuid: 6d2b0c0e-0000-4000-8000-000000000000, password: p",
+    "anytls, password: p",
+    "socks5",
+    "gost-relay",
+    "http",
+    "wireguard, ip: 192.0.2.2, private-key: AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE=, \
+     public-key: AgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgI=",
+    "masque, ip: 192.0.2.2, private-key: MHcCAQEEIJvmSoIhlrpkMecfzJjNhndlGOby9WBa2s4c\
+     ecKmKmQsoAoGCCqGSM49AwEHoUQDQgAE9cwRjWpdJrR7Yt54W562b0Xf6WChF+2ZzEMPWpw95IfTftqP\
+     Mtxeu1KhbxEZjfOAQ86vYcZlG5WqgbsKHUYSTA==, \
+     public-key: MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAE9cwRjWpdJrR7Yt54W562b0Xf6WCh\
+     F+2ZzEMPWpw95IfTftqPMtxeu1KhbxEZjfOAQ86vYcZlG5WqgbsKHUYSTA==",
+    "openvpn, username: u, password: p, ca: \"-----BEGIN CERTIFICATE-----\\nMIIBTTCB9KADAgECAhQSlddpZU0dwRUfgaDkHxDG5Z9f3zAKBggqhkjOPQQDAjAM\\nMQowCAYDVQQDDAF0MCAXDTI2MTIyNzAwMzExOFoYDzIxMjYxMjAzMDAzMTE4WjAM\\nMQowCAYDVQQDDAF0MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEXbVaL42QEYlk\\nyIpHxpra7xO3dbaRaX3TiARuwKQtlhEPqZSbXHC6r7MXQn12xRkArl8Ck3e51/d7\\npiSHM3/cjKMyMDAwHQYDVR0OBBYEFO6JVMyj1eCuB39FZekl5LeGpgcBMA8GA1Ud\\nEwEB/wQFMAMBAf8wCgYIKoZIzj0EAwIDSAAwRQIgYjl5xQ930XL9MqXCBLfbrr2L\\nig8MgkSQ7bm4dSBTELQCIQCJkfIddqgMj/6yQCyUeR8x/+r7l6c0eb90uX2be9jp\\nlg==\\n-----END CERTIFICATE-----\"",
+    "hysteria, auth-str: p, up: 10, down: 10",
+    "ssr, cipher: aes-128-ctr, password: p, obfs: plain, protocol: origin",
+    "snell, psk: secret, version: 4",
+    "mieru, transport: TCP, username: u, password: p",
+    "ssh, username: u, password: p",
+    "shadowquic, username: u, password: p",
+    "naive, username: u, password: p",
+    "trusttunnel, username: u, password: p",
+];
+
+#[tokio::test]
+async fn every_kind_lists_its_dialer_the_same_without_a_core() {
+    use concord_config::listing::{Listing, ListingOptions};
+
+    let mut yaml = "proxy-providers:
+  p:
+    type: inline
+    override: {dialer-proxy: over}
+    payload:
+      - {name: overridden, type: socks5, server: 127.0.0.1, port: 1, dialer-proxy: via}
+proxies:
+  - {name: via, type: socks5, server: 127.0.0.1, port: 1}
+  - {name: over, type: socks5, server: 127.0.0.1, port: 1}
+"
+    .to_owned();
+    for (index, kind) in KINDS.iter().enumerate() {
+        yaml += &format!(
+            "  - {{name: k{index}, type: {kind}, server: 127.0.0.1, port: 1, dialer-proxy: via}}\n"
+        );
+    }
+    let profile = profile(&yaml);
+    let options = ListingOptions {
+        capabilities: &Capabilities::full(),
+        default_url: &Default::default(),
+        picks: &Default::default(),
+    };
+    let listing = Listing::of(&profile, &options, |_| None).unwrap();
+    let rig = Rig::real(&profile, &[]);
+    let _ = rig.out.provider("p").unwrap().initial().await;
+    let running = rig.out.views(&Excerpt::default(), None);
+    let dialers = |views: &concord_config::listing::ProxyViews| -> std::collections::BTreeMap<String, Option<String>> {
+        let nodes = views.proxies.iter().filter_map(|(name, view)| match view {
+            ProxyView::Node(node) => Some((name, node)),
+            ProxyView::Group(_) => None,
+        });
+        nodes
+            .map(|(name, node)| {
+                (
+                    name.to_string(),
+                    node.dialer_proxy.as_deref().map(str::to_owned),
+                )
+            })
+            .collect()
+    };
+    let listed = dialers(&listing.views);
+    assert_eq!(listed, dialers(&running));
+    assert_eq!(listed["via"], None);
+    assert_eq!(listed["overridden"].as_deref(), Some("over"));
+    for (index, kind) in KINDS.iter().enumerate() {
+        let name = format!("k{index}");
+        assert_eq!(
+            listed[&name].as_deref(),
+            (index >= 5).then_some("via"),
+            "{kind}"
+        );
+        let def = profile.proxies.iter().find(|def| def.name == name).unwrap();
+        assert_eq!(def.uses_dialer(), index >= 4, "{kind}");
+    }
 }

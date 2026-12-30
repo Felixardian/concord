@@ -20,6 +20,8 @@ mod simple_obfs;
 mod simple_obfs_server;
 mod singmux;
 mod v2ray_plugin;
+#[cfg(test)]
+mod wire_gate;
 pub mod ws;
 mod xhttp;
 
@@ -27,13 +29,14 @@ use std::io;
 use std::sync::Arc;
 use std::time::Duration;
 
-use concord_common::{BoxStream, DialCx, DialEnv, Initiator, Tasks};
+use concord_common::{BoxStream, DialCx, DialEnv, IdleConnections, Initiator, Tasks};
 use concord_tls::TlsConnector;
 use futures_util::future::BoxFuture;
 
 pub use gun::{GrpcOptions, GunClient};
 pub use h2_transport::H2Options;
 pub use http_obfs::HttpOptions;
+pub use http1::HeadReader;
 pub use outgoing::Outgoing;
 pub use shadowtls::{
     Accepted as ShadowTlsAccepted, DEFAULT_ALPN, Dial as ShadowTlsDial, HandshakeTarget,
@@ -43,15 +46,15 @@ pub use shadowtls::{
 pub use simple_obfs::{ObfsMode, ObfsOptions};
 pub use simple_obfs_server::wrap_simple_obfs_server;
 pub use singmux::{
-    BRUTAL_EXCHANGE_DOMAIN, Brutal, MAX_INCOMING_STREAMS, MuxDialFn, MuxProtocol, MuxStreamKind,
+    BRUTAL_EXCHANGE_DOMAIN, MAX_INCOMING_STREAMS, MuxDialFn, MuxProtocol, MuxStreamKind,
     MuxStreamRequest, OnMuxStream, SING_MUX_HOST, SING_MUX_PORT, SingMuxClient, SingMuxOptions,
-    serve_session as serve_mux_session,
+    brutal_response, serve_session as serve_mux_session,
 };
 pub use v2ray_plugin::V2rayPluginOptions;
 pub use ws::WsOptions;
 pub use xhttp::{
-    QuicDialFn, XhttpClient, XhttpDial, XhttpDownload, XhttpOptions, XhttpReuse, XhttpServer,
-    XhttpSide,
+    QuicDialFn, XhttpClient, XhttpClientOptions, XhttpDial, XhttpDownload, XhttpOptions,
+    XhttpReuse, XhttpServer, XhttpSide,
 };
 
 #[cfg(feature = "fuzzing")]
@@ -178,6 +181,25 @@ pub enum Layer {
     ShadowTls(Arc<ShadowTlsClient>),
 }
 
+impl Layer {
+    /// The connections of a layer that dials for itself.
+    fn pool(&self) -> Option<&dyn IdleConnections> {
+        match self {
+            Layer::Grpc(client) => Some(client.idle()),
+            Layer::Xhttp(client) => Some(&**client),
+            Layer::Ws(_)
+            | Layer::H2(_)
+            | Layer::Http(_)
+            | Layer::SimpleObfs(_)
+            | Layer::V2rayPlugin(_)
+            | Layer::GostPlugin(_)
+            | Layer::Smux
+            | Layer::Tls(_)
+            | Layer::ShadowTls(_) => None,
+        }
+    }
+}
+
 #[derive(Clone)]
 pub struct TransportStack {
     layers: Vec<Layer>,
@@ -230,8 +252,12 @@ impl TransportStack {
         }
     }
 
+    pub fn idle(&self) -> Option<&dyn IdleConnections> {
+        self.layers.iter().find_map(Layer::pool)
+    }
+
     pub fn owns_dial(&self) -> bool {
-        matches!(self.layers.first(), Some(Layer::Grpc(_) | Layer::Xhttp(_)))
+        self.layers.first().and_then(Layer::pool).is_some()
     }
 
     pub async fn apply(

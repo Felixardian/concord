@@ -93,6 +93,15 @@ async fn h3_settings_legacy_switch_adds_the_exact_warp_setting_bytes() {
 
 #[tokio::test]
 async fn h3_cf_connect_ip_is_decoded_from_a_real_request_stream() {
+    decodes_a_protocol(h3::ext::Protocol::CF_CONNECT_IP, "cf-connect-ip").await;
+}
+
+#[tokio::test]
+async fn h3_connect_ip_is_decoded_from_a_real_request_stream() {
+    decodes_a_protocol(h3::ext::Protocol::CONNECT_IP, "connect-ip").await;
+}
+
+async fn decodes_a_protocol(protocol: h3::ext::Protocol, token: &'static str) {
     let (server, client, addr) = endpoints();
     let serving = tokio::spawn(async move {
         let conn = server.accept().await.unwrap().await.unwrap();
@@ -110,7 +119,7 @@ async fn h3_cf_connect_ip_is_decoded_from_a_real_request_stream() {
                 .get::<h3::ext::Protocol>()
                 .unwrap()
                 .as_str(),
-            "cf-connect-ip"
+            token
         );
         assert_eq!(request.headers()["capsule-protocol"], "?1");
         stream.send_response(http::Response::new(())).await.unwrap();
@@ -136,9 +145,7 @@ async fn h3_cf_connect_ip_is_decoded_from_a_real_request_stream() {
         .header("capsule-protocol", "?1")
         .body(())
         .unwrap();
-    request
-        .extensions_mut()
-        .insert(h3::ext::Protocol::CF_CONNECT_IP);
+    request.extensions_mut().insert(protocol);
     let mut stream = requests.send_request(request).await.unwrap();
     let response = tokio::time::timeout(std::time::Duration::from_secs(5), stream.recv_response())
         .await
@@ -248,6 +255,11 @@ async fn h3_settings_omit_disabled_extensions_only_when_opted_in() {
 }
 
 async fn peer_datagram_support(control: &'static [u8]) -> bool {
+    peer_support(control).await.0
+}
+
+/// Whether a server that sends `control` takes datagrams, and extended CONNECT.
+async fn peer_support(control: &'static [u8]) -> (bool, Option<bool>) {
     let (server, client, addr) = endpoints();
     let (peer, conn) = tokio::join!(
         async { server.accept().await.unwrap().await.unwrap() },
@@ -263,6 +275,7 @@ async fn peer_datagram_support(control: &'static [u8]) -> bool {
         early.is_pending(),
         "answered before the peer's SETTINGS: {early:?}"
     );
+    assert_eq!(driver.peer_extended_connect(), None);
     let mut settings = peer.open_uni().await.unwrap();
     settings.write_all(control).await.unwrap();
     let support = tokio::time::timeout(
@@ -273,7 +286,18 @@ async fn peer_datagram_support(control: &'static [u8]) -> bool {
     .unwrap()
     .unwrap();
     drop(settings);
-    support
+    (support, driver.peer_extended_connect())
+}
+
+#[tokio::test]
+async fn a_client_learns_whether_the_server_takes_extended_connect() {
+    for (control, takes) in [
+        (&[0x00, 0x04, 0x02, 0x08, 0x01][..], true),
+        (&[0x00, 0x04, 0x02, 0x08, 0x00][..], false),
+        (&[0x00, 0x04, 0x00][..], false),
+    ] {
+        assert_eq!(peer_support(control).await.1, Some(takes));
+    }
 }
 
 #[tokio::test]
@@ -281,6 +305,34 @@ async fn peer_datagram_support_is_answered_from_the_peers_settings_once_they_arr
     assert!(peer_datagram_support(&[0x00, 0x04, 0x02, 0x33, 0x01]).await);
     assert!(!peer_datagram_support(&[0x00, 0x04, 0x02, 0x33, 0x00]).await);
     assert!(!peer_datagram_support(&[0x00, 0x04, 0x00]).await);
+}
+
+#[tokio::test]
+async fn a_server_learns_datagram_support_from_the_clients_settings() {
+    for (settings, support) in [
+        (&[0x00, 0x04, 0x02, 0x33, 0x01][..], true),
+        (&[0x00, 0x04, 0x00][..], false),
+    ] {
+        let (server, client, addr) = endpoints();
+        let (accepted, client) = tokio::join!(
+            async { server.accept().await.unwrap().await.unwrap() },
+            async { client.connect(addr, "localhost").unwrap().await.unwrap() },
+        );
+        let mut h3 =
+            h3::server::Connection::<_, bytes::Bytes>::new(h3_quinn::Connection::new(accepted))
+                .await
+                .unwrap();
+        let early =
+            std::future::poll_fn(|cx| std::task::Poll::Ready(h3.poll_peer_datagrams(cx))).await;
+        assert!(early.is_pending());
+        let mut control = client.open_uni().await.unwrap();
+        control.write_all(settings).await.unwrap();
+        let learnt = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            std::future::poll_fn(|cx| h3.poll_peer_datagrams(cx)),
+        );
+        assert_eq!(learnt.await.unwrap().unwrap(), support);
+    }
 }
 
 #[tokio::test]
@@ -314,4 +366,47 @@ async fn a_goaway_shows_before_the_next_request_is_asked_for() {
     });
     let seen = tokio::time::timeout(std::time::Duration::from_secs(5), seen);
     assert!(seen.await.unwrap());
+}
+
+/// A peer sends as many fields as the bytes it is allowed hold, more than a `HeaderMap` does.
+#[tokio::test]
+async fn a_message_with_more_fields_than_a_header_map_holds_is_refused() {
+    let mut fields = http::HeaderMap::new();
+    for _ in 0..30_000 {
+        fields.append("a", http::HeaderValue::from_static(""));
+    }
+    let (server, client, addr) = endpoints();
+    let too_many = fields.clone();
+    let serving = tokio::spawn(async move {
+        let conn = server.accept().await.unwrap().await.unwrap();
+        let mut h3 = h3::server::builder()
+            .max_field_section_size(1 << 20)
+            .build::<_, bytes::Bytes>(h3_quinn::Connection::new(conn))
+            .await
+            .unwrap();
+        let request = h3.accept().await.unwrap().unwrap();
+        assert!(request.resolve_request().await.is_err());
+        let request = h3.accept().await.unwrap().unwrap();
+        let (_, mut stream) = request.resolve_request().await.unwrap();
+        let mut response = http::Response::new(());
+        *response.headers_mut() = too_many;
+        stream.send_response(response).await.unwrap();
+        stream.finish().await.unwrap();
+        let _ = h3.accept().await;
+    });
+    let conn = client.connect(addr, "localhost").unwrap().await.unwrap();
+    let (mut driver, mut requests) = h3::client::new(h3_quinn::Connection::new(conn))
+        .await
+        .unwrap();
+    let driving = tokio::spawn(async move { driver.wait_idle().await });
+    let mut request = http::Request::get("https://localhost/").body(()).unwrap();
+    *request.headers_mut() = fields;
+    let mut refused = requests.send_request(request).await.unwrap();
+    assert!(refused.recv_response().await.is_err());
+    let request = http::Request::get("https://localhost/").body(()).unwrap();
+    let mut answered = requests.send_request(request).await.unwrap();
+    assert!(answered.recv_response().await.is_err());
+    drop((refused, answered, requests));
+    driving.await.unwrap();
+    serving.await.unwrap();
 }

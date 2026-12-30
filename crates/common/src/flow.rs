@@ -1,4 +1,3 @@
-use std::future::poll_fn;
 use std::io;
 use std::net::IpAddr;
 use std::sync::Arc;
@@ -10,6 +9,7 @@ use crate::addr::Address;
 use crate::meta::{FlowMeta, UdpFlow};
 use crate::packet::{SendFuture, UdpPayload};
 use crate::stream::BoxStream;
+use crate::waiters::{Ticket, send_future};
 
 pub trait FlowHandler: Send + Sync + 'static {
     fn handle_tcp(&self, meta: FlowMeta, stream: BoxStream);
@@ -22,13 +22,20 @@ pub trait FlowHandler: Send + Sync + 'static {
     }
 
     /// [`handle_tcp`](Self::handle_tcp) for a flow whose client waits to hear whether it
-    /// connects; the default only hands the flow to `handle_tcp`. `stream` answers success on
+    /// connects; the default only hands the flow on without it. `stream` answers success on
     /// its first read, write or flush, so a handler that dials first does none of these until
     /// the dial is done. For a stream it could not connect, it refuses `answer` with the dial's
     /// error and then shuts `stream` down, which sends the refusal while no reply has begun; a
-    /// stream dropped instead only closes.
-    fn handle_tcp_answering(&self, meta: FlowMeta, stream: BoxStream, _answer: Box<dyn Answer>) {
-        self.handle_tcp(meta, stream);
+    /// stream dropped instead only closes. `scope` ends it as in
+    /// [`handle_tcp_scoped`](Self::handle_tcp_scoped).
+    fn handle_tcp_answering(
+        &self,
+        meta: FlowMeta,
+        stream: BoxStream,
+        _answer: Box<dyn Answer>,
+        scope: CancellationToken,
+    ) {
+        self.handle_tcp_scoped(meta, stream, scope);
     }
 
     /// `reply` is borrowed: a handler clones it only when it keeps a different one.
@@ -41,10 +48,10 @@ pub trait FlowHandler: Send + Sync + 'static {
         false
     }
 
-    /// Runs `round`, whose `handle_udp` calls on this thread may hold datagrams back so they
-    /// leave together when it returns. Rounds do not nest.
-    fn udp_round(&self, round: &mut dyn FnMut()) {
-        round();
+    /// Reads `round` to its end. Its `handle_udp` calls on this thread may hold datagrams back so
+    /// they leave together each time [`UdpRound::read`] returns. Rounds do not nest.
+    fn udp_round(&self, round: &mut dyn UdpRound) {
+        while round.read() {}
     }
 
     /// Opens an explicit UDP association handle whose flows and sessions end on
@@ -64,6 +71,16 @@ pub trait FlowHandler: Send + Sync + 'static {
     fn open_udp_assoc_fixed(&self) -> Option<Arc<dyn UdpAssoc>> {
         None
     }
+}
+
+/// One receive round of a reader that hands over many datagrams at once.
+pub trait UdpRound {
+    /// True when the round goes on: what was held back is sent before the next call, which
+    /// reads over [`buffer`](Self::buffer).
+    fn read(&mut self) -> bool;
+
+    /// What the ranges of [`RoundPayload::keep`](crate::packet::RoundPayload::keep) point into.
+    fn buffer(&self) -> &[u8];
 }
 
 /// Dedicated UDP association handle bound to one inbound association (such as SOCKS5 UDP
@@ -106,16 +123,18 @@ pub trait Answer: Send + 'static {
 }
 
 pub trait UdpReply: Send + Sync + 'static {
-    /// `from` is the address the application sent to, restored from fake-ip.
+    /// `from` is the address the application sent to, restored from fake-ip. `ticket` is as in
+    /// [`PacketSession::poll_send_with`](crate::PacketSession::poll_send_with).
     fn poll_write_back(
         &self,
         cx: &mut Context<'_>,
+        ticket: Option<&mut Ticket>,
         payload: &[u8],
         from: &Address,
     ) -> Poll<io::Result<()>>;
 
     fn write_back<'a>(&'a self, payload: &'a [u8], from: &'a Address) -> SendFuture<'a> {
-        Box::pin(poll_fn(move |cx| self.poll_write_back(cx, payload, from)))
+        send_future(move |cx, ticket| self.poll_write_back(cx, ticket, payload, from))
     }
 
     /// The session behind this reply has ended, so what it holds for the client can go.

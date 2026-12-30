@@ -1,4 +1,4 @@
-use std::net::{IpAddr, SocketAddr};
+use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -6,7 +6,7 @@ pub use concord_common::dns_relay::DnsHijack;
 use concord_common::dns_relay::{self, DNS_TIMEOUT};
 use tokio::io::{AsyncRead, AsyncWrite};
 
-use crate::options::Prefix;
+use crate::options::{Prefix, next_host};
 
 const READ_TIMEOUT: Duration = Duration::from_secs(10);
 
@@ -45,16 +45,10 @@ impl DnsMatcher {
     /// Adds the address after each interface address, where the Go listener also answers.
     pub fn with_interface_addresses(mut self, addresses: &[Prefix]) -> Self {
         for prefix in addresses {
-            if let Some(next) = prefix.next_host() {
+            if let Some(next) = next_host(prefix) {
                 self.rules.push(SocketAddr::new(next, 53));
             }
         }
-        self
-    }
-
-    pub fn with_servers(mut self, servers: &[IpAddr]) -> Self {
-        self.rules
-            .extend(servers.iter().map(|ip| SocketAddr::new(*ip, 53)));
         self
     }
 
@@ -133,8 +127,7 @@ mod tests {
     #[test]
     fn only_the_entries_of_the_list_are_listed() {
         let m = matcher(&["1.1.1.1:53"])
-            .with_interface_addresses(&[Prefix::parse("198.18.0.1/30").unwrap()])
-            .with_servers(&["9.9.9.9".parse().unwrap()]);
+            .with_interface_addresses(&[Prefix::parse("198.18.0.1/30").unwrap()]);
         assert_eq!(m.listed(), ["1.1.1.1:53".parse().unwrap()]);
         assert!(m.matches("198.18.0.2:53".parse().unwrap()));
     }
@@ -167,8 +160,6 @@ mod tests {
             .with_interface_addresses(&[Prefix::parse("198.18.0.1/30").unwrap()]);
         assert!(m.matches("198.18.0.2:53".parse().unwrap()));
         assert!(!m.matches("198.18.0.2:54".parse().unwrap()));
-        let m = DnsMatcher::default().with_servers(&["10.0.0.9".parse().unwrap()]);
-        assert!(m.matches("10.0.0.9:53".parse().unwrap()));
     }
 
     #[tokio::test]

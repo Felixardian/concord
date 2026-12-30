@@ -183,10 +183,6 @@ fn choice<T>(text: String, parse: impl Fn(&str) -> Option<T>, key: &str, what: &
 }
 
 impl General {
-    pub fn from_map(map: &Map) -> Result<General> {
-        Ok(General::read(map)?.0)
-    }
-
     /// A port out of range leaves its listener closed; another number out of range takes its
     /// default. Both are returned as notes.
     pub fn read(map: &Map) -> Result<(General, Vec<Ignored>)> {
@@ -268,12 +264,13 @@ mod tests {
     use crate::keys::general_defaults;
     use serde_json::json;
 
+    fn read(map: &Map) -> Result<General> {
+        Ok(General::read(map)?.0)
+    }
+
     #[test]
     fn defaults_round_trip_through_the_typed_form() {
-        assert_eq!(
-            General::from_map(&general_defaults()).unwrap(),
-            General::default()
-        );
+        assert_eq!(read(&general_defaults()).unwrap(), General::default());
     }
 
     #[test]
@@ -283,14 +280,14 @@ mod tests {
             "external-controller-cors".into(),
             json!({"allow-origins": ["https://board.example"]}),
         );
-        let cors = General::from_map(&map).unwrap().external_controller_cors;
+        let cors = read(&map).unwrap().external_controller_cors;
         assert_eq!(cors.allow_origins, ["https://board.example"]);
         assert!(cors.allow_private_network);
         map.insert(
             "external-controller-cors".into(),
             json!({"allow-origins": [], "allow-private-network": false}),
         );
-        let cors = General::from_map(&map).unwrap().external_controller_cors;
+        let cors = read(&map).unwrap().external_controller_cors;
         assert_eq!(cors.allow_origins, ["*"]);
         assert!(!cors.allow_private_network);
     }
@@ -302,7 +299,7 @@ mod tests {
         map.insert("allow-lan".into(), json!("true"));
         map.insert("mode".into(), json!("Global"));
         map.insert("authentication".into(), json!(["a:b:c", "nocolon"]));
-        let general = General::from_map(&map).unwrap();
+        let general = read(&map).unwrap();
         assert_eq!(general.listen.mixed_port, 7890);
         assert!(general.listen.allow_lan);
         assert_eq!(general.mode, TunnelMode::Global);
@@ -322,23 +319,20 @@ mod tests {
             "skip-auth-prefixes".into(),
             json!(["127.0.0.1/8", "::1/128"]),
         );
-        let general = General::from_map(&map).unwrap();
+        let general = read(&map).unwrap();
         assert_eq!(general.listen.skip_auth_prefixes.len(), 2);
         map.insert("skip-auth-prefixes".into(), json!(["127.0.0.1"]));
-        assert!(General::from_map(&map).is_err());
+        assert!(read(&map).is_err());
     }
 
     #[test]
     fn the_lan_keys_follow_mihomo() {
-        let defaults = General::from_map(&general_defaults()).unwrap();
+        let defaults = read(&general_defaults()).unwrap();
         assert_eq!(defaults.listen.bind_address, "*");
         assert_eq!(defaults.listen.lan_allowed_ips, everywhere());
         assert!(defaults.listen.lan_disallowed_ips.is_empty());
         assert_eq!(
-            General::from_map(&Map::new())
-                .unwrap()
-                .listen
-                .lan_allowed_ips,
+            read(&Map::new()).unwrap().listen.lan_allowed_ips,
             everywhere()
         );
 
@@ -349,20 +343,14 @@ mod tests {
             json!(["192.168.0.0/16", "fd00::/8"]),
         );
         map.insert("lan-disallowed-ips".into(), json!(["192.168.1.1/32"]));
-        let general = General::from_map(&map).unwrap();
+        let general = read(&map).unwrap();
         assert_eq!(general.listen.bind_address, "192.168.1.2");
         assert_eq!(general.listen.lan_allowed_ips.len(), 2);
         assert_eq!(general.listen.lan_disallowed_ips.len(), 1);
 
         map.insert("lan-allowed-ips".into(), serde_json::Value::Null);
-        assert!(
-            General::from_map(&map)
-                .unwrap()
-                .listen
-                .lan_allowed_ips
-                .is_empty()
-        );
+        assert!(read(&map).unwrap().listen.lan_allowed_ips.is_empty());
         map.insert("lan-disallowed-ips".into(), json!(["192.168.1.1"]));
-        assert!(General::from_map(&map).is_err());
+        assert!(read(&map).is_err());
     }
 }

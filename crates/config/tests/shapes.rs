@@ -2,11 +2,9 @@
 //! which refuse it at neither point.
 
 use concord_config::proxy::Transport;
-use concord_config::raw::RawConfig;
 use concord_config::{
     Capabilities, ConfigError, LoadOptions, Platform, ProxyKind, load_raw, load_str, parse_raw_str,
 };
-use serde_json::{Value, json};
 
 fn read(text: &str) -> Option<ConfigError> {
     parse_raw_str(text).err()
@@ -328,97 +326,6 @@ fn values_the_load_does_not_refuse_still_read_and_load() {
     ]);
 }
 
-type Edit = fn(&mut RawConfig, Value);
-
-const EDITS: [(&str, &str, Edit); 5] = [
-    ("general", "ipv6", |raw, value| {
-        raw.general_mut().insert("ipv6".into(), value);
-    }),
-    ("dns", "prefer-h3", |raw, value| {
-        raw.dns_mut().insert("prefer-h3".into(), value);
-    }),
-    ("tun", "strict-route", |raw, value| {
-        raw.tun_mut().insert("strict-route".into(), value);
-    }),
-    ("sniffer", "parse-pure-ip", |raw, value| {
-        raw.sniffer_mut().insert("parse-pure-ip".into(), value);
-    }),
-    ("ntp", "enable", |raw, value| {
-        raw.ntp_mut().insert("enable".into(), value);
-    }),
-];
-
-fn switches(raw: RawConfig) -> Result<[bool; 5], ConfigError> {
-    let profile = load_raw(raw, &LoadOptions::default())?;
-    Ok([
-        profile.general.ipv6,
-        profile.dns.prefer_h3,
-        profile.tun.strict_route,
-        profile.sniffer.parse_pure_ip,
-        profile.ntp.enable,
-    ])
-}
-
-const ALL_ON: &str = "ipv6: true\ndns: {prefer-h3: true}\ntun: {strict-route: true}\nsniffer: {parse-pure-ip: true}\nntp: {enable: true}";
-
-#[test]
-fn a_section_changed_after_reading_loads_as_changed() {
-    let read = parse_raw_str(ALL_ON).unwrap();
-    assert_eq!(switches(read.clone()), Ok([true; 5]));
-    let mut wrong = Vec::new();
-    for (index, (section, key, edit)) in EDITS.into_iter().enumerate() {
-        let mut raw = read.clone();
-        edit(&mut raw, json!(false));
-        let mut expected = [true; 5];
-        expected[index] = false;
-        let loaded = switches(raw);
-        if loaded != Ok(expected) {
-            wrong.push(format!("{section}.{key}: {loaded:?}"));
-        }
-    }
-    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
-    assert_eq!(switches(read), Ok([true; 5]));
-}
-
-#[test]
-fn a_section_made_wrong_after_reading_is_refused() {
-    let read = parse_raw_str(ALL_ON).unwrap();
-    let mut wrong = Vec::new();
-    for (section, key, edit) in EDITS {
-        let mut raw = read.clone();
-        edit(&mut raw, json!([{}]));
-        match switches(raw) {
-            Err(err) if err.to_string().contains(key) => {}
-            loaded => wrong.push(format!("{section}.{key}: {loaded:?}")),
-        }
-    }
-    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
-}
-
-#[test]
-fn a_section_replaced_after_reading_loads_as_replaced() {
-    let mut raw = parse_raw_str(ALL_ON).unwrap();
-    let section = |value: Value| value.as_object().unwrap().clone();
-    let mut general = raw.general().clone();
-    general.insert("ipv6".into(), json!(false));
-    *raw.general_mut() = general;
-    *raw.dns_mut() = section(json!({"default-nameserver": ["1.1.1.1"]}));
-    *raw.tun_mut() = section(json!({}));
-    *raw.sniffer_mut() = section(json!({}));
-    *raw.ntp_mut() = section(json!({}));
-    let profile = load_raw(raw, &LoadOptions::default()).unwrap();
-    assert_eq!(
-        [
-            profile.general.ipv6,
-            profile.dns.prefer_h3,
-            profile.tun.strict_route,
-            profile.sniffer.parse_pure_ip,
-            profile.ntp.enable,
-        ],
-        [false; 5]
-    );
-}
-
 #[test]
 fn a_null_in_an_integer_list_is_left_to_the_apply() {
     assert_refused_on_apply(&[
@@ -561,7 +468,14 @@ fn an_integer_written_as_a_float_is_read_and_text_keeps_its_spelling() {
         );
         load_str(&text, &options)
     };
-    for (written, expected) in [("30.0", 30), ("30.5", 30), ("1e3", 1000), ("\"30.0\"", 30)] {
+    for (written, expected) in [
+        ("30.0", 30),
+        ("30.5", 30),
+        ("1e3", 1000),
+        ("\"30.0\"", 30),
+        ("-1", -1),
+        ("2147483648", 2_147_483_648),
+    ] {
         let profile = load(written).unwrap_or_else(|err| panic!("{written}: {err}"));
         let [ss, vless] = profile.proxies.as_slice() else {
             panic!("{written}: {:?}", profile.proxies);

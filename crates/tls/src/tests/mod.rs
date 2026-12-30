@@ -18,6 +18,7 @@ mod reality_answer;
 mod reality_probe;
 mod reality_serve;
 mod reality_server;
+mod record_ciphers;
 mod server_records;
 mod split;
 pub(crate) mod support;

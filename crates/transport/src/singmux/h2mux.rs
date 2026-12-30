@@ -10,8 +10,8 @@ use tokio::time::Instant;
 
 use super::MuxSession;
 use crate::h2io::{
-    H2Body, H2Conn, INITIAL_MAX_SEND_STREAMS, Incoming, STREAM_WINDOW, StreamGuard, by_deadline,
-    h2_io_error, open_timed_out, reserve_stream, spawn_handshake,
+    H2Conn, INITIAL_MAX_SEND_STREAMS, STREAM_WINDOW, StreamGuard, by_deadline, h2_io_error,
+    open_timed_out, reserve_stream, spawn_handshake,
 };
 use crate::server;
 use crate::session_pool::Pooled;
@@ -48,13 +48,11 @@ pub(super) async fn serve(io: BoxStream, on_stream: &(dyn Fn(BoxStream) + Send +
         io,
         deadline,
         server::IDLE,
-        |request, mut respond, count| {
-            let Ok(send) = respond.send_response(http::Response::new(()), false) else {
-                return;
-            };
-            let body = H2Body::new(send, Incoming::Body(request.into_body()))
-                .holding(server::count_stream(count));
-            on_stream(Box::new(body));
+        |request, respond, count| {
+            let body = request.into_body();
+            if let Some(body) = server::answer(respond, http::Response::new(()), body) {
+                on_stream(Box::new(body.holding(server::count_stream(count))));
+            }
         },
     )
     .await;

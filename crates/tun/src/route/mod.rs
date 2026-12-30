@@ -10,6 +10,7 @@ mod desktop;
 #[cfg(windows)]
 #[allow(unsafe_code, reason = "IP Helper is a C API")]
 mod ip_helper;
+mod keep;
 mod linux;
 mod ranges;
 #[cfg(any(windows, test))]
@@ -27,6 +28,7 @@ use std::net::IpAddr;
 use std::ops::Range;
 
 use async_trait::async_trait;
+use futures_util::stream::BoxStream;
 
 use crate::options::{Prefix, TunOptions};
 use crate::runner::SelfExclusion;
@@ -323,6 +325,14 @@ pub trait RouteBackend: Send {
             "this route backend cannot list policy rules",
         ))
     }
+
+    /// Yields when a rule of one of `priorities` may have been deleted since this was called.
+    fn rule_deletions(&mut self, _priorities: Vec<u32>) -> io::Result<BoxStream<'static, ()>> {
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "this route backend cannot watch policy rules",
+        ))
+    }
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -343,6 +353,7 @@ pub struct RouteSession<B: RouteBackend> {
     plan: Plan,
     /// The steps that went in.
     held: BTreeSet<usize>,
+    deletions: Option<BoxStream<'static, ()>>,
 }
 
 impl<B: RouteBackend> RouteSession<B> {
@@ -351,6 +362,7 @@ impl<B: RouteBackend> RouteSession<B> {
             backend,
             plan,
             held: BTreeSet::new(),
+            deletions: None,
         }
     }
 
@@ -370,6 +382,8 @@ impl<B: RouteBackend> RouteSession<B> {
         if removed > 0 {
             notes.push(format!("removed {removed} stale policy rules"));
         }
+        // After the clearing, whose own deletions it would report, and before the first rule.
+        self.watch_rules();
         self.add(at..self.plan.steps.len(), owner, &mut notes)
             .await?;
         Ok(notes)

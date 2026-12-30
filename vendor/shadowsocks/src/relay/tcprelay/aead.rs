@@ -50,6 +50,8 @@ use crate::{
     crypto::{CipherKind, v1::Cipher},
 };
 
+use super::opener::ChunkCipher;
+
 /// AEAD packet payload must be smaller than 0x3FFF
 pub const MAX_PACKET_SIZE: usize = 0x3FFF;
 
@@ -93,7 +95,7 @@ enum DecryptReadState {
 /// Reader wrapper that will decrypt data automatically
 pub struct DecryptedReader {
     state: DecryptReadState,
-    cipher: Option<Cipher>,
+    cipher: Option<ChunkCipher<Cipher>>,
     buffer: BytesMut,
     method: CipherKind,
     salt: Option<Bytes>,
@@ -116,7 +118,7 @@ impl DecryptedReader {
         } else {
             Self {
                 state: DecryptReadState::ReadLength,
-                cipher: Some(Cipher::new(method, key, &[])),
+                cipher: Some(ChunkCipher::<Cipher>::new(method, key, &[])),
                 buffer: BytesMut::with_capacity(2 + method.tag_len()),
                 method,
                 salt: None,
@@ -162,9 +164,13 @@ impl DecryptedReader {
                     }
                 },
                 DecryptReadState::ReadData { length } => {
-                    ready!(self.poll_read_data(cx, context, stream, length))?;
+                    let before = buf.filled().len();
+                    ready!(self.poll_read_data(cx, context, stream, length, buf))?;
 
                     self.state = DecryptReadState::BufferedData { pos: 0 };
+                    if buf.filled().len() > before {
+                        return Ok(()).into();
+                    }
                 }
                 DecryptReadState::BufferedData { ref mut pos } => {
                     if *pos < self.buffer.len() {
@@ -205,7 +211,7 @@ impl DecryptedReader {
 
         trace!("got AEAD salt {:?}", ByteStr::new(salt));
 
-        let cipher = Cipher::new(self.method, key, salt);
+        let cipher = ChunkCipher::<Cipher>::new(self.method, key, salt);
 
         self.cipher = Some(cipher);
 
@@ -218,7 +224,12 @@ impl DecryptedReader {
     {
         let length_len = 2 + self.method.tag_len();
 
-        let n = ready!(self.poll_read_exact(cx, stream, length_len))?;
+        let read = self.poll_read_exact(cx, stream, length_len);
+        // Concord: nothing of the next chunk has come, so what the last one needed is freed.
+        if read.is_pending() && self.buffer.is_empty() && self.buffer.capacity() > length_len {
+            self.buffer = BytesMut::with_capacity(length_len);
+        }
+        let n = ready!(read)?;
         if n == 0 {
             return Ok(None).into();
         }
@@ -237,6 +248,7 @@ impl DecryptedReader {
         context: &Context,
         stream: &mut S,
         size: usize,
+        buf: &mut ReadBuf<'_>,
     ) -> Poll<ProtocolResult<()>>
     where
         S: AsyncRead + Unpin + ?Sized,
@@ -250,8 +262,15 @@ impl DecryptedReader {
 
         let cipher = self.cipher.as_mut().expect("cipher is None");
 
+        // Concord: a chunk the reader has room for is opened into its memory.
+        let direct = cipher.direct().filter(|_| size > 0 && size <= buf.remaining());
+        let delivered = if direct.is_some() { size } else { 0 };
         let m = &mut self.buffer[..data_len];
-        if !cipher.decrypt_packet(m) {
+        let opened = match direct {
+            Some(direct) => direct.open_into(m, buf.initialize_unfilled_to(size)),
+            None => cipher.decrypt_packet(m),
+        };
+        if !opened {
             return Err(ProtocolError::DecryptDataError).into();
         }
 
@@ -262,7 +281,8 @@ impl DecryptedReader {
         }
 
         // Remote TAG
-        self.buffer.truncate(size);
+        self.buffer.truncate(size - delivered);
+        buf.advance(delivered);
 
         Ok(()).into()
     }
@@ -298,7 +318,7 @@ impl DecryptedReader {
         Ok(size).into()
     }
 
-    fn decrypt_length(cipher: &mut Cipher, m: &mut [u8]) -> ProtocolResult<usize> {
+    fn decrypt_length(cipher: &mut ChunkCipher<Cipher>, m: &mut [u8]) -> ProtocolResult<usize> {
         let plen = {
             if !cipher.decrypt_packet(m) {
                 return Err(ProtocolError::DecryptLengthError);
@@ -331,8 +351,8 @@ enum EncryptWriteState {
 
 /// Writer wrapper that will encrypt data automatically
 pub struct EncryptedWriter {
-    cipher: Cipher,
-    buffer: BytesMut,
+    cipher: ChunkCipher<Cipher>,
+    buffer: Vec<u8>,
     state: EncryptWriteState,
     salt: Bytes,
 }
@@ -341,11 +361,11 @@ impl EncryptedWriter {
     /// Creates a new EncryptedWriter
     pub fn new(method: CipherKind, key: &[u8], nonce: &[u8]) -> Self {
         // nonce should be sent with the first packet
-        let mut buffer = BytesMut::with_capacity(nonce.len());
+        let mut buffer = Vec::with_capacity(nonce.len());
         buffer.put(nonce);
 
         Self {
-            cipher: Cipher::new(method, key, nonce),
+            cipher: ChunkCipher::<Cipher>::new(method, key, nonce),
             buffer,
             state: EncryptWriteState::AssemblePacket,
             salt: Bytes::copy_from_slice(nonce),
@@ -372,8 +392,15 @@ impl EncryptedWriter {
         if !super::crypto_io::seal_owned_record(packet, tag, MAX_PACKET_SIZE, |part| cipher.encrypt_packet(part)) {
             return false;
         }
-        self.buffer = BytesMut::new();
+        self.buffer = Vec::new();
         true
+    }
+
+    // Concord: an idle writer holds no buffer; unsent bytes stay.
+    pub fn release_buffer(&mut self) {
+        if self.can_encrypt_in_place() {
+            self.buffer = Vec::new();
+        }
     }
 
     /// Attempt to write encrypted data into the writer
@@ -394,26 +421,15 @@ impl EncryptedWriter {
             match self.state {
                 EncryptWriteState::AssemblePacket => {
                     // Step 1. Append Length
-                    let length_size = 2 + self.cipher.tag_len();
-                    self.buffer.reserve(length_size);
-
-                    let mbuf = &mut self.buffer.chunk_mut()[..length_size];
-                    let mbuf = unsafe { slice::from_raw_parts_mut(mbuf.as_mut_ptr(), mbuf.len()) };
-
+                    // Concord: a Vec, whose spare capacity is never seen as a slice.
+                    let start = self.buffer.len();
+                    self.buffer.reserve(2 + buf.len() + 2 * self.cipher.tag_len());
                     self.buffer.put_u16(buf.len() as u16);
-                    self.cipher.encrypt_packet(mbuf);
-                    unsafe { self.buffer.advance_mut(self.cipher.tag_len()) };
+                    self.cipher.seal_from(start, &mut self.buffer);
 
                     // Step 2. Append data
-                    let data_size = buf.len() + self.cipher.tag_len();
-                    self.buffer.reserve(data_size);
-
-                    let mbuf = &mut self.buffer.chunk_mut()[..data_size];
-                    let mbuf = unsafe { slice::from_raw_parts_mut(mbuf.as_mut_ptr(), mbuf.len()) };
-
-                    self.buffer.put_slice(buf);
-                    self.cipher.encrypt_packet(mbuf);
-                    unsafe { self.buffer.advance_mut(self.cipher.tag_len()) };
+                    // Concord: sealed from the caller's memory, not copied first.
+                    self.cipher.seal_onto(buf, &mut self.buffer);
 
                     // Step 3. Write all
                     self.state = EncryptWriteState::Writing { pos: 0 };

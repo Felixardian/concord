@@ -23,28 +23,36 @@ pub enum Attempt {
 }
 
 /// Retries an initial load after each backoff until it loads. Cancellation interrupts
-/// the wait, while an in-flight load keeps its caller's policy.
+/// the wait, while an in-flight load keeps its caller's policy. So does a network change, which
+/// ends the future `moved` made before it, unless the last retry was one a change brought on.
 #[cfg(feature = "io")]
-pub async fn retry_until_loaded<F>(
+pub async fn retry_until_loaded<F, M>(
     interval: Duration,
     stop: &tokio_util::sync::CancellationToken,
+    moved: impl Fn() -> M,
     mut load: impl FnMut() -> F,
 ) -> bool
 where
     F: Future<Output = Attempt> + Send,
+    M: Future<Output = ()> + Send,
 {
     if interval.is_zero() {
         return false;
     }
-    let mut failures = 0;
+    let (mut failures, mut after_move) = (0, false);
+    let change = moved();
+    tokio::pin!(change);
     loop {
         tokio::select! {
             () = stop.cancelled() => return false,
-            () = tokio::time::sleep(provider_backoff(failures, interval)) => {}
+            () = tokio::time::sleep(provider_backoff(failures, interval)) => after_move = false,
+            () = &mut change, if !after_move => after_move = true,
         }
+        change.set(moved());
         match load().await {
             Attempt::Loaded => return true,
             Attempt::Gone => return false,
+            Attempt::Retry if after_move => failures = 0,
             Attempt::Retry => failures = failures.saturating_add(1),
         }
     }
@@ -85,6 +93,8 @@ pub async fn keep_fresh<F>(
 #[cfg(test)]
 mod tests {
     #[cfg(feature = "io")]
+    use std::future::pending;
+    #[cfg(feature = "io")]
     use std::time::SystemTime;
 
     use super::*;
@@ -118,7 +128,7 @@ mod tests {
         let start = tokio::time::Instant::now();
         let mut waits = Vec::new();
         assert!(
-            retry_until_loaded(Duration::from_secs(40), &stop, || {
+            retry_until_loaded(Duration::from_secs(40), &stop, pending::<()>, || {
                 waits.push(start.elapsed().as_secs());
                 std::future::ready(if waits.len() == 4 {
                     Attempt::Loaded
@@ -133,11 +143,40 @@ mod tests {
 
     #[cfg(feature = "io")]
     #[tokio::test(start_paused = true)]
+    async fn a_network_change_retries_at_once_and_the_next_ones_wait_for_the_backoff() {
+        let stop = CancellationToken::new();
+        let network = crate::resets::Resets::default();
+        let start = tokio::time::Instant::now();
+        let mut at = Vec::new();
+        let moved = || {
+            let ticket = network.ticket();
+            async move { ticket.reset().await }
+        };
+        let loading = retry_until_loaded(Duration::from_secs(40), &stop, moved, || {
+            at.push(start.elapsed().as_secs());
+            std::future::ready(if at.len() == 5 {
+                Attempt::Loaded
+            } else {
+                Attempt::Retry
+            })
+        });
+        let changes = async {
+            for second in [13, 14, 15, 30] {
+                tokio::time::sleep_until(start + Duration::from_secs(second)).await;
+                network.bump();
+            }
+        };
+        assert!(tokio::join!(loading, changes).0);
+        assert_eq!(at, [10, 13, 23, 30, 40]);
+    }
+
+    #[cfg(feature = "io")]
+    #[tokio::test(start_paused = true)]
     async fn zero_interval_cancellation_and_owner_loss_end_initial_retries() {
         let stop = CancellationToken::new();
         let mut calls = 0;
         assert!(
-            !retry_until_loaded(Duration::ZERO, &stop, || {
+            !retry_until_loaded(Duration::ZERO, &stop, pending::<()>, || {
                 calls += 1;
                 std::future::ready(Attempt::Retry)
             })
@@ -146,7 +185,7 @@ mod tests {
         assert_eq!(calls, 0);
         stop.cancel();
         assert!(
-            !retry_until_loaded(Duration::from_secs(30), &stop, || {
+            !retry_until_loaded(Duration::from_secs(30), &stop, pending::<()>, || {
                 calls += 1;
                 std::future::ready(Attempt::Retry)
             })
@@ -155,7 +194,7 @@ mod tests {
         assert_eq!(calls, 0);
         let stop = CancellationToken::new();
         assert!(
-            !retry_until_loaded(Duration::from_secs(30), &stop, || {
+            !retry_until_loaded(Duration::from_secs(30), &stop, pending::<()>, || {
                 calls += 1;
                 std::future::ready(Attempt::Gone)
             })

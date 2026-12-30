@@ -1,17 +1,19 @@
 use std::sync::Arc;
+use std::time::Duration;
 
-use concord_common::PacketBuf;
-use concord_common::RouteView;
 use concord_common::stream_buffer::StreamBuffer;
 use concord_common::sync::lock;
+use concord_common::{Excerpt, PacketBuf, RouteView};
 use concord_tun::Congestion;
 
 use super::{Applied, Engine};
+use crate::accepted::Target;
 use crate::faults::ServiceFault;
 use crate::lan;
 use crate::probe::{OutboundIpResult, ServiceItem};
 use crate::views::{
-    Capabilities, Features, GeneralView, MemoryDetail, MemoryStats, RuleView, TunView, WarningView,
+    Capabilities, Features, GeneralView, ListedRule, MemoryDetail, MemoryStats, RuleView, TunView,
+    WarningView,
 };
 
 impl Engine {
@@ -53,7 +55,6 @@ impl Engine {
             rss,
             shared_idle_bytes,
             program_estimated_bytes: runtime.as_ref().map(|r| r.program.memory_estimate()),
-            tailscale_bytes: concord_mesh::tailscale_runtime_bytes(),
             main_table_bytes: runtime.as_ref().and_then(|r| r.program.main_table_bytes()),
             mitm: self.mitm.memory_usage(detail),
             detail: detail.then(|| {
@@ -91,7 +92,6 @@ impl Engine {
                 mitm: true,
                 ech: true,
                 system_stack: false,
-                checks_profile_sha256: true,
             },
         }
     }
@@ -99,8 +99,12 @@ impl Engine {
     pub async fn general(&self) -> Option<GeneralView> {
         let state = self.config.turn.lock().await;
         let applied = state.applied.as_ref()?;
+        let target = self.config.target.lock().await;
         let seq = self.config.changes.lock().await.last();
-        Some(self.general_view(applied, seq))
+        Some(GeneralView {
+            picks: target.as_ref().map(Target::picks),
+            ..self.general_view(applied, seq)
+        })
     }
 
     pub(super) fn general_view(&self, applied: &Applied, seq: u64) -> GeneralView {
@@ -166,6 +170,7 @@ impl Engine {
             },
             selections: Vec::new(),
             fell_back: applied.fell_back,
+            picks: None,
         }
     }
 
@@ -189,6 +194,27 @@ impl Engine {
                 miss_at: stats.miss_at,
             })
             .collect()
+    }
+
+    /// The excerpt of the rules, and how many its limit leaves out.
+    pub fn listed_rules(&self, of: &Excerpt) -> (Vec<ListedRule>, Option<u32>) {
+        let Some(runtime) = self.runtime() else {
+            return Default::default();
+        };
+        let rules = runtime.program.rules().enumerate();
+        let found = rules.filter(|(_, (rule, target))| {
+            [rule.type_name, rule.payload, target]
+                .iter()
+                .any(|text| of.has(text))
+        });
+        let (found, more) = of.take(found);
+        let found = found.into_iter().map(|(index, (rule, target))| ListedRule {
+            index,
+            kind: rule.type_name,
+            payload: rule.payload.to_string(),
+            target: target.to_string(),
+        });
+        (found.collect(), more)
     }
 
     pub fn set_rule_stats_enabled(&self, enabled: bool) {
@@ -233,7 +259,7 @@ impl Engine {
         &self,
         proxy: String,
         urls: Vec<String>,
-        timeout: i64,
+        timeout: Option<Duration>,
         reuse: Option<String>,
     ) -> OutboundIpResult {
         let reuse = reuse.as_deref();
@@ -244,7 +270,7 @@ impl Engine {
         &self,
         proxy: String,
         names: Vec<String>,
-        timeout: i64,
+        timeout: Option<Duration>,
     ) -> Vec<ServiceItem> {
         self.prober.services(&proxy, &names, timeout).await
     }

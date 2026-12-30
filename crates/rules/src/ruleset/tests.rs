@@ -20,6 +20,20 @@ fn strings(items: &[&str]) -> Vec<String> {
     items.iter().map(|s| s.to_string()).collect()
 }
 
+pub(super) fn mrs_of(behavior: Behavior, source: &[u8]) -> Vec<u8> {
+    let limit = concord_common::budget::DEFAULT_MRS_INFLATE_LIMIT;
+    let set = RuleSet::parse_bounded(behavior, Format::Text, source, &env(), limit)
+        .unwrap()
+        .set;
+    let count = set.count() as u64;
+    let payload = match set.body {
+        Body::Domain(Some(set)) => MrsPayload::Domain(set),
+        Body::Ip(set) => MrsPayload::IpCidr(set),
+        _ => panic!("no .mrs holds this set"),
+    };
+    mrs::encode(count, &payload)
+}
+
 fn domain_set(domains: &[&str]) -> RuleSet {
     RuleSet::from_entries(Behavior::Domain, strings(domains), &env()).set
 }
@@ -95,8 +109,7 @@ fn dump_groups_exact_and_suffix_entries() {
     ];
     for (inputs, expected, queries) in cases {
         let set = domain_set(inputs);
-        let compiled = compile_rule_set(inputs.join("\n").as_bytes(), false).unwrap();
-        let bytes = compiled.mrs.unwrap();
+        let bytes = mrs_of(Behavior::Domain, inputs.join("\n").as_bytes());
         let dumped = dump_mrs(&bytes).unwrap();
         let lines: Vec<&str> = dumped.lines().collect();
         assert_eq!(lines, expected, "{inputs:?}");
@@ -114,18 +127,18 @@ fn dump_groups_exact_and_suffix_entries() {
 
 #[test]
 fn classification_picks_the_behavior_the_entries_fit() {
-    let cases: [(&str, &[&str], Behavior, &[&str]); 9] = [
+    let cases: [(&str, &[&str], Behavior, &[&str]); 10] = [
         (
             "domains",
             &["example.com", "+.example.org", "*.example.net"],
             Behavior::Domain,
-            &["example.com", "+.example.org", "*.example.net"],
+            &[],
         ),
         (
             "ranges and bare addresses",
             &["10.0.0.0/8", "1.1.1.1", "2001:db8::1"],
             Behavior::IpCidr,
-            &["10.0.0.0/8", "1.1.1.1/32", "2001:db8::1/128"],
+            &[],
         ),
         (
             "domain rules",
@@ -164,6 +177,12 @@ fn classification_picks_the_behavior_the_entries_fit() {
             &[],
         ),
         (
+            "bare domains and ranges together",
+            &["example.com", "10.0.0.0/8"],
+            Behavior::Classical,
+            &[],
+        ),
+        (
             "a stray line among rules",
             &["DOMAIN,example.com", "example.org"],
             Behavior::Classical,
@@ -171,98 +190,94 @@ fn classification_picks_the_behavior_the_entries_fit() {
         ),
     ];
     for (name, entries, behavior, keys) in cases {
-        let (got, got_keys) = classify(&strings(entries)).unwrap();
-        assert_eq!((got, got_keys), (behavior, strings(keys)), "{name}");
+        let entries = strings(entries);
+        let format = Format::Text;
+        assert_eq!(
+            inspect_entries(format, &entries, false),
+            Ok(SetInfo { behavior, format }),
+            "{name}"
+        );
+        let (_, got) = classify_classical(|| entries.iter());
+        assert_eq!(got, strings(keys), "{name}");
     }
-    assert_eq!(classify(&[]).unwrap_err(), CompileSetError::Empty);
-    assert_eq!(
-        classify(&strings(&["example.com", "10.0.0.0/8"])).unwrap_err(),
-        CompileSetError::Mixed
-    );
+    let empty = inspect_entries(Format::Text, &[], false);
+    assert_eq!(empty, Err(CompileSetError::Empty));
 }
 
-use super::convert::{classify, mrs_text};
+use super::convert::{classify_classical, inspect_entries, mrs_text};
 
 #[test]
-fn compile_reads_each_source_format() {
-    let domain_mrs = compile_rule_set(b"example.com\n", false)
-        .unwrap()
-        .mrs
-        .unwrap();
-    let cases: [(&str, &[u8], Behavior, Format, bool); 5] = [
+fn inspecting_reads_each_source_format() {
+    let domain_mrs = mrs_of(Behavior::Domain, b"example.com\n");
+    let cases: [(&str, &[u8], Behavior, Format); 5] = [
         (
             "yaml domains",
             b"payload:\n  - '+.example.com'\n",
             Behavior::Domain,
             Format::Yaml,
-            true,
         ),
         (
             "text ranges with comments",
             b"# ranges\n10.0.0.0/8\n\n// more\n192.168.0.0/16\n",
             Behavior::IpCidr,
             Format::Text,
-            true,
         ),
         (
             "yaml classical",
             b"payload:\n  - DOMAIN-KEYWORD,example\n",
             Behavior::Classical,
             Format::Yaml,
-            false,
         ),
         (
             "text classical",
             b"PROCESS-NAME,curl\n",
             Behavior::Classical,
             Format::Text,
-            false,
         ),
-        ("mrs", &domain_mrs, Behavior::Domain, Format::Mrs, false),
+        ("mrs", &domain_mrs, Behavior::Domain, Format::Mrs),
     ];
-    for (name, source, behavior, format, writes) in cases {
-        let compiled = compile_rule_set(source, false).unwrap();
+    for (name, source, behavior, format) in cases {
         assert_eq!(
-            (compiled.info.behavior, compiled.info.format),
-            (behavior, format),
+            inspect_rule_set(source, false),
+            Ok(SetInfo { behavior, format }),
             "{name}"
         );
-        assert_eq!(compiled.mrs.is_some(), writes, "{name}");
     }
 }
 
 #[test]
 fn format_detection_preserves_the_original_yaml_merge_syntax() {
-    let result = compile_rule_set(
+    let result = inspect_rule_set(
         b"payload:\n  - example.org\nx: {<<: {a: 1}, <<: {b: 2}}\n",
         false,
     )
     .unwrap();
     assert_eq!(
-        result.info,
+        result,
         SetInfo {
             format: Format::Yaml,
             behavior: Behavior::Domain
         }
     );
-    assert_eq!(dump_mrs(&result.mrs.unwrap()).unwrap(), "example.org\n");
 }
 
 #[test]
 fn mrs_dump_budget_counts_each_line_and_newline() {
-    for (source, expected, text) in [
+    for (behavior, source, expected, text) in [
         (
+            Behavior::Domain,
             &b"example.com\nexample.net"[..],
             MrsBehavior::Domain,
             "example.com\nexample.net\n",
         ),
         (
+            Behavior::IpCidr,
             &b"10.0.0.0/8\n2001:db8::/32"[..],
             MrsBehavior::IpCidr,
             "10.0.0.0/8\n2001:db8::/32\n",
         ),
     ] {
-        let mrs = compile_rule_set(source, false).unwrap().mrs.unwrap();
+        let mrs = mrs_of(behavior, source);
         let size = text.len() as u64;
         assert_eq!(mrs_text(&mrs, expected, size).unwrap(), text);
         let first_line = text.lines().next().unwrap().len() as u64 + 1;
@@ -287,10 +302,7 @@ fn mrs_dump_budget_counts_each_line_and_newline() {
 
 #[test]
 fn mrs_dump_checks_output_after_combining_domain_patterns() {
-    let bytes = compile_rule_set(b"+.example.com", false)
-        .unwrap()
-        .mrs
-        .unwrap();
+    let bytes = mrs_of(Behavior::Domain, b"+.example.com");
     let expected = "+.example.com\n";
     let size = expected.len() as u64;
     assert_eq!(
@@ -308,7 +320,7 @@ fn mrs_dump_checks_output_after_combining_domain_patterns() {
 
 #[test]
 fn mrs_dump_stops_at_first_line_over_the_output_limit() {
-    let bytes = compile_rule_set(b"a\nb\nc\nd", false).unwrap().mrs.unwrap();
+    let bytes = mrs_of(Behavior::Domain, b"a\nb\nc\nd");
     assert_eq!(
         mrs_text(&bytes, MrsBehavior::Domain, 5),
         Err(FormatError::Budget(BudgetExceeded {
@@ -319,15 +331,10 @@ fn mrs_dump_stops_at_first_line_over_the_output_limit() {
 }
 
 #[test]
-fn compile_rejects_unusable_sources() {
-    let cases: [(&str, &[u8], CompileSetError); 4] = [
+fn inspecting_rejects_unusable_sources() {
+    let cases: [(&str, &[u8], CompileSetError); 3] = [
         ("empty yaml", b"payload: []\n", CompileSetError::Empty),
         ("only invalid names", b"bad/name\n", CompileSetError::Empty),
-        (
-            "mixed lines",
-            b"example.com\n10.0.0.0/8\n",
-            CompileSetError::Mixed,
-        ),
         (
             "broken mrs",
             b"\x28\xB5\x2F\xFDgarbage",
@@ -335,7 +342,7 @@ fn compile_rejects_unusable_sources() {
         ),
     ];
     for (name, source, want) in cases {
-        assert_eq!(compile_rule_set(source, false).unwrap_err(), want, "{name}");
+        assert_eq!(inspect_rule_set(source, false), Err(want), "{name}");
     }
 }
 
@@ -346,34 +353,29 @@ fn an_empty_source_stays_classical_when_allowed() {
         (&b"# nothing yet\n"[..], Format::Text),
         (&b"payload: []\n"[..], Format::Yaml),
     ] {
-        let compiled = compile_rule_set(source, true).unwrap();
         assert_eq!(
-            compiled.info,
-            SetInfo {
+            inspect_rule_set(source, true),
+            Ok(SetInfo {
                 behavior: Behavior::Classical,
                 format
-            }
+            })
         );
-        assert!(compiled.mrs.is_none());
     }
     assert_eq!(
-        compile_rule_set(b"bad/name\n", true).unwrap_err(),
-        CompileSetError::Empty
+        inspect_rule_set(b"bad/name\n", true),
+        Err(CompileSetError::Empty)
     );
 }
 
 #[test]
 fn a_compiled_file_loads_back_into_a_set() {
     let limit = concord_common::budget::DEFAULT_MRS_INFLATE_LIMIT;
-    let compiled = compile_rule_set(b"10.0.0.0/8\n192.168.0.0/16\n1.1.1.1\n", false).unwrap();
-    let parsed = RuleSet::parse_bounded(
+    let compiled = mrs_of(
         Behavior::IpCidr,
-        Format::Mrs,
-        &compiled.mrs.unwrap(),
-        &env(),
-        limit,
-    )
-    .unwrap();
+        b"10.0.0.0/8\n192.168.0.0/16\n1.1.1.1/32\n",
+    );
+    let parsed =
+        RuleSet::parse_bounded(Behavior::IpCidr, Format::Mrs, &compiled, &env(), limit).unwrap();
     assert_eq!(parsed.set.count(), 3);
     let geo = GeoStore::new(".");
     assert!(parsed.set.match_ip("10.2.3.4".parse().unwrap(), &geo));
@@ -383,10 +385,7 @@ fn a_compiled_file_loads_back_into_a_set() {
         RuleSet::parse_bounded(
             Behavior::Domain,
             Format::Mrs,
-            &compile_rule_set(b"10.0.0.0/8\n", false)
-                .unwrap()
-                .mrs
-                .unwrap(),
+            &mrs_of(Behavior::IpCidr, b"10.0.0.0/8\n"),
             &env(),
             limit,
         )
@@ -591,7 +590,6 @@ fn handles_swap_without_new_references() {
     assert!(handle.match_domain("ads.example.com", &geo));
     assert!(!handle.store(RuleSet::empty(Behavior::IpCidr)));
     assert!(handle.match_domain("ads.example.com", &geo));
-    assert_eq!(store.names(), ["ads"]);
 }
 
 #[test]
@@ -646,4 +644,37 @@ fn program_memory_counts_main_table_once_and_includes_sub_rules() {
         program.memory_estimate(),
         main.heap_bytes() + sub.heap_bytes() + names
     );
+}
+
+#[test]
+fn program_memory_counts_keywords_wildcards_and_regexes() {
+    let kit = crate::testkit::Kit::new();
+    let estimate = |kind: &str, payloads: &[String]| {
+        let lines: Vec<String> = payloads
+            .iter()
+            .map(|payload| format!("{kind},{payload},DIRECT"))
+            .collect();
+        let lines: Vec<&str> = lines.iter().map(String::as_str).collect();
+        kit.compile(&lines, 8).memory_estimate()
+    };
+    let slot = size_of::<(u32, Box<str>)>();
+    for (kind, count, tail, per_rule) in [
+        ("DOMAIN-KEYWORD", 15, "-keyword", slot),
+        ("DOMAIN-KEYWORD", 16, "-keyword", size_of::<u32>()),
+        ("DOMAIN-WILDCARD", 8, "-*.a.test", slot),
+        ("DOMAIN-REGEX", 8, "-ad[.]a[.]test$", slot),
+    ] {
+        let payloads: Vec<String> = (10..10 + count).map(|i| format!("{i}{tail}")).collect();
+        let text: usize = payloads.iter().map(String::len).sum();
+        // The same table with only a hash index beside it.
+        let plain: Vec<String> = payloads
+            .iter()
+            .map(|p| format!("{:a<1$}", &p[..2], p.len()))
+            .collect();
+        let hashes = crate::index::HashIdx::build((0..count).map(|i| (u64::from(i), i)).collect());
+        let table = estimate("DOMAIN", &plain) - hashes.heap_bytes();
+        let held = estimate(kind, &payloads) - table;
+        let least = count as usize * per_rule + text;
+        assert!(held >= least, "{kind} x{count}: {held} < {least}");
+    }
 }

@@ -25,6 +25,9 @@ use crate::noise::index_table::IndexTable;
 use crate::packet::{Ip, Packet};
 
 pub mod mock;
+// Concord: tests of the timer task.
+#[cfg(feature = "mock_instant")]
+mod timers;
 
 /// Assert that the expected number of packets is sent.
 /// We expect there to be [`packet_count`] data packets, one handshake init,

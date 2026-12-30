@@ -244,6 +244,7 @@ async fn a_session_that_outlives_its_listener_does_not_hold_the_udp_port() {
         routing_mark: 0,
         special: None,
         shown: None,
+        settings: Default::default(),
         service: concord_inbound::Service::Tunnel {
             tcp: false,
             udp: true,
@@ -454,7 +455,7 @@ async fn a_reply_handed_out_before_the_client_moves_reaches_where_it_moved() {
         .unwrap();
     wait_for(|| lock(&sessions.replies).len() == 2).await;
     let from = Address::new("1.2.3.4", 53);
-    std::future::poll_fn(|cx| reply.poll_write_back(cx, b"late", &from))
+    std::future::poll_fn(|cx| reply.poll_write_back(cx, None, b"late", &from))
         .await
         .unwrap();
     assert_eq!(recv(&moved).await, datagram(&header, b"late"));
@@ -485,7 +486,7 @@ async fn closing_control_connection_rejects_in_flight_replies_and_frees_relay_po
     drop(control);
     let from = Address::new("1.2.3.4", 53);
     wait_for(|| std::net::UdpSocket::bind(relay).is_ok()).await;
-    let err = std::future::poll_fn(|cx| reply.poll_write_back(cx, b"late", &from))
+    let err = std::future::poll_fn(|cx| reply.poll_write_back(cx, None, b"late", &from))
         .await
         .expect_err("reply after control close must fail");
     assert_eq!(err.kind(), std::io::ErrorKind::BrokenPipe);
@@ -552,6 +553,7 @@ async fn named_socks_listener_with_udp_disabled_rejects_udp_associate() {
         routing_mark: 0,
         special: None,
         shown: None,
+        settings: Default::default(),
         service: concord_inbound::Service::Socks {
             auth: concord_inbound::ProxyAuth::Open,
             udp: false,

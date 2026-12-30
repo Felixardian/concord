@@ -1,3 +1,4 @@
+use concord_common::Address;
 use concord_engine::{DelayTarget, NodeStateView, NodeView, ops};
 use concord_proto::ApiError;
 use concord_proto::types::*;
@@ -24,7 +25,7 @@ impl Control {
     ) -> Result<ProviderInfo, ApiError> {
         self.engine
             .providers()
-            .get(&params.name)
+            .get(&params.name, params.kind.map(convert::engine_provider_kind))
             .map(convert::provider_info)
             .ok_or_else(|| ApiError::not_found("provider", params.name))
     }
@@ -35,7 +36,7 @@ impl Control {
     ) -> Result<Empty, ApiError> {
         self.engine
             .providers()
-            .update(&params.name)
+            .update(&params.name, params.kind.map(convert::engine_provider_kind))
             .await
             .map_err(core_error)?;
         Ok(Empty {})
@@ -47,33 +48,24 @@ impl Control {
     ) -> Result<Empty, ApiError> {
         self.engine
             .providers()
-            .side_load(&params.name, params.data)
+            .side_load(
+                &params.name,
+                params.kind.map(convert::engine_provider_kind),
+                params.data,
+            )
             .await
             .map_err(core_error)?;
         Ok(Empty {})
     }
 
-    pub(super) async fn provider_health_check(
-        &self,
-        params: ProviderNameParams,
-    ) -> Result<Empty, ApiError> {
-        self.engine
-            .providers()
-            .health_check(&params.name)
-            .await
-            .map_err(core_error)?;
-        Ok(Empty {})
-    }
-
-    /// The listed proxy provider of the name. Unlike `provider_update`, it never takes a name
-    /// a rule provider shares as the rule provider's.
     pub fn listed_proxy_provider(&self, name: &str) -> Option<ListedProxyProvider<'_>> {
         let listed = self.engine.providers().listed_proxy(name)?;
         Some(ListedProxyProvider { listed })
     }
 
     pub async fn rule_provider_update(&self, name: &str) -> Result<(), ApiError> {
-        let updated = self.engine.providers().update_listed_rule(name).await;
+        let kind = Some(concord_engine::ProviderKind::Rule);
+        let updated = self.engine.providers().update(name, kind).await;
         updated.map_err(core_error)
     }
 
@@ -85,19 +77,36 @@ impl Control {
         self.engine.disable_rules(updates);
     }
 
-    pub(super) async fn rule_list(&self, _params: Empty) -> Result<RuleList, ApiError> {
+    pub(super) async fn rule_list(&self, params: ListParams) -> Result<RuleList, ApiError> {
+        let of = convert::excerpt(&params);
+        let (rules, more) = self.engine.listed_rules(&of);
+        let rules = rules.into_iter().map(|rule| RuleEntry {
+            kind: rule.kind.to_string(),
+            payload: rule.payload,
+            target: rule.target,
+            index: if of.is_whole() {
+                None
+            } else {
+                u32::try_from(rule.index).ok()
+            },
+        });
         Ok(RuleList {
-            rules: self
-                .engine
-                .rules()
-                .into_iter()
-                .map(|rule| RuleEntry {
-                    kind: rule.kind,
-                    payload: rule.payload,
-                    target: rule.target,
-                })
-                .collect(),
+            rules: rules.collect(),
+            more,
         })
+    }
+
+    pub(super) async fn rule_match(&self, params: RuleMatchParams) -> Result<RuleMatch, ApiError> {
+        self.require_configured()?;
+        let target = match Address::new(&params.host, params.port.unwrap_or(443)) {
+            Address::Domain(host, port) => ops::ascii_host(&host)
+                .map(|host| Address::requested(&host, port))
+                .ok_or_else(|| ApiError::invalid_field("host", "invalid host"))?,
+            literal => literal,
+        };
+        let network = convert::engine_network(params.network.unwrap_or(Network::Tcp));
+        let found = self.engine.match_route(target, network).await;
+        found.map(convert::rule_match).map_err(core_error)
     }
 
     pub(super) async fn rule_set_dump(
@@ -108,23 +117,6 @@ impl Control {
             .await
             .map_err(data_error)?;
         self.text_result(params.output, text)
-    }
-
-    pub(super) async fn rule_set_compile(
-        &self,
-        params: RuleSetCompileParams,
-    ) -> Result<RuleSetInfo, ApiError> {
-        self.require_initialized()?;
-        let url = params.url.unwrap_or_default();
-        let info = self
-            .engine
-            .compile_rule_set(&params.name, &url, params.refuse_empty)
-            .await
-            .map_err(core_error)?;
-        Ok(RuleSetInfo {
-            behavior: info.behavior.to_string(),
-            format: info.format.to_string(),
-        })
     }
 
     pub(super) async fn rule_set_inspect(
@@ -142,6 +134,11 @@ impl Control {
             behavior: info.behavior.to_string(),
             format: info.format.to_string(),
         })
+    }
+
+    /// The kinds of geo database, in the order an update of them all takes.
+    pub fn geo_kinds() -> [&'static str; 3] {
+        concord_engine::Engine::geo_kinds()
     }
 
     /// Starts an update of `kind`, or joins the one already running, and resolves with how it

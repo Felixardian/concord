@@ -36,7 +36,6 @@ fn stack() -> Wired {
         &StackConfig {
             addrs: vec!["10.8.0.1".parse().unwrap(), "fd08::1".parse().unwrap()],
             mtu: 9000,
-            gso: false,
         },
         None,
         &crate::testing::test_tasks(),
@@ -314,6 +313,28 @@ async fn masque_capsules_have_exact_bytes_and_skip_unknown_types_without_bufferi
 }
 
 #[tokio::test]
+async fn masque_a_received_datagram_becomes_the_packet_unless_its_memory_is_shared() {
+    let (client, server, _client_ep, _server_ep) = crate::tuic::udp::test_quic_pair(|_| {}).await;
+    let pool: PacketBufPool = PacketBufPool::new(0);
+    for shared in [false, true] {
+        server
+            .send_datagram(Bytes::from_static(b"\0\0\x45 packet"))
+            .unwrap();
+        let datagram = tokio::time::timeout(Duration::from_secs(10), client.read_datagram())
+            .await
+            .unwrap()
+            .unwrap();
+        let other = shared.then(|| datagram.clone());
+        let at = datagram[2..].as_ptr();
+        let packet = tunnel::ip_packet(datagram, 2, &pool);
+        assert_eq!(&packet[..], b"\x45 packet");
+        let batched = cfg!(any(target_os = "linux", target_os = "android"));
+        assert_eq!(packet.as_ptr() == at, !shared && !batched);
+        assert!(other.is_none_or(|other| other[..] == b"\0\0\x45 packet"[..]));
+    }
+}
+
+#[tokio::test]
 async fn masque_reset_and_close_wake_parked_udp_readers() {
     for network in ["h3", "h2"] {
         let server = if network == "h2" {
@@ -441,4 +462,42 @@ async fn masque_l4_goaway_moves_new_streams_and_keeps_the_open_one() {
     let read = tokio::time::timeout(Duration::from_secs(5), old.read_exact(&mut byte));
     read.await.unwrap().unwrap();
     assert_eq!(&byte, b"b");
+}
+
+#[tokio::test]
+async fn a_node_not_kept_idle_closes_its_connection_after_the_last_stream() {
+    for (l4, network, addrs) in [
+        (false, "h3", json!({})),
+        (true, "h3-l4proxy", json!({"ip":"", "ipv6":""})),
+    ] {
+        let server = fixture::h3_server(l4, 200).await;
+        let node = client(&server, network, addrs);
+        let dials = || {
+            server
+                .connections
+                .load(std::sync::atomic::Ordering::Relaxed)
+        };
+        let target = "10.8.0.1:7".parse().unwrap();
+        let closed = async || server.drained().await;
+        crate::testing::lets_go_when_idle_at(&*node, target, dials, closed).await;
+    }
+}
+
+#[tokio::test]
+async fn a_node_with_a_stack_of_its_own_resolves_udp_names_by_its_ip_version() {
+    let (private, public) = fixture::keys();
+    let key = STANDARD.encode([2u8; 32]);
+    for mut node in [
+        json!({"type":"masque", "private-key":private, "public-key":STANDARD.encode(public), "ip":"10.8.0.2"}),
+        json!({"type":"masque", "protocol":"connect-ip"}),
+        json!({"type":"wireguard", "private-key":key, "public-key":key, "ip":"10.8.0.2"}),
+    ] {
+        let kind = node.to_string();
+        node["name"] = json!("n");
+        node["server"] = json!("192.0.2.1");
+        node["port"] = json!(443);
+        node["ip-version"] = json!("ipv6");
+        let version = crate::testing::outbound(&node).info().ip_version;
+        assert_eq!(version, concord_common::IpVersion::Ipv6, "{kind}");
+    }
 }

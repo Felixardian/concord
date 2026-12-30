@@ -2,20 +2,21 @@ use std::collections::HashMap;
 use std::io;
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use async_trait::async_trait;
 use concord_common::Address;
 use concord_common::sync::lock;
 use concord_platform::Platform;
 use hickory_proto::op::Message;
+use tokio::time::Instant;
 
 use crate::client::{Client, ClientRef};
 use crate::dialer::{Connector, Cx, Shared, Via};
 use crate::plain::{PlainClient, Transport};
 use crate::resolver::batch_exchange;
 
-const REFRESH: Duration = Duration::from_secs(5 * 60);
+const REFRESH: Duration = Duration::from_secs(5);
 
 struct Refreshed {
     at: Instant,
@@ -24,7 +25,8 @@ struct Refreshed {
 
 /// Where `system://` gets its servers: the ones the embedding app handed over
 /// when there are some, otherwise what the platform reports. The platform's
-/// answer is kept for five minutes, as the Go core keeps the resolv.conf read.
+/// answer is kept only briefly: servers changed on the same network raise no
+/// network change that would drop it.
 pub(crate) struct SystemServers {
     platform: Arc<dyn Platform>,
     handed_over: Mutex<Option<Vec<SocketAddr>>>,
@@ -49,10 +51,7 @@ impl SystemServers {
     }
 
     pub(crate) fn flush(&self) {
-        {
-            let mut slot = lock(&self.refreshed);
-            *slot = None;
-        }
+        *lock(&self.refreshed) = None;
     }
 
     /// `None` when the only servers the system names are the core's own TUN.
@@ -60,15 +59,14 @@ impl SystemServers {
         if let Some(servers) = lock(&self.handed_over).as_ref() {
             return Some(servers.clone());
         }
-        let mut cached = lock(&self.refreshed);
-        if let Some(fresh) = cached.as_ref()
+        if let Some(fresh) = lock(&self.refreshed).as_ref()
             && fresh.at.elapsed() < REFRESH
         {
             return Some(fresh.servers.clone());
         }
         let servers = self.platform.system_dns()?;
         if !servers.is_empty() {
-            *cached = Some(Refreshed {
+            *lock(&self.refreshed) = Some(Refreshed {
                 at: Instant::now(),
                 servers: servers.clone(),
             });

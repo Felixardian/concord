@@ -3,12 +3,12 @@ use std::io;
 use std::pin::Pin;
 use std::task::{Context, Poll, ready};
 
-use concord_common::{BoxRead, BoxStream, BoxWrite, Stream, TcpRead};
+pub(crate) use concord_common::tls_wire::RECORD_HEADER_LEN;
+use concord_common::{BoxRead, BoxStream, BoxWrite, IoSide, Stream, TcpRead};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
 use crate::error::invalid_data;
 
-pub const RECORD_HEADER_LEN: usize = 5;
 /// RFC 5246 6.2.3 lets a TLS 1.2 record grow by 2048 bytes; TLS 1.3 by 256.
 pub(crate) const MAX_CIPHERTEXT: usize = 16 * 1024 + 2048;
 
@@ -52,6 +52,34 @@ impl<S> RecordIo<S> {
             state: State::Header { have: 0 },
             aligned: true,
         }
+    }
+
+    /// A header cut short moves out of `taken`: it is handed out whole once the rest is read.
+    pub(crate) fn resume(inner: S, taken: &mut Vec<u8>) -> Self {
+        let mut io = Self::new(inner);
+        let mut at = 0;
+        while let Some(rest) = taken.get(at..).filter(|rest| !rest.is_empty()) {
+            let Some(header) = rest.first_chunk() else {
+                let have = rest.len();
+                for (to, from) in io.header.iter_mut().zip(taken.drain(at..)) {
+                    *to = from;
+                }
+                io.state = State::Header { have };
+                break;
+            };
+            let Ok(body) = record_body_len(*header) else {
+                break;
+            };
+            let len = RECORD_HEADER_LEN + body;
+            if rest.len() < len {
+                io.state = State::Body {
+                    left: len - rest.len(),
+                };
+                break;
+            }
+            at += len;
+        }
+        io
     }
 
     /// Reads straight through, as many bytes per call as the reader asks for.
@@ -107,7 +135,7 @@ pub(crate) trait Socket {
 
 impl Socket for BoxStream {
     fn socket(&self) -> Option<&tokio::net::TcpStream> {
-        self.tcp()
+        self.tcp(IoSide::Read)
     }
 }
 
@@ -148,7 +176,7 @@ impl RecordIo<BoxStream> {
             state,
             aligned,
         } = self;
-        let (read, write) = if !aligned && inner.tcp().is_some() {
+        let (read, write) = if !aligned && inner.tcp(IoSide::Read).is_some() {
             match inner.into_tcp() {
                 Ok(tcp) => {
                     let (read, write) = tcp.into_halves();

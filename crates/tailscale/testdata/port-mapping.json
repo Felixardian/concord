@@ -1,0 +1,66 @@
+{
+  "pcp_announce": "020000000000000000000000000000000000ffffc0a80107",
+  "pcp_map": "0201000000001c2000000000000000000000ffffc0a801070102030405060708090a0b0c11000000a2a9000000000000000000000000ffff00000000",
+  "pcp_withdraw": "020100000000000000000000000000000000ffffc0a801070102030405060708090a0b0c11000000a2a9000000000000000000000000ffff00000000",
+  "pmp_address": "0000",
+  "pmp_map": "00010000a2a9000000001c20",
+  "pmp_renew": "00010000a2a904d200001c20",
+  "pmp_withdraw": "00010000a2a904d200000000",
+  "searches": [
+    "M-SEARCH * HTTP/1.1\r\nHOST: 239.255.255.250:1900\r\nST: ssdp:all\r\nMAN: \"ssdp:discover\"\r\nMX: 2\r\n\r\n",
+    "M-SEARCH * HTTP/1.1\r\nHOST: 239.255.255.250:1900\r\nST: urn:schemas-upnp-org:device:InternetGatewayDevice:1\r\nMAN: \"ssdp:discover\"\r\nMX: 2\r\n\r\n"
+  ],
+  "soap": {
+    "WANIPConnection:1": [
+      {
+        "action": "\"urn:schemas-upnp-org:service:WANIPConnection:1#GetExternalIPAddress\"",
+        "body": "\u003c?xml version=\"1.0\" encoding=\"UTF-8\"?\u003e\n\u003cs:Envelope xmlns:s=\"http://schemas.xmlsoap.org/soap/envelope/\" s:encodingStyle=\"http://schemas.xmlsoap.org/soap/encoding/\"\u003e\u003cs:Body\u003e\u003cu:GetExternalIPAddress xmlns:u=\"urn:schemas-upnp-org:service:WANIPConnection:1\"\u003e\u003c/u:GetExternalIPAddress\u003e\u003c/s:Body\u003e\u003c/s:Envelope\u003e",
+        "type": "text/xml; charset=\"utf-8\""
+      },
+      {
+        "action": "\"urn:schemas-upnp-org:service:WANIPConnection:1#AddPortMapping\"",
+        "body": "\u003c?xml version=\"1.0\" encoding=\"UTF-8\"?\u003e\n\u003cs:Envelope xmlns:s=\"http://schemas.xmlsoap.org/soap/envelope/\" s:encodingStyle=\"http://schemas.xmlsoap.org/soap/encoding/\"\u003e\u003cs:Body\u003e\u003cu:AddPortMapping xmlns:u=\"urn:schemas-upnp-org:service:WANIPConnection:1\"\u003e\u003cNewRemoteHost\u003e\u003c/NewRemoteHost\u003e\u003cNewExternalPort\u003e17875\u003c/NewExternalPort\u003e\u003cNewProtocol\u003eUDP\u003c/NewProtocol\u003e\u003cNewInternalPort\u003e41641\u003c/NewInternalPort\u003e\u003cNewInternalClient\u003e127.0.0.1\u003c/NewInternalClient\u003e\u003cNewEnabled\u003e1\u003c/NewEnabled\u003e\u003cNewPortMappingDescription\u003etailscale-portmap\u003c/NewPortMappingDescription\u003e\u003cNewLeaseDuration\u003e7200\u003c/NewLeaseDuration\u003e\u003c/u:AddPortMapping\u003e\u003c/s:Body\u003e\u003c/s:Envelope\u003e",
+        "type": "text/xml; charset=\"utf-8\""
+      },
+      {
+        "action": "\"urn:schemas-upnp-org:service:WANIPConnection:1#DeletePortMapping\"",
+        "body": "\u003c?xml version=\"1.0\" encoding=\"UTF-8\"?\u003e\n\u003cs:Envelope xmlns:s=\"http://schemas.xmlsoap.org/soap/envelope/\" s:encodingStyle=\"http://schemas.xmlsoap.org/soap/encoding/\"\u003e\u003cs:Body\u003e\u003cu:DeletePortMapping xmlns:u=\"urn:schemas-upnp-org:service:WANIPConnection:1\"\u003e\u003cNewRemoteHost\u003e\u003c/NewRemoteHost\u003e\u003cNewExternalPort\u003e17875\u003c/NewExternalPort\u003e\u003cNewProtocol\u003eUDP\u003c/NewProtocol\u003e\u003c/u:DeletePortMapping\u003e\u003c/s:Body\u003e\u003c/s:Envelope\u003e",
+        "type": "text/xml; charset=\"utf-8\""
+      }
+    ],
+    "WANIPConnection:2": [
+      {
+        "action": "\"urn:schemas-upnp-org:service:WANIPConnection:2#GetExternalIPAddress\"",
+        "body": "\u003c?xml version=\"1.0\" encoding=\"UTF-8\"?\u003e\n\u003cs:Envelope xmlns:s=\"http://schemas.xmlsoap.org/soap/envelope/\" s:encodingStyle=\"http://schemas.xmlsoap.org/soap/encoding/\"\u003e\u003cs:Body\u003e\u003cu:GetExternalIPAddress xmlns:u=\"urn:schemas-upnp-org:service:WANIPConnection:2\"\u003e\u003c/u:GetExternalIPAddress\u003e\u003c/s:Body\u003e\u003c/s:Envelope\u003e",
+        "type": "text/xml; charset=\"utf-8\""
+      },
+      {
+        "action": "\"urn:schemas-upnp-org:service:WANIPConnection:2#AddAnyPortMapping\"",
+        "body": "\u003c?xml version=\"1.0\" encoding=\"UTF-8\"?\u003e\n\u003cs:Envelope xmlns:s=\"http://schemas.xmlsoap.org/soap/envelope/\" s:encodingStyle=\"http://schemas.xmlsoap.org/soap/encoding/\"\u003e\u003cs:Body\u003e\u003cu:AddAnyPortMapping xmlns:u=\"urn:schemas-upnp-org:service:WANIPConnection:2\"\u003e\u003cNewRemoteHost\u003e\u003c/NewRemoteHost\u003e\u003cNewExternalPort\u003e9574\u003c/NewExternalPort\u003e\u003cNewProtocol\u003eUDP\u003c/NewProtocol\u003e\u003cNewInternalPort\u003e41641\u003c/NewInternalPort\u003e\u003cNewInternalClient\u003e127.0.0.1\u003c/NewInternalClient\u003e\u003cNewEnabled\u003e1\u003c/NewEnabled\u003e\u003cNewPortMappingDescription\u003etailscale-portmap\u003c/NewPortMappingDescription\u003e\u003cNewLeaseDuration\u003e7200\u003c/NewLeaseDuration\u003e\u003c/u:AddAnyPortMapping\u003e\u003c/s:Body\u003e\u003c/s:Envelope\u003e",
+        "type": "text/xml; charset=\"utf-8\""
+      },
+      {
+        "action": "\"urn:schemas-upnp-org:service:WANIPConnection:2#DeletePortMapping\"",
+        "body": "\u003c?xml version=\"1.0\" encoding=\"UTF-8\"?\u003e\n\u003cs:Envelope xmlns:s=\"http://schemas.xmlsoap.org/soap/envelope/\" s:encodingStyle=\"http://schemas.xmlsoap.org/soap/encoding/\"\u003e\u003cs:Body\u003e\u003cu:DeletePortMapping xmlns:u=\"urn:schemas-upnp-org:service:WANIPConnection:2\"\u003e\u003cNewRemoteHost\u003e\u003c/NewRemoteHost\u003e\u003cNewExternalPort\u003e5000\u003c/NewExternalPort\u003e\u003cNewProtocol\u003eUDP\u003c/NewProtocol\u003e\u003c/u:DeletePortMapping\u003e\u003c/s:Body\u003e\u003c/s:Envelope\u003e",
+        "type": "text/xml; charset=\"utf-8\""
+      }
+    ],
+    "legacy WANIPConnection:1": [
+      {
+        "action": "\"urn:dslforum-org:service:WANIPConnection:1#GetExternalIPAddress\"",
+        "body": "\u003c?xml version=\"1.0\" encoding=\"UTF-8\"?\u003e\n\u003cs:Envelope xmlns:s=\"http://schemas.xmlsoap.org/soap/envelope/\" s:encodingStyle=\"http://schemas.xmlsoap.org/soap/encoding/\"\u003e\u003cs:Body\u003e\u003cu:GetExternalIPAddress xmlns:u=\"urn:dslforum-org:service:WANIPConnection:1\"\u003e\u003c/u:GetExternalIPAddress\u003e\u003c/s:Body\u003e\u003c/s:Envelope\u003e",
+        "type": "text/xml; charset=\"utf-8\""
+      },
+      {
+        "action": "\"urn:dslforum-org:service:WANIPConnection:1#AddPortMapping\"",
+        "body": "\u003c?xml version=\"1.0\" encoding=\"UTF-8\"?\u003e\n\u003cs:Envelope xmlns:s=\"http://schemas.xmlsoap.org/soap/envelope/\" s:encodingStyle=\"http://schemas.xmlsoap.org/soap/encoding/\"\u003e\u003cs:Body\u003e\u003cu:AddPortMapping xmlns:u=\"urn:dslforum-org:service:WANIPConnection:1\"\u003e\u003cNewRemoteHost\u003e\u003c/NewRemoteHost\u003e\u003cNewExternalPort\u003e63636\u003c/NewExternalPort\u003e\u003cNewProtocol\u003eUDP\u003c/NewProtocol\u003e\u003cNewInternalPort\u003e41641\u003c/NewInternalPort\u003e\u003cNewInternalClient\u003e127.0.0.1\u003c/NewInternalClient\u003e\u003cNewEnabled\u003e1\u003c/NewEnabled\u003e\u003cNewPortMappingDescription\u003etailscale-portmap\u003c/NewPortMappingDescription\u003e\u003cNewLeaseDuration\u003e7200\u003c/NewLeaseDuration\u003e\u003c/u:AddPortMapping\u003e\u003c/s:Body\u003e\u003c/s:Envelope\u003e",
+        "type": "text/xml; charset=\"utf-8\""
+      },
+      {
+        "action": "\"urn:dslforum-org:service:WANIPConnection:1#DeletePortMapping\"",
+        "body": "\u003c?xml version=\"1.0\" encoding=\"UTF-8\"?\u003e\n\u003cs:Envelope xmlns:s=\"http://schemas.xmlsoap.org/soap/envelope/\" s:encodingStyle=\"http://schemas.xmlsoap.org/soap/encoding/\"\u003e\u003cs:Body\u003e\u003cu:DeletePortMapping xmlns:u=\"urn:dslforum-org:service:WANIPConnection:1\"\u003e\u003cNewRemoteHost\u003e\u003c/NewRemoteHost\u003e\u003cNewExternalPort\u003e63636\u003c/NewExternalPort\u003e\u003cNewProtocol\u003eUDP\u003c/NewProtocol\u003e\u003c/u:DeletePortMapping\u003e\u003c/s:Body\u003e\u003c/s:Envelope\u003e",
+        "type": "text/xml; charset=\"utf-8\""
+      }
+    ]
+  }
+}

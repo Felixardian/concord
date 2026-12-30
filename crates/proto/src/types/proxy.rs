@@ -1,7 +1,7 @@
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
-use super::{IndexedIssue, Json, Output, ProfileRef, WatchOptions};
+use super::{IndexedIssue, Json, ListParams, Output, ProfileRef, WatchOptions};
 
 dto! {
     pub struct NodeInfo {
@@ -10,6 +10,8 @@ dto! {
         pub kind: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pub provider: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub dialer_proxy: Option<String>,
     }
 
     pub struct GroupInfo {
@@ -21,6 +23,9 @@ dto! {
         pub now: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pub all: Option<Vec<String>>,
+        /// How many members the `limit` left out of `all`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub more: Option<u32>,
         pub test_url: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pub expected_status: Option<String>,
@@ -31,8 +36,19 @@ dto! {
         pub empty_fallback: String,
     }
 
+    /// `search` and `limit` cut each group's `all` by itself.
+    #[derive(Default)]
+    pub struct ProxyGroupsParams {
+        /// The only group in `groups`, by its whole name; `order` still names every one.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub group: Option<String>,
+        #[serde(flatten)]
+        pub members: ListParams,
+    }
+
     /// Group names in display order with `GLOBAL` first, the groups, and every
-    /// node a group can name.
+    /// node a group can name. With any of `ProxyGroupsParams`, only the nodes that are still
+    /// in an `all`.
     pub struct ProxyGroups {
         pub order: Vec<String>,
         pub groups: Vec<GroupInfo>,
@@ -130,22 +146,6 @@ dto! {
         pub value: i32,
     }
 
-    pub struct DelayRunParams {
-        pub proxies: Vec<String>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        pub url: Option<String>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        pub timeout: Option<u64>,
-        /// Tests running at once. Default: every proxy at once, as the Clash API tests a group.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        pub concurrency: Option<u32>,
-        /// As in `delay.test`.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        pub expected: Option<String>,
-        #[serde(flatten)]
-        pub watch: WatchOptions,
-    }
-
     pub struct ValidateProxiesParams {
         pub proxies: Vec<Json>,
     }
@@ -156,14 +156,6 @@ dto! {
 
     pub struct IssueList {
         pub issues: Vec<IndexedIssue>,
-    }
-
-    pub struct ConvertSubscriptionParams {
-        pub profile: ProfileRef,
-    }
-
-    pub struct ProxyList {
-        pub proxies: Vec<Json>,
     }
 
     pub struct EncodeLinksParams {
@@ -213,6 +205,13 @@ dto! {
         /// Rule providers: `yaml`, `text` or `mrs`.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pub format: Option<String>,
+        /// Rule providers: why the last load failed, as its `resourceUpdate` said, while none
+        /// has succeeded.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub load_error: Option<String>,
+        /// Rule providers: a MITM module brought it, under a name the core made up.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        pub from_module: bool,
     }
 
     pub struct ProviderList {
@@ -221,10 +220,17 @@ dto! {
 
     pub struct ProviderNameParams {
         pub name: String,
+        /// Finds only a listed provider of this kind. Without it, a rule provider comes before
+        /// a proxy provider of the same name, unless the rule provider is inline.
+        #[serde(rename = "type", default, skip_serializing_if = "Option::is_none")]
+        pub kind: Option<ProviderKind>,
     }
 
     pub struct ProviderSideLoadParams {
         pub name: String,
+        /// As in `ProviderNameParams`.
+        #[serde(rename = "type", default, skip_serializing_if = "Option::is_none")]
+        pub kind: Option<ProviderKind>,
         pub data: String,
     }
 
@@ -236,7 +242,7 @@ dto! {
 
     pub struct RuleSetCompileParams {
         pub name: String,
-        /// Empty compiles the file already stored under that name.
+        /// Empty reads the file already stored under that name.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pub url: Option<String>,
         /// Refuses a stored file without rules, as a download always is: the host downloaded it.

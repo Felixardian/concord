@@ -7,6 +7,11 @@ pub mod builtin;
 #[cfg(test)]
 mod capabilities;
 mod cns;
+#[cfg_attr(
+    not(feature = "server"),
+    expect(dead_code, reason = "only the server reads what a client asks for")
+)]
+mod connect_ip;
 mod ctx;
 mod dgram;
 mod direct;

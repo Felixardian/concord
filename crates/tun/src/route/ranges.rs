@@ -1,18 +1,20 @@
+use concord_common::cidr::{cover, from_bits, merge_ranges};
+
 use super::Os;
-use crate::options::{IdRange, Prefix, TunOptions, from_bits};
+use crate::options::{IdRange, Prefix, TunOptions};
 
 const USER_END: u32 = u32::MAX - 1;
 
-fn merge(mut spans: Vec<(u128, u128)>) -> Vec<(u128, u128)> {
-    spans.sort_unstable();
-    let mut merged: Vec<(u128, u128)> = Vec::with_capacity(spans.len());
-    for (start, end) in spans {
-        match merged.last_mut() {
-            Some(last) if start <= last.1.saturating_add(1) => last.1 = last.1.max(end),
-            _ => merged.push((start, end)),
-        }
+fn everything(v4: bool) -> Prefix {
+    Prefix {
+        addr: from_bits(v4, 0),
+        prefix: 0,
     }
-    merged
+}
+
+fn merge(mut spans: Vec<(u128, u128)>) -> Vec<(u128, u128)> {
+    merge_ranges(&mut spans, |last| last.saturating_add(1));
+    spans
 }
 
 fn subtract_spans(keep: Vec<(u128, u128)>, remove: &[(u128, u128)]) -> Vec<(u128, u128)> {
@@ -39,41 +41,6 @@ fn subtract_spans(keep: Vec<(u128, u128)>, remove: &[(u128, u128)]) -> Vec<(u128
     out
 }
 
-fn span_to_prefixes(v4: bool, mut start: u128, end: u128, out: &mut Vec<Prefix>) {
-    let width: u32 = if v4 { 32 } else { 128 };
-    loop {
-        let alignment = if start == 0 {
-            width
-        } else {
-            start.trailing_zeros().min(width)
-        };
-        let mut bits = alignment;
-        while bits > 0 {
-            let last = if bits >= 128 {
-                u128::MAX
-            } else {
-                start + ((1u128 << bits) - 1)
-            };
-            if last <= end {
-                break;
-            }
-            bits -= 1;
-        }
-        if let Some(prefix) = Prefix::new(from_bits(v4, start), (width - bits) as u8) {
-            out.push(prefix);
-        }
-        let step = if bits >= 128 {
-            None
-        } else {
-            Some(1u128 << bits)
-        };
-        match step.and_then(|step| start.checked_add(step)) {
-            Some(next) if next <= end => start = next,
-            _ => break,
-        }
-    }
-}
-
 /// `include` minus `exclude`, as the smallest list of prefixes, for one address family at a time.
 pub fn subtract(include: &[Prefix], exclude: &[Prefix]) -> Vec<Prefix> {
     let mut out = Vec::new();
@@ -90,7 +57,7 @@ pub fn subtract(include: &[Prefix], exclude: &[Prefix]) -> Vec<Prefix> {
             .collect();
         let spans = subtract_spans(merge(keep), &merge(remove));
         for (start, end) in spans {
-            span_to_prefixes(v4, start, end, &mut out);
+            out.extend(cover(v4, start, end));
         }
     }
     out
@@ -132,7 +99,7 @@ pub(crate) fn auto_route_ranges(options: &TunOptions, os: Os) -> Vec<Prefix> {
         let own = || {
             addresses
                 .iter()
-                .filter(|a| a.len() < 32)
+                .filter(|a| a.prefix < 32)
                 .map(Prefix::masked)
         };
         let has_explicit = !explicit.is_empty();
@@ -146,7 +113,7 @@ pub(crate) fn auto_route_ranges(options: &TunOptions, os: Os) -> Vec<Prefix> {
             if mac {
                 eight_ranges(v4)
             } else {
-                vec![Prefix::new(from_bits(v4, 0), 0).unwrap_or(Prefix::host(from_bits(v4, 0)))]
+                vec![everything(v4)]
             }
         } else if mac {
             own().collect()
@@ -163,7 +130,7 @@ pub(crate) fn auto_route_ranges(options: &TunOptions, os: Os) -> Vec<Prefix> {
             ranges = subtract(&ranges, &excludes);
         }
         if os == Os::Linux && !v4 && !options.auto_route && !has_explicit {
-            ranges.push(Prefix::DEFAULT_V6);
+            ranges.push(everything(false));
         }
         out.extend(ranges);
     }
@@ -200,16 +167,9 @@ pub fn excluded_uids(include: &[IdRange], exclude: &[IdRange]) -> Vec<IdRange> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::options::to_bits;
 
     fn contains_all(prefixes: &[Prefix], host: std::net::IpAddr) -> bool {
-        let bits = to_bits(host);
-        prefixes.iter().any(|prefix| {
-            prefix.is_ipv4() == host.is_ipv4() && {
-                let (start, end) = prefix.range();
-                bits >= start && bits <= end
-            }
-        })
+        prefixes.iter().any(|prefix| prefix.contains(host))
     }
 
     fn p(text: &str) -> Prefix {

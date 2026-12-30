@@ -40,7 +40,6 @@ pub(crate) struct Read {
     pub(crate) profile: Profile,
     pub(crate) limits: concord_mitm::Limits,
     pub(crate) save: Option<ToSave>,
-    pub(crate) digest: Option<String>,
 }
 
 fn working(home: &HomeDir, path: &std::path::Path, saves: bool) -> Staged {
@@ -59,7 +58,7 @@ pub(crate) fn profile_digest(text: &[u8]) -> String {
 
 /// The profile, and what to save once it is installed. A profile that replaces the working one
 /// and does not load is a `Failure`; the built-in default may stand in for one rejected with an
-/// `ApplyError`. Under a `host` the working profile is saved too, and the text saved has a digest.
+/// `ApplyError`. Under a `host` the working profile is saved too.
 pub(crate) async fn read_profile(
     env: &BuildEnv,
     home: &Arc<HomeDir>,
@@ -90,7 +89,6 @@ pub(crate) async fn read_profile(
             Ok(staged) => staged,
             Err(err) => return Ok(Err(err)),
         };
-        let digest = text.as_deref().filter(|_| host).map(profile_digest);
         let context = LoadContext {
             home: Some(home.clone()),
             platform,
@@ -112,7 +110,6 @@ pub(crate) async fn read_profile(
             profile,
             limits,
             save,
-            digest,
         }))
     })
     .await?
@@ -148,7 +145,6 @@ fn load_profile(
 ) -> Result<Profile, ConfigError> {
     let options = LoadOptions {
         capabilities: Capabilities::of_build(context.platform),
-        age_secret_key: None,
         modules,
         module_limit: context.module_limit(),
     };

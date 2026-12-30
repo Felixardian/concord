@@ -1,6 +1,6 @@
 use std::future::Future;
 use std::io;
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::pin::Pin;
 use std::sync::{Arc, RwLock};
 
@@ -8,13 +8,13 @@ use concord_common::serve::InboundCx;
 pub(crate) use concord_common::serve::{HANDSHAKE_TIMEOUT, Peer};
 use concord_common::sync;
 use concord_common::{
-    Address, Answer, BoxStream, FlowHandler, FlowKey, FlowMeta, InboundInfo, InboundKind, Network,
-    Special,
+    Address, Answer, BoxStream, FlowHandler, FlowKey, FlowMeta, IcmpAnswer, InboundInfo,
+    InboundKind, Network, Special, UdpAssoc, UdpFlow, UdpPayload, UdpReply, UdpRound,
 };
 use concord_platform::Platform;
 use tokio_util::sync::CancellationToken;
 
-use crate::listener::Service;
+use crate::listener::{Service, Settings};
 use crate::socks_udp::AssocGate;
 use crate::spec::{Asks, Authenticated, Authenticator, CredentialPolicy, Policy};
 
@@ -34,10 +34,85 @@ pub(crate) struct Snapshot {
     pub(crate) tls: Option<Arc<dyn TlsDialer>>,
 }
 
+#[derive(Clone, Default, PartialEq)]
+pub(crate) struct Terms {
+    pub(crate) settings: Settings,
+    pub(crate) authentication: std::collections::HashMap<String, String>,
+}
+
+/// The clients a port let in under the same terms. `until` ends them once a reload changes those
+/// or drops the port; a stop alone leaves them for the next start to compare.
+#[derive(Default)]
+pub(crate) struct Admission {
+    terms: Terms,
+    pub(crate) until: CancellationToken,
+}
+
+impl Admission {
+    pub(crate) fn new(terms: &Terms, until: CancellationToken) -> Arc<Self> {
+        Arc::new(Admission {
+            terms: terms.clone(),
+            until,
+        })
+    }
+}
+
+pub(crate) struct Admitted {
+    pub(crate) handler: Arc<dyn FlowHandler>,
+    pub(crate) until: CancellationToken,
+}
+
+impl FlowHandler for Admitted {
+    fn handle_tcp(&self, meta: FlowMeta, stream: BoxStream) {
+        self.handler
+            .handle_tcp_scoped(meta, stream, self.until.clone());
+    }
+
+    fn handle_tcp_scoped(&self, meta: FlowMeta, stream: BoxStream, scope: CancellationToken) {
+        self.handler.handle_tcp_scoped(meta, stream, scope);
+    }
+
+    fn handle_tcp_answering(
+        &self,
+        meta: FlowMeta,
+        stream: BoxStream,
+        answer: Box<dyn Answer>,
+        scope: CancellationToken,
+    ) {
+        self.handler
+            .handle_tcp_answering(meta, stream, answer, scope);
+    }
+
+    fn handle_udp(&self, flow: UdpFlow<'_>, payload: UdpPayload<'_>, reply: &Arc<dyn UdpReply>) {
+        self.handler.handle_udp(flow, payload, reply);
+    }
+
+    fn handle_icmp(&self, dst: IpAddr, message: &[u8], answer: IcmpAnswer) -> bool {
+        self.handler.handle_icmp(dst, message, answer)
+    }
+
+    fn udp_round(&self, round: &mut dyn UdpRound) {
+        self.handler.udp_round(round);
+    }
+
+    fn open_udp_assoc(&self) -> Option<Arc<dyn UdpAssoc>> {
+        self.handler.open_udp_assoc()
+    }
+
+    fn handle_tcp_fixed(&self, meta: FlowMeta, stream: BoxStream, scope: CancellationToken) {
+        self.handler.handle_tcp_fixed(meta, stream, scope);
+    }
+
+    fn open_udp_assoc_fixed(&self) -> Option<Arc<dyn UdpAssoc>> {
+        self.handler.open_udp_assoc_fixed()
+    }
+}
+
 /// One listener's view: its inbound name (`in-name`), its `rule` and `proxy`, and the
 /// reload snapshot pinned when its [`Live`] generation was published.
 pub(crate) struct ListenCtx {
     pub(crate) snapshot: Arc<Snapshot>,
+    pub(crate) admission: Arc<Admission>,
     pub(crate) name: Arc<str>,
     pub(crate) special: Option<Arc<Special>>,
     pub(crate) shown: Option<SocketAddr>,
@@ -50,11 +125,11 @@ pub(crate) enum LanCheck {
 }
 
 impl LanCheck {
-    pub(crate) fn allows(self, policy: &Policy, ip: std::net::IpAddr) -> bool {
+    pub(crate) fn allows(self, policy: &Policy, ip: IpAddr) -> bool {
         matches!(self, Self::Bypass) || policy.admits(ip)
     }
 
-    pub(crate) fn enforces_policy_auth(self, policy: &Policy, ip: std::net::IpAddr) -> bool {
+    pub(crate) fn enforces_policy_auth(self, policy: &Policy, ip: IpAddr) -> bool {
         matches!(self, Self::Global) && policy.authenticator(ip).is_some()
     }
 }
@@ -78,7 +153,7 @@ impl Auth {
     pub(crate) fn credentials<'a>(
         &'a self,
         policy: &'a Policy,
-        ip: std::net::IpAddr,
+        ip: IpAddr,
     ) -> CredentialPolicy<'a> {
         let (auth, host) = match self {
             Auth::Global => (policy.authenticator(ip), policy.host(ip)),
@@ -107,7 +182,7 @@ impl Auth {
 #[derive(Clone, Copy)]
 pub(crate) struct Credentials<'a> {
     pub(crate) port: &'a Slot,
-    pub(crate) ip: std::net::IpAddr,
+    pub(crate) ip: IpAddr,
 }
 
 impl Asks for Credentials<'_> {
@@ -138,7 +213,7 @@ pub(crate) struct Live {
 
 impl Live {
     /// The logins this endpoint checks a client from `ip` against.
-    pub(crate) fn credentials(&self, ip: std::net::IpAddr) -> CredentialPolicy<'_> {
+    pub(crate) fn credentials(&self, ip: IpAddr) -> CredentialPolicy<'_> {
         self.auth.credentials(&self.tcp.snapshot.policy, ip)
     }
 }
@@ -168,8 +243,27 @@ impl Slot {
         (!self.retired.is_cancelled()).then_some(live)
     }
 
+    pub(crate) fn admission(&self, terms: &Terms) -> Option<Arc<Admission>> {
+        let current = &self.load().tcp.admission;
+        (current.terms == *terms && !current.until.is_cancelled()).then(|| current.clone())
+    }
+
+    pub(crate) fn cut_off(&self) {
+        self.load().tcp.admission.until.cancel();
+    }
+
+    pub(crate) fn retire(&self) {
+        self.retired.cancel();
+    }
+
+    /// Cuts off the clients an admission `live` does not keep let in, with `live` in force first
+    /// so that none comes in under the old one after.
     pub(crate) fn store(&self, live: Arc<Live>) {
-        *sync::write(&self.live) = live;
+        let admission = live.tcp.admission.clone();
+        let old = std::mem::replace(&mut *sync::write(&self.live), live);
+        if !Arc::ptr_eq(&old.tcp.admission, &admission) {
+            old.tcp.admission.until.cancel();
+        }
     }
 }
 
@@ -248,7 +342,8 @@ impl ListenCtx {
     }
 
     pub(crate) fn hand_off(&self, meta: FlowMeta, stream: BoxStream) {
-        self.snapshot.handler.handle_tcp(meta, stream);
+        let scope = self.admission.until.clone();
+        self.snapshot.handler.handle_tcp_scoped(meta, stream, scope);
     }
 
     pub(crate) fn hand_off_answering(
@@ -257,19 +352,15 @@ impl ListenCtx {
         stream: BoxStream,
         answer: Box<dyn Answer>,
     ) {
+        let scope = self.admission.until.clone();
         self.snapshot
             .handler
-            .handle_tcp_answering(meta, stream, answer);
+            .handle_tcp_answering(meta, stream, answer, scope);
     }
 
     pub(crate) fn tls(&self) -> Option<&Arc<dyn TlsDialer>> {
         self.snapshot.tls.as_ref()
     }
-}
-
-/// A trailing dot is trimmed from a name as the Go inbound does (`#737`).
-pub(crate) fn dst_address(host: &str, port: u16) -> Address {
-    Address::new(host.trim_end_matches('.'), port)
 }
 
 pub(crate) fn user_of(user: &str) -> Option<Arc<str>> {

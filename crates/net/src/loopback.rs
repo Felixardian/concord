@@ -5,7 +5,7 @@ use std::sync::Arc;
 use std::task::{Context, Poll};
 
 use concord_common::addr::{unmap, unmap_socket};
-use concord_common::{BoxRead, BoxStream, BoxWrite, CoreError, OwnedTcp, Stream};
+use concord_common::{BoxRead, BoxStream, BoxWrite, CoreError, IoSide, OwnedTcp, Stream};
 use dashmap::{DashMap, DashSet};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
@@ -28,10 +28,6 @@ impl LoopbackGuard {
             tcp: DashMap::new(),
             udp_ports: DashSet::new(),
         })
-    }
-
-    pub fn enabled(&self) -> bool {
-        self.enabled
     }
 
     /// Pass an inbound flow's source and the address it arrived at. Linux hands two sockets
@@ -176,9 +172,9 @@ impl Stream for TrackedTcp {
     concord_common::stream_policy!(inner;
         forward: poll_read_buffer, peer_addr;
         own: into_split, tcp, into_tcp;
-        default: read_requirements, write_requirements, poll_write_buffer, needs_handshake, direct);
+        default: read_requirements, write_requirements, poll_write_buffer, needs_handshake, direct, write_closed);
 
-    fn tcp(&self) -> Option<&TcpStream> {
+    fn tcp(&self, _: IoSide) -> Option<&TcpStream> {
         Some(&self.inner)
     }
 
@@ -400,7 +396,7 @@ mod tests {
         let mut buf = [0u8; 4];
         server.read_exact(&mut buf).await.unwrap();
         assert_eq!(&buf, b"ping");
-        assert!(tracked.tcp().is_some());
+        assert!(tracked.tcp(IoSide::Read).is_some());
     }
 
     #[tokio::test]

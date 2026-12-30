@@ -35,6 +35,7 @@ fn base(
     name: &str,
     kind: &str,
     provider: Option<&str>,
+    dialer_proxy: Option<&str>,
     state: Option<&ProxyState>,
 ) -> Map<String, Value> {
     let mut map = Map::new();
@@ -49,7 +50,10 @@ fn base(
     map.insert("interface".into(), json!(""));
     map.insert("routing-mark".into(), json!(0));
     map.insert("provider-name".into(), json!(provider.unwrap_or_default()));
-    map.insert("dialer-proxy".into(), json!(""));
+    map.insert(
+        "dialer-proxy".into(),
+        json!(dialer_proxy.unwrap_or_default()),
+    );
     map.insert("alive".into(), json!(state.is_none_or(|state| state.alive)));
     map.insert(
         "history".into(),
@@ -75,7 +79,9 @@ fn base(
 
 /// `outbound/base.go:131` adds `id` for a node; groups write none.
 pub fn node(info: &NodeInfo, state: Option<&ProxyState>) -> Value {
-    let mut map = base(&info.name, &info.kind, info.provider.as_deref(), state);
+    let provider = info.provider.as_deref();
+    let dialer_proxy = info.dialer_proxy.as_deref();
+    let mut map = base(&info.name, &info.kind, provider, dialer_proxy, state);
     map.insert("id".into(), json!(""));
     Value::Object(map)
 }
@@ -83,7 +89,7 @@ pub fn node(info: &NodeInfo, state: Option<&ProxyState>) -> Value {
 /// `selector.go` and `urltest.go` `MarshalJSON`: `fixed` and `expectedStatus`
 /// only on the kinds that have them.
 pub fn group(info: &GroupInfo, state: Option<&ProxyState>) -> Value {
-    let mut map = base(&info.name, &info.kind, None, state);
+    let mut map = base(&info.name, &info.kind, None, None, state);
     map.insert("now".into(), json!(info.now.as_deref().unwrap_or_default()));
     map.insert("all".into(), json!(info.all.as_deref().unwrap_or_default()));
     map.insert("testUrl".into(), json!(info.test_url));
@@ -498,7 +504,7 @@ pub struct Connection<'a> {
     rule_payload: &'a str,
 }
 
-pub fn connection(info: &ConnectionInfo) -> Connection<'_> {
+pub fn connection(info: &ConnectionInfo, dscp: u8) -> Connection<'_> {
     Connection {
         id: DecimalStr(info.id),
         metadata: ConnectionMetadata {
@@ -525,7 +531,7 @@ pub fn connection(info: &ConnectionInfo) -> Connection<'_> {
             special_proxy: info.special_proxy.as_deref().unwrap_or_default(),
             special_rules: info.special_rules.as_deref().unwrap_or_default(),
             remote_destination: info.remote_destination.as_deref().unwrap_or_default(),
-            dscp: 0,
+            dscp,
             sniff_host: info.sniff_host.as_deref().unwrap_or_default(),
         },
         upload: info.upload,
@@ -554,7 +560,7 @@ fn connection_seq<S: Serializer>(
 ) -> Result<S::Ok, S::Error> {
     let mut entries = serializer.serialize_seq(Some(list.len()))?;
     for record in list {
-        entries.serialize_element(&connection(&connection_info(record)))?;
+        entries.serialize_element(&connection(&connection_info(record), record.meta.dscp))?;
     }
     entries.end()
 }
@@ -639,6 +645,7 @@ pub(crate) mod tests {
             rematch_name: String::new(),
             special_rules: String::new(),
             special_proxy: String::new(),
+            dscp: 0,
         };
         let mut record = ConnRecord::new(
             meta,
@@ -757,10 +764,10 @@ pub(crate) mod tests {
             "rematchName": "Next"
         }))
         .unwrap();
-        let value = serde_json::to_value(connection(&info)).unwrap();
+        let value = serde_json::to_value(connection(&info, 0)).unwrap();
         assert_eq!(value["metadata"]["rematchName"], "Next");
         info.rematch_name = None;
-        let value = serde_json::to_value(connection(&info)).unwrap();
+        let value = serde_json::to_value(connection(&info, 0)).unwrap();
         assert_eq!(value["metadata"]["rematchName"], "");
     }
 
@@ -864,7 +871,7 @@ pub(crate) mod tests {
 
         let list = [tcp_minimal, udp_multihop_special, neg_time, boundary_time];
         for info in &list {
-            let new_bytes = serde_json::to_vec(&connection(info)).unwrap();
+            let new_bytes = serde_json::to_vec(&connection(info, 0)).unwrap();
             let old_bytes = serde_json::to_vec(&legacy_connection(info)).unwrap();
             assert_eq!(
                 std::str::from_utf8(&new_bytes).unwrap(),
@@ -973,6 +980,7 @@ pub(crate) mod tests {
             kind: "Selector".into(),
             now: Some("b".into()),
             all: Some(vec!["b".into(), "a".into()]),
+            more: None,
             test_url: String::new(),
             expected_status: None,
             fixed: None,
@@ -1023,6 +1031,8 @@ pub(crate) mod tests {
             expected_status: None,
             behavior: Some("ipcidr".into()),
             format: Some("mrs".into()),
+            load_error: None,
+            from_module: false,
         };
         let value = rule_provider(&info);
         assert_eq!(value["behavior"], "IPCIDR");

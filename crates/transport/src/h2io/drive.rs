@@ -1,7 +1,7 @@
 use std::io;
 use std::pin::Pin;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, OnceLock};
 use std::task::{Context, Poll};
 use std::time::Duration;
 
@@ -9,6 +9,7 @@ use bytes::Bytes;
 use concord_common::{BoxRead, BoxStream, Tasks};
 use h2::client::{SendRequest, SplitConnection};
 use tokio::io::{AsyncRead, ReadBuf};
+use tokio::sync::watch;
 use tokio::time::Instant;
 
 use super::{H2Conn, h2_io_error, handshake_split};
@@ -26,6 +27,9 @@ pub struct Activity {
     closing: AtomicBool,
     signal: tokio::sync::Notify,
     reset_unanswered: AtomicBool,
+    silent: AtomicBool,
+    settings_wanted: AtomicBool,
+    pongs: OnceLock<watch::Receiver<()>>,
 }
 
 impl Activity {
@@ -37,6 +41,9 @@ impl Activity {
             closing: AtomicBool::new(false),
             signal: tokio::sync::Notify::new(),
             reset_unanswered: AtomicBool::new(false),
+            silent: AtomicBool::new(false),
+            settings_wanted: AtomicBool::new(false),
+            pongs: OnceLock::new(),
         })
     }
 
@@ -52,11 +59,29 @@ impl Activity {
         self.reset_unanswered.load(Ordering::Relaxed)
     }
 
+    /// Returns with the peer's SETTINGS in force, as they precede its first PONG.
+    pub(super) async fn settings(&self) -> io::Result<()> {
+        let mut pongs = self
+            .pongs
+            .get()
+            .cloned()
+            .ok_or(io::ErrorKind::Unsupported)?;
+        if matches!(pongs.has_changed(), Ok(false)) {
+            self.settings_wanted.store(true, Ordering::Relaxed);
+            self.signal.notify_one();
+        }
+        let answered = pongs.changed().await;
+        answered.map_err(|_| io::ErrorKind::ConnectionAborted.into())
+    }
+
     pub fn ended(&self) -> bool {
         self.ended.load(Ordering::Acquire)
     }
 
-    /// Neither closed nor ended: the connection still takes streams.
+    pub(super) fn silent(&self) -> bool {
+        self.silent.load(Ordering::Relaxed)
+    }
+
     pub fn running(&self) -> bool {
         !self.closing.load(Ordering::Relaxed) && !self.ended()
     }
@@ -81,9 +106,12 @@ impl Activity {
         }
     }
 
+    fn now_ms(&self) -> u64 {
+        u64::try_from(self.base.elapsed().as_millis()).unwrap_or(u64::MAX)
+    }
+
     fn touch(&self) {
-        let ms = u64::try_from(self.base.elapsed().as_millis()).unwrap_or(u64::MAX);
-        self.last_ms.store(ms, Ordering::Relaxed);
+        self.last_ms.store(self.now_ms(), Ordering::Relaxed);
     }
 
     fn idle(&self) -> Duration {
@@ -96,6 +124,30 @@ impl Activity {
 
     fn since_base(&self) -> Duration {
         Duration::from_millis(self.last_ms.load(Ordering::Relaxed))
+    }
+}
+
+/// Dropped with its stream, it bars new ones from a connection silent since then and for [`HUNG`].
+pub(crate) struct SilenceWatch {
+    activity: Arc<Activity>,
+    opened_ms: u64,
+}
+
+impl SilenceWatch {
+    pub(crate) fn new(activity: &Arc<Activity>) -> Self {
+        SilenceWatch {
+            activity: activity.clone(),
+            opened_ms: activity.now_ms(),
+        }
+    }
+}
+
+impl Drop for SilenceWatch {
+    fn drop(&mut self) {
+        let activity = &self.activity;
+        if activity.last_ms.load(Ordering::Relaxed) < self.opened_ms && activity.idle() >= HUNG {
+            activity.silent.store(true, Ordering::Relaxed);
+        }
     }
 }
 
@@ -116,15 +168,19 @@ pub async fn spawn_handshake(
     ping_interval: Option<Duration>,
 ) -> io::Result<H2Conn> {
     let activity = Activity::new();
-    let ping_interval = ping_interval.filter(|interval| !interval.is_zero());
     let (sender, conn) = match ping_interval {
         Some(_) => stamped_handshake(builder, io, &activity).await?,
         None => handshake_split(builder, io).await?,
     };
+    let ping_interval = ping_interval.filter(|interval| !interval.is_zero());
+    let (answered, pongs) = watch::channel(());
+    if ping_interval.is_some() {
+        let _ = activity.pongs.set(pongs);
+    }
     let owned = activity.clone();
     tasks.spawn(async move {
         let _end = EndOnDrop(owned.clone());
-        drive(conn, ping_interval, &owned).await;
+        drive(conn, ping_interval, &owned, answered).await;
     });
     Ok(H2Conn::new(sender, activity))
 }
@@ -232,6 +288,7 @@ async fn drive(
     conn: SplitConnection<BoxRead, Bytes>,
     ping_interval: Option<Duration>,
     activity: &Activity,
+    answered: watch::Sender<()>,
 ) {
     let mut conn = Box::pin(conn);
     let Some((interval, mut pings)) =
@@ -256,13 +313,16 @@ async fn drive(
                 }
                 (in_flight, lost_at) = (false, None);
                 activity.reset_unanswered.store(false, Ordering::Relaxed);
+                activity.settings_wanted.store(false, Ordering::Relaxed);
+                answered.send_replace(());
                 continue;
             }
             () = activity.signal.notified() => {
                 if activity.closing.load(Ordering::Relaxed) {
                     return;
                 }
-                if in_flight || !activity.reset_unanswered() {
+                let wanted = activity.settings_wanted.load(Ordering::Relaxed);
+                if in_flight || !(wanted || activity.reset_unanswered()) {
                     continue;
                 }
             }

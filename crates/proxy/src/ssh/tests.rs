@@ -357,6 +357,9 @@ struct PasswordServer(Arc<AtomicUsize>);
 
 struct PasswordSession;
 
+/// A target whose channels the server neither opens nor refuses.
+const UNANSWERED: &str = "unanswered.invalid";
+
 impl russh::server::Server for PasswordServer {
     type Handler = PasswordSession;
 
@@ -391,6 +394,13 @@ impl russh::server::Handler for PasswordSession {
         reply: russh::server::ChannelOpenHandle,
         _session: &mut russh::server::Session,
     ) -> Result<(), Self::Error> {
+        if host == UNANSWERED {
+            tokio::spawn(async move {
+                let _held = reply;
+                std::future::pending::<()>().await;
+            });
+            return Ok(());
+        }
         let Ok(mut upstream) =
             tokio::net::TcpStream::connect((host, u16::try_from(port).unwrap())).await
         else {
@@ -461,6 +471,49 @@ async fn a_session_made_across_a_reset_is_not_kept() {
     assert!(outcome.is_err());
 }
 
+#[tokio::test]
+async fn a_session_that_leaves_a_channel_open_unanswered_is_replaced_and_its_channels_go_on() {
+    for gives_up_first in [false, true] {
+        let key = russh::keys::ssh_key::private::Ed25519Keypair::from_seed(&[6; 32]);
+        let accepted = Arc::new(AtomicUsize::new(0));
+        let port = serve_passwords(key.into(), accepted.clone()).await;
+        let target = echo_server().await;
+        let outbound = client(port, json!({"password": "hunter2"})).unwrap();
+        let env = test_env();
+        let cx = DialCx::new(&env, Initiator::Direct, None);
+        let mut in_use = outbound
+            .connect(&cx, &Address::new("127.0.0.1", target))
+            .await
+            .unwrap();
+
+        tokio::time::pause();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        let early = Duration::from_millis(if gives_up_first { 10 } else { 0 });
+        let cx = DialCx::new(&env, Initiator::Direct, Some(deadline));
+        let asked = Address::new(UNANSWERED, 1);
+        let opened = outbound.connect(&cx, &asked);
+        if gives_up_first {
+            let given_up = tokio::time::timeout_at(deadline - early, opened).await;
+            assert!(given_up.is_err());
+        } else {
+            let Err(err) = opened.await else {
+                panic!("an unanswered channel opened")
+            };
+            assert_eq!(err.kind(), std::io::ErrorKind::TimedOut);
+        }
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        tokio::time::resume();
+
+        echo_through(&*outbound, target, 5).await.unwrap();
+        assert_eq!(accepted.load(Ordering::SeqCst), 2, "{gives_up_first}");
+        in_use.write_all(b"still").await.unwrap();
+        in_use.flush().await.unwrap();
+        let mut back = [0; 5];
+        in_use.read_exact(&mut back).await.unwrap();
+        assert_eq!(&back, b"still");
+    }
+}
+
 /// Serves password sessions and reports how each ended: `Ok` when the client sent
 /// SSH_MSG_DISCONNECT, an error when its connection just closed.
 async fn serve_reporting() -> (u16, mpsc::UnboundedReceiver<Result<(), russh::Error>>) {
@@ -506,6 +559,28 @@ async fn a_session_a_reset_ends_closes_without_disconnect() {
     assert!(
         dropped.unwrap().unwrap().is_err(),
         "a session ended without DISCONNECT reads as one that sent it"
+    );
+}
+
+#[tokio::test]
+async fn a_node_not_kept_idle_closes_its_session_after_the_last_channel() {
+    let (port, ended) = serve_reporting().await;
+    let outbound = client(port, json!({"password": "hunter2"})).unwrap();
+    let (ended, closed) = (tokio::sync::Mutex::new(ended), AtomicUsize::new(0));
+    let dials = || {
+        let alive = usize::from(outbound.idle().unwrap().hold().is_some());
+        closed.load(Ordering::SeqCst) + alive
+    };
+    let next_end = async || {
+        let mut ended = ended.lock().await;
+        let end = tokio::time::timeout(Duration::from_secs(5), ended.recv()).await;
+        end.expect("the idle session stayed open").unwrap().ok();
+        closed.fetch_add(1, Ordering::SeqCst);
+    };
+    crate::testing::lets_go_when_idle(&*outbound, dials, next_end).await;
+    assert!(
+        ended.lock().await.try_recv().is_err(),
+        "a session was dialed over"
     );
 }
 

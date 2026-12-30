@@ -7,7 +7,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE;
 use concord_common::BoxStream;
-use concord_common::layered::{Layered, ReadLayer, WriteLayer};
+use concord_common::layered::{InPlace, Layered, ReadLayer, WriteLayer};
 use rand::RngExt;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
@@ -21,6 +21,11 @@ const CLIENT_HELLO_PREFIX: usize = 9 * 16 - 4;
 const SNI_HEADER: usize = 7;
 const EXT_TAIL: usize = 4 * 16 + 2;
 const RECORD_HEAD: usize = 3;
+
+fn record_header(len: usize) -> [u8; 5] {
+    let [high, low] = (len as u16).to_be_bytes();
+    [0x17, 0x03, 0x03, high, low]
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ObfsMode {
@@ -384,11 +389,29 @@ impl WriteLayer for TlsWrite {
                 if let Some(build) = first.take() {
                     *out = build(chunk);
                 } else {
-                    out.extend_from_slice(&[0x17, 0x03, 0x03]);
-                    out.extend_from_slice(&(chunk.len() as u16).to_be_bytes());
+                    out.extend_from_slice(&record_header(chunk.len()));
                     out.extend_from_slice(chunk);
                 }
             })
+    }
+
+    fn in_place(&self) -> Option<InPlace> {
+        self.first.is_none().then_some(InPlace {
+            head: RECORD_HEAD + 2,
+            max_payload: CHUNK,
+        })
+    }
+
+    fn poll_queued<W: AsyncWrite + Unpin + ?Sized>(
+        &mut self,
+        io: &mut W,
+        cx: &mut Context<'_>,
+    ) -> Poll<io::Result<()>> {
+        self.out.poll_drain(io, cx)
+    }
+
+    fn put_head(&mut self, head: &mut [u8], payload: &[u8]) {
+        head.copy_from_slice(&record_header(payload.len()));
     }
 
     fn poll_flush<W: AsyncWrite + Unpin + ?Sized>(
@@ -396,8 +419,7 @@ impl WriteLayer for TlsWrite {
         io: &mut W,
         cx: &mut Context<'_>,
     ) -> Poll<io::Result<()>> {
-        ready!(self.out.poll_drain(io, cx))?;
-        Pin::new(io).poll_flush(cx)
+        self.out.poll_flush(io, cx)
     }
 
     fn poll_shutdown<W: AsyncWrite + Unpin + ?Sized>(
@@ -415,6 +437,7 @@ mod tests {
     use tokio::io::{AsyncReadExt, AsyncWriteExt, duplex};
 
     use super::*;
+    use crate::wire_gate::{WireGate, flush, payload, relay_buffer, write, write_buffer};
 
     #[test]
     fn client_hello_lengths_are_self_consistent() {
@@ -619,11 +642,50 @@ mod tests {
             write.poll_flush(&mut io, &mut cx),
             Poll::Ready(Ok(()))
         ));
+        assert_eq!(write.out.capacity(), 0);
 
         let mut want = vec![0x16, 0x03, 0x01, 0, 10];
         want.extend_from_slice(b"FIRST-LONG");
         want.extend_from_slice(&[0x17, 0x03, 0x03, 0, 2]);
         want.extend_from_slice(b"HI");
         assert_eq!(io.written, want);
+    }
+
+    #[test]
+    fn an_owned_record_is_sent_from_the_relays_buffer_and_waits_untouched() {
+        let gate = WireGate::default();
+        let options = ObfsOptions {
+            mode: ObfsMode::Tls,
+            host: "bing.com".into(),
+            port: "443".into(),
+            clock: Arc::new(SystemTime::now),
+        };
+        let mut conn = wrap(Box::new(gate.clone()), &options);
+        assert!(write(&mut conn, b"first").is_ready());
+        let hello = gate.lock().written.len();
+        gate.lock().writes.clear();
+
+        let data = payload(32 * 1024);
+        let (mut buffer, at) = relay_buffer(&*conn, &data);
+        gate.turns(&[100, 0, 0]);
+        let sent = write_buffer(&mut *conn, &mut buffer);
+        assert!(matches!(sent, Poll::Ready(Ok(n)) if n == data.len()));
+        let (mut short, _) = relay_buffer(&*conn, b"short");
+        assert!(write_buffer(&mut *conn, &mut short).is_pending());
+        assert_eq!(short.as_slice(), b"short");
+        gate.turns(&[]);
+        assert!(write_buffer(&mut *conn, &mut short).is_ready());
+        assert!(flush(&mut conn).is_ready());
+
+        let wire = gate.lock();
+        let places: Vec<_> = wire.writes.iter().take(3).map(|w| w.at).collect();
+        assert_eq!(places, [at - 5, at + 95, at + CHUNK - 5], "copied");
+        assert_eq!(wire.writes.len(), 4);
+        let mut want = Vec::new();
+        for body in [&data[..CHUNK], &data[CHUNK..], b"short"] {
+            want.extend_from_slice(&record_header(body.len()));
+            want.extend_from_slice(body);
+        }
+        assert!(wire.written[hello..] == want);
     }
 }

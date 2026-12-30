@@ -167,7 +167,7 @@ fn a_session_answers_hello_and_ends_when_the_host_closes_it() {
 #[derive(Default)]
 struct Sink {
     replies: Mutex<Vec<Value>>,
-    released: AtomicBool,
+    released: AtomicUsize,
 }
 
 unsafe extern "C" fn sink_deliver(context: *mut c_void, data: *const u8, len: usize) -> bool {
@@ -186,7 +186,7 @@ unsafe extern "C" fn sink_deliver(context: *mut c_void, data: *const u8, len: us
 unsafe extern "C" fn sink_release(context: *mut c_void) {
     // SAFETY: `context` is the `Sink` the test registered, which outlives the session.
     let sink = unsafe { &*context.cast::<Sink>() };
-    sink.released.store(true, Ordering::SeqCst);
+    sink.released.fetch_add(1, Ordering::SeqCst);
 }
 
 #[test]
@@ -204,9 +204,11 @@ fn a_callback_session_answers_through_deliver_and_is_released_once_closed() {
     let returned = unsafe { concord_send(session, hello.as_ptr(), hello.len()) };
     assert_ne!(returned, 0);
     until(|| !lock(&sink.replies).is_empty());
+    assert_eq!(sink.released.load(Ordering::SeqCst), 0);
 
     concord_close(session);
-    until(|| sink.released.load(Ordering::SeqCst));
+    until(|| sink.released.load(Ordering::SeqCst) != 0);
+    assert_eq!(sink.released.load(Ordering::SeqCst), 1);
     assert_eq!(lock(&sink.replies)[0]["result"]["protocol"], 1);
 }
 

@@ -146,14 +146,6 @@ impl SelectionStore {
             self.changes_ready.notified().await;
         }
     }
-
-    pub fn snapshot(&self) -> HashMap<String, String> {
-        self.map
-            .load()
-            .iter()
-            .map(|(group, proxy)| (group.to_string(), proxy.to_string()))
-            .collect()
-    }
 }
 
 #[cfg(test)]
@@ -186,6 +178,6 @@ mod tests {
         store.set("g", "n");
         assert!(store.remove("g"));
         assert!(!store.remove("g"));
-        assert!(store.snapshot().is_empty());
+        assert!(store.map.load().is_empty());
     }
 }
