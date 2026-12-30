@@ -2967,6 +2967,59 @@
         "key"
       ]
     },
+    "Output": {
+      "anyOf": [
+        {
+          "type": "object",
+          "properties": {
+            "inline": {
+              "type": "boolean"
+            }
+          },
+          "required": [
+            "inline"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "file": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "file"
+          ]
+        }
+      ],
+      "description": "Where a large result goes: back in the response, or into a file the caller\nnames inside the home directory."
+    },
+    "TextResult": {
+      "type": "object",
+      "properties": {
+        "text": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "file": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "size": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0,
+          "description": "Bytes written, for a file output."
+        }
+      }
+    },
     "ProxyGroupsParams": {
       "type": "object",
       "properties": {
@@ -3924,59 +3977,6 @@
       "required": [
         "profile"
       ]
-    },
-    "Output": {
-      "anyOf": [
-        {
-          "type": "object",
-          "properties": {
-            "inline": {
-              "type": "boolean"
-            }
-          },
-          "required": [
-            "inline"
-          ]
-        },
-        {
-          "type": "object",
-          "properties": {
-            "file": {
-              "type": "string"
-            }
-          },
-          "required": [
-            "file"
-          ]
-        }
-      ],
-      "description": "Where a large result goes: back in the response, or into a file the caller\nnames inside the home directory."
-    },
-    "TextResult": {
-      "type": "object",
-      "properties": {
-        "text": {
-          "type": [
-            "string",
-            "null"
-          ]
-        },
-        "file": {
-          "type": [
-            "string",
-            "null"
-          ]
-        },
-        "size": {
-          "type": [
-            "integer",
-            "null"
-          ],
-          "format": "uint64",
-          "minimum": 0,
-          "description": "Bytes written, for a file output."
-        }
-      }
     },
     "RuleSetCompileParams": {
       "type": "object",

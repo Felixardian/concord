@@ -291,7 +291,7 @@ impl AsyncWrite for CnsStream {
 
 impl Stream for CnsStream {
     concord_common::stream_policy!(inner;
-        forward: peer_addr;
+        forward: peer_addr, write_closed;
         own: into_split;
         default: read_requirements, write_requirements, poll_read_buffer, poll_write_buffer,
             tcp, needs_handshake, direct, into_tcp);
