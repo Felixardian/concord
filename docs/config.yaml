@@ -1645,6 +1645,18 @@ proxies:
     #local-private-key: AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=
     #local-public-key: AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=
 
+  # --- CNS: sing-box's CNS outbound; not in mihomo, see compatibility.md#cns-type-cns ---
+
+  - name: cns
+    type: cns
+    server: server.example.com
+    port: 443
+    key: Meng                       # the request header naming the target
+    password: ""                    # the XOR stream password; empty leaves it plain
+    flag: httpUDP                   # the bare handshake line marking a UDP session
+    headers: {}
+    udp: true
+
   # --- Nodes without a server ---
 
   # Connect directly, for a direct route with its own interface or IP version.
@@ -1909,6 +1921,10 @@ rules:
   - IN-TYPE,SOCKS/HTTP/HTTPS,Proxy
   - IN-USER,alice/bob,Proxy
   - IN-NAME,mixed,Proxy                         # the name of a listener
+  # The network the host reports: TYPE:WIFI, TYPE:WIRED or TYPE:CELLULAR, or SSID:/BSSID:/ROUTER:/
+  # MCCMNC: with a pattern. Unreported, it does not match, and NOT does not turn that into a match.
+  - SUBNET,TYPE:WIFI,DIRECT
+  - CELLULAR-RADIO,LTE,Proxy                    # the cellular radio the host reports
 
   # --- By HTTP request; not in mihomo, see compatibility.md#routing ---
   - URL-REGEX,^http://example\.com/ads,REJECT
