@@ -15,7 +15,10 @@ use concord_common::PacketSessionExt as _;
 use concord_common::sync::lock;
 use concord_common::{
     Address, BoxStream, CoreError, DialCx, DialEnv, HostResolver, Initiator, IpVersion, LookupIps,
-    NodeDialer, NullSink, PacketBuf, PacketSession, SockOpts, SocketFactory, UdpPayload,
+    NodeDialer, NullSink, PacketBuf, PacketSession, SockOpts,
+    #[cfg(target_vendor = "apple")]
+    SocketFactory,
+    UdpPayload,
 };
 use concord_net::Sockets;
 use concord_platform::NativePlatform;
