@@ -10,8 +10,8 @@ pub use composition::{SubRuleError, resolve_sub_target, sub_rule_section, verify
 
 use std::net::IpAddr;
 
-use concord_common::NetworkType;
 use concord_common::InboundKind;
+use concord_common::NetworkType;
 use concord_common::domain::lowercase;
 
 use crate::error::{ConfigError, Result};

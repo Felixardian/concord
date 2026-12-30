@@ -142,6 +142,17 @@
       }
     },
     {
+      "name": "config.decrypt",
+      "kind": "unary",
+      "exec": "concurrent",
+      "params": {
+        "$ref": "#/$defs/ConfigDecryptParams"
+      },
+      "result": {
+        "$ref": "#/$defs/TextResult"
+      }
+    },
+    {
       "name": "proxy.groups",
       "kind": "unary",
       "exec": "concurrent",
@@ -233,6 +244,17 @@
       },
       "result": {
         "$ref": "#/$defs/IssueList"
+      }
+    },
+    {
+      "name": "convert.subscription",
+      "kind": "unary",
+      "exec": "concurrent",
+      "params": {
+        "$ref": "#/$defs/ConvertSubscriptionParams"
+      },
+      "result": {
+        "$ref": "#/$defs/ProxyList"
       }
     },
     {
@@ -2924,6 +2946,27 @@
         "message"
       ]
     },
+    "ConfigDecryptParams": {
+      "type": "object",
+      "properties": {
+        "profile": {
+          "$ref": "#/$defs/ProfileRef"
+        },
+        "key": {
+          "type": "string"
+        },
+        "output": {
+          "$ref": "#/$defs/Output",
+          "default": {
+            "inline": true
+          }
+        }
+      },
+      "required": [
+        "profile",
+        "key"
+      ]
+    },
     "ProxyGroupsParams": {
       "type": "object",
       "properties": {
@@ -3409,6 +3452,29 @@
       },
       "required": [
         "filters"
+      ]
+    },
+    "ConvertSubscriptionParams": {
+      "type": "object",
+      "properties": {
+        "profile": {
+          "$ref": "#/$defs/ProfileRef"
+        }
+      },
+      "required": [
+        "profile"
+      ]
+    },
+    "ProxyList": {
+      "type": "object",
+      "properties": {
+        "proxies": {
+          "type": "array",
+          "items": true
+        }
+      },
+      "required": [
+        "proxies"
       ]
     },
     "EncodeLinksParams": {

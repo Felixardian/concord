@@ -94,7 +94,8 @@ impl<'a> Noted<'a> {
             | ProxyKind::Ssh(_)
             | ProxyKind::ShadowQuic(_)
             | ProxyKind::Naive(_)
-            | ProxyKind::EasyTier(_) => Noted::default(),
+            | ProxyKind::EasyTier(_)
+            | ProxyKind::Cns(_) => Noted::default(),
         }
     }
 

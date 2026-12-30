@@ -4,7 +4,8 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 use super::{
-    EngineStatus, FindProcessMode, Issue, LogLevel, Network, Picks, ProfileRef, TunnelMode, Warning,
+    EngineStatus, FindProcessMode, Issue, LogLevel, Network, Output, Picks, ProfileRef, TunnelMode,
+    Warning,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -335,6 +336,13 @@ dto! {
 
     pub struct ConfigValidateResult {
         pub issues: Vec<Issue>,
+    }
+
+    pub struct ConfigDecryptParams {
+        pub profile: ProfileRef,
+        pub key: String,
+        #[serde(default)]
+        pub output: Output,
     }
 }
 

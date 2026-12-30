@@ -86,10 +86,7 @@ pub struct MatchCtx<'a> {
 
 impl<'a> MatchCtx<'a> {
     pub fn new(geo: &'a GeoStore) -> Self {
-        MatchCtx {
-            geo,
-            network: None,
-        }
+        MatchCtx { geo, network: None }
     }
 
     pub fn with_network(mut self, network: Option<&'a concord_common::NetworkIdentity>) -> Self {

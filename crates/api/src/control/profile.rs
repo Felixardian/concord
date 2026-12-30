@@ -3,7 +3,7 @@ use concord_proto::ApiError;
 use concord_proto::types::*;
 use serde_json::{Map, Value};
 
-use super::{Control, core_error};
+use super::{Control, core_error, data_error};
 use crate::convert;
 
 fn mappings(values: Vec<Value>, field: &str) -> Result<Vec<Map<String, Value>>, ApiError> {
@@ -45,6 +45,18 @@ impl Control {
         params: ValidateFiltersParams,
     ) -> Result<IssueList, ApiError> {
         Ok(issues(ops::validate_filters(&params.filters)))
+    }
+
+    pub(super) async fn convert_subscription(
+        &self,
+        params: ConvertSubscriptionParams,
+    ) -> Result<ProxyList, ApiError> {
+        let proxies = ops::convert_proxies(self.read_scope(), params.profile.path)
+            .await
+            .map_err(data_error)?;
+        Ok(ProxyList {
+            proxies: proxies.into_iter().map(Value::Object).collect(),
+        })
     }
 
     pub(super) async fn convert_encode_links(

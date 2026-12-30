@@ -747,7 +747,8 @@ impl ProxyDef {
             | ProxyKind::ShadowQuic(_)
             | ProxyKind::Naive(_)
             | ProxyKind::TrustTunnel(_)
-            | ProxyKind::EasyTier(_) => true,
+            | ProxyKind::EasyTier(_)
+            | ProxyKind::Cns(_) => true,
         }
     }
 }

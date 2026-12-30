@@ -31,9 +31,9 @@ use concord_common::sync;
 
 use crate::InterfaceInfo;
 
-pub use identity::classify;
 #[cfg(windows)]
 pub use changes::NetworkChanges;
+pub use identity::classify;
 #[cfg(unix)]
 pub(crate) use resolv::parse_resolv_conf;
 pub use tables::{Cache, Tables};

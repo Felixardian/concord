@@ -5,7 +5,9 @@ use std::sync::Arc;
 
 use concord_config::mitm::module::ModuleLimit;
 use concord_config::proxy::ProxyParse;
-use concord_config::{Capabilities, Map, Platform, filter, parse_proxy, parse_raw, share_link};
+use concord_config::{
+    Capabilities, Map, Platform, crypt, filter, parse_proxy, parse_raw, share_link,
+};
 use concord_platform::{CallerScope, HomeDir};
 use concord_proxy::{BuildCtx, build_outbound};
 use serde_json::Value;
@@ -200,6 +202,20 @@ pub(crate) fn proxy_named(bytes: &[u8], name: &str) -> Result<Option<Map>, Failu
         .find(|proxy| proxy.get("name").and_then(Value::as_str) == Some(name)))
 }
 
+pub async fn decrypt_config(
+    scope: CallerScope,
+    path: String,
+    key: String,
+) -> Result<String, Failure> {
+    on_parse_stack(move || {
+        // Armour makes an encrypted file longer than the profile inside it.
+        let bytes = read_within(&scope, &path, u64::MAX)?;
+        let plain = crypt::decrypt_config(&bytes, &[key.as_str()]).map_err(Failure::Config)?;
+        Ok(String::from_utf8_lossy(&plain).into_owned())
+    })
+    .await?
+}
+
 pub async fn dump_rule_set(scope: CallerScope, path: String) -> Result<String, Failure> {
     let bytes = read_within(
         &scope,
@@ -228,6 +244,14 @@ pub(crate) fn validate_proxies(proxies: &[Map], ctx: Option<&BuildCtx>) -> Vec<V
         issues.push(ValidationIssue { index, message });
     }
     issues
+}
+
+pub async fn convert_proxies(scope: CallerScope, path: String) -> Result<Vec<Map>, Failure> {
+    on_parse_stack(move || {
+        let bytes = read_within(&scope, &path, u64::MAX)?;
+        share_link::decode_subscription_bytes(&bytes).map_err(Failure::Config)
+    })
+    .await?
 }
 
 pub fn encode_share_links(proxies: &[Map]) -> Vec<String> {

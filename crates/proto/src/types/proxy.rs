@@ -158,6 +158,14 @@ dto! {
         pub issues: Vec<IndexedIssue>,
     }
 
+    pub struct ConvertSubscriptionParams {
+        pub profile: ProfileRef,
+    }
+
+    pub struct ProxyList {
+        pub proxies: Vec<Json>,
+    }
+
     pub struct EncodeLinksParams {
         pub proxies: Vec<Json>,
     }
