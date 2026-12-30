@@ -13,12 +13,11 @@ use std::time::Duration;
 use async_trait::async_trait;
 use concord_common::PacketSessionExt as _;
 use concord_common::sync::lock;
+#[cfg(target_vendor = "apple")]
+use concord_common::SocketFactory;
 use concord_common::{
     Address, BoxStream, CoreError, DialCx, DialEnv, HostResolver, Initiator, IpVersion, LookupIps,
-    NodeDialer, NullSink, PacketBuf, PacketSession, SockOpts,
-    #[cfg(target_vendor = "apple")]
-    SocketFactory,
-    UdpPayload,
+    NodeDialer, NullSink, PacketBuf, PacketSession, SockOpts, UdpPayload,
 };
 use concord_net::Sockets;
 use concord_platform::NativePlatform;
