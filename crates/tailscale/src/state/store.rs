@@ -56,12 +56,12 @@ impl Profile {
 pub(crate) enum Change {
     /// Before the first registration, on its own.
     MachineKey(MachineKeyPair),
-    /// `retire` is the configured auth key's digest, when the user signed in by a link instead.
     LoggedIn {
         profile: Box<Profile>,
         /// `ipn.NetworkProfile`.
         network: Value,
-        retire: Option<[u8; 32]>,
+        /// The digest of the auth key that is not to be sent by itself from now on.
+        retired: Option<[u8; 32]>,
     },
     LoggedOut {
         retire: Option<[u8; 32]>,
@@ -167,21 +167,19 @@ fn apply(
         Change::LoggedIn {
             profile: login,
             network,
-            retire,
+            retired,
         } => {
             let reserved = if config.ephemeral {
                 Vec::new()
             } else {
                 lock_state_ids(config)?
             };
-            if let Some(hash) = retire {
-                profile::retire(&mut file, hash);
-            }
+            profile::set_retired(&mut file, retired.as_ref());
             profile::log_in(&mut file, login, network, config, &reserved)
         }
         Change::LoggedOut { retire } => {
             if let Some(hash) = retire {
-                profile::retire(&mut file, hash);
+                profile::set_retired(&mut file, Some(hash));
             }
             profile::log_out(&mut file)
         }
@@ -288,7 +286,7 @@ mod tests {
             network: json!({
                 "MagicDNSName": "fake.test", "DomainName": "fake.test", "DisplayName": "",
             }),
-            retire: None,
+            retired: None,
         }
     }
 
@@ -414,7 +412,7 @@ mod tests {
         let change = Change::LoggedIn {
             profile: Box::new(login(7, "n1")),
             network: Value::Null,
-            retire: Some([3; 32]),
+            retired: Some([3; 32]),
         };
         home.commit(&mut store, change).await;
 
@@ -638,7 +636,12 @@ mod tests {
         assert!(store.machine_key().is_some());
         assert_eq!(json_in(&before, "_profiles"), json!({}));
 
-        home.commit(&mut store, logged_in(login(7, "n1"))).await;
+        let change = Change::LoggedIn {
+            profile: Box::new(login(7, "n1")),
+            network: Value::Null,
+            retired: store.retired_auth_key(),
+        };
+        home.commit(&mut store, change).await;
         let key = format!("profile-{}", store.current().unwrap().id);
         let mut differs = changed(&before, &home.entries());
         // The new ID may be the deleted one again.

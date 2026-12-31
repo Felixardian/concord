@@ -2,7 +2,8 @@
 
 use std::time::Duration;
 
-use concord_common::mesh::{CONTROL_TIMEOUT, MeshLogin};
+use concord_common::mesh::{CONTROL_TIMEOUT, MeshLogin, MeshLoginBy};
+use futures_util::future::OptionFuture;
 use serde_json::json;
 use tokio::sync::mpsc;
 use tokio::time::Instant;
@@ -33,8 +34,7 @@ pub(super) struct Joined {
     pub(super) session: Option<Session>,
     /// Not the key on file, so the server may have made another node of it.
     pub(super) fresh: bool,
-    /// The user asked for a link though there is an auth key, which is not to be sent again.
-    pub(super) by_link: bool,
+    pub(super) asked: Option<MeshLoginBy>,
     pub(super) saved: bool,
 }
 
@@ -98,6 +98,7 @@ enum Progress {
 }
 
 struct Attempt {
+    asked: Option<MeshLoginBy>,
     reach: Reach,
     /// On file, and how it was signed in before that.
     key: Option<NodeKeyPair>,
@@ -115,34 +116,16 @@ impl Actor {
         &mut self,
         open: &mut Open,
         commands: &mut mpsc::Receiver<ControlCommand>,
-        asked: bool,
+        asked: Option<MeshLoginBy>,
         fresh: bool,
     ) -> Result<Step, NodeError> {
-        // Another server is not shown the keys this one knows.
-        let profile = open.store.current().filter(|profile| {
-            ControlUrl::parse(&profile.control_url).is_ok_and(|url| url == open.reach.server)
-        });
-        let usable = profile.as_ref().filter(|profile| !profile.logged_out);
-        let key = usable.and_then(|profile| profile.node_key.clone());
-        let needed = fresh || key.is_none();
-        let retired = open.store.retired_auth_key();
-        let auth_key = (!asked && keys::hash(&open.auth_key) != retired)
-            .then(|| open.auth_key.clone())
-            .filter(|key| !key.is_empty());
-        let mut complaint = None;
-        let (auth_key, credential) = match auth_key.map(|key| split(&key)) {
-            Some(Ok((key, credential))) => (Some(key), credential),
-            Some(Err(why)) => {
-                complaint = Some(why.to_string());
-                (None, None)
-            }
-            None => (None, None),
-        };
-
-        let mut phase = if needed {
-            MeshLogin::Fetching
-        } else {
-            MeshLogin::Idle
+        let (progress, mut heard) = mpsc::channel(1);
+        let (attempt, complaint) = self.attempt(open, asked, fresh, progress);
+        let needed = attempt.renew;
+        let mut phase = match &complaint {
+            Some(why) if asked.is_some() => MeshLogin::Failed(why.clone()),
+            _ if needed => MeshLogin::Fetching,
+            _ => MeshLogin::Idle,
         };
         let state = if needed {
             BackendState::NeedsLogin
@@ -152,54 +135,36 @@ impl Actor {
         self.publish(None, Digest::of_state(state), phase.clone(), complaint)
             .await;
 
-        let (progress, mut heard) = mpsc::channel(1);
-        let attempt = Attempt {
-            reach: open.reach.clone(),
-            old_key: usable.and_then(|profile| profile.old_node_key.clone()),
-            lock_key: profile
-                .as_ref()
-                .and_then(|profile| profile.lock_key.clone())
-                .unwrap_or_else(keys::new_lock_key),
-            key,
-            auth_key,
-            credential,
-            renew: needed,
-            wait: std::mem::take(&mut self.rejoin_after),
-            progress,
-        };
-        let mut trying = std::pin::pin!(attempt.run());
+        let attempt = (!matches!(phase, MeshLogin::Failed(_))).then(|| attempt.run());
+        let mut trying = std::pin::pin!(OptionFuture::from(attempt));
         let mut trouble = String::new();
-        let mut deadline = needed.then(|| Instant::now() + LINK_TIMEOUT);
+        let mut deadline = (phase == MeshLogin::Fetching).then(|| Instant::now() + LINK_TIMEOUT);
         loop {
             tokio::select! {
                 command = commands.recv() => match command {
-                    Some(ControlCommand::Login(reply)) => {
-                        let _ = reply.send(match phase {
-                            MeshLogin::Idle => Err(NodeError::NeedsLogin(
-                                "tailscale node does not need a login".into(),
-                            )),
-                            _ => Ok(()),
-                        });
-                        if matches!(phase, MeshLogin::Ready(_) | MeshLogin::Failed(_)) {
-                            return Ok(Step::SignIn { asked: true, fresh: true });
+                    Some(ControlCommand::Login(by, reply)) => {
+                        let refused = if phase == MeshLogin::Idle {
+                            Some("tailscale node does not need a login")
+                        } else if by == MeshLoginBy::AuthKey && open.auth_key.is_empty() {
+                            Some("no auth key is set")
+                        } else {
+                            None
+                        };
+                        if let Some(why) = refused {
+                            let _ = reply.send(Err(NodeError::NeedsLogin(why.into())));
+                            continue;
+                        }
+                        let _ = reply.send(Ok(()));
+                        if phase != MeshLogin::Fetching || asked != Some(by) {
+                            return Ok(Step::SignIn { asked: Some(by), fresh: true });
                         }
                     }
                     Some(ControlCommand::Logout(reply)) => {
                         let _ = reply.send(self.log_out(open).await);
-                        return Ok(Step::SignIn { asked: false, fresh: true });
+                        return Ok(Step::SignIn { asked: None, fresh: true });
                     }
                     None => return std::future::pending().await,
                 },
-                res = &mut trying => {
-                    let mut joined = res?;
-                    joined.by_link = asked && !open.auth_key.is_empty();
-                    // What is left is the wait for a network map, which is no part of a login.
-                    if needed {
-                        let starting = Digest::of_state(BackendState::Starting);
-                        self.publish(None, starting, MeshLogin::Idle, None).await;
-                    }
-                    return Ok(Step::Follow(Box::new(joined)));
-                }
                 Some(progress) = heard.recv() => match progress {
                     Progress::Link(link) => {
                         deadline = None;
@@ -215,10 +180,32 @@ impl Actor {
                     }
                     Progress::Trouble(why) => trouble = why,
                 },
+                Some(res) = &mut trying => {
+                    let joined = match res {
+                        Err(NodeError::NeedsLogin(why)) => {
+                            trying.set(None.into());
+                            deadline = None;
+                            phase = MeshLogin::Failed(why);
+                            self.show_login(&phase);
+                            continue;
+                        }
+                        res => res?,
+                    };
+                    // What is left is the wait for a network map, which is no part of a login.
+                    if needed {
+                        let starting = Digest::of_state(BackendState::Starting);
+                        self.publish(None, starting, MeshLogin::Idle, None).await;
+                    }
+                    return Ok(Step::Follow(Box::new(joined)));
+                }
                 () = until(deadline) => {
                     deadline = None;
                     phase = MeshLogin::Failed(if trouble.is_empty() {
-                        format!("the control server sent no login link within {LINK_TIMEOUT:?}")
+                        let what = match asked {
+                            Some(MeshLoginBy::AuthKey) => "answer to the auth key",
+                            _ => "login link",
+                        };
+                        format!("the control server sent no {what} within {LINK_TIMEOUT:?}")
                     } else {
                         trouble.clone()
                     });
@@ -226,6 +213,54 @@ impl Actor {
                 }
             }
         }
+    }
+
+    /// The second part is what is wrong with the auth key.
+    fn attempt(
+        &mut self,
+        open: &Open,
+        asked: Option<MeshLoginBy>,
+        fresh: bool,
+        progress: mpsc::Sender<Progress>,
+    ) -> (Attempt, Option<String>) {
+        // Another server is not shown the keys this one knows.
+        let profile = open.store.current().filter(|profile| {
+            ControlUrl::parse(&profile.control_url).is_ok_and(|url| url == open.reach.server)
+        });
+        let usable = profile.as_ref().filter(|profile| !profile.logged_out);
+        let key = usable.and_then(|profile| profile.node_key.clone());
+        let needed = fresh || key.is_none();
+        let sends_key = match asked {
+            None => keys::hash(&open.auth_key) != open.store.retired_auth_key(),
+            Some(by) => by == MeshLoginBy::AuthKey,
+        };
+        let auth_key = (sends_key && !open.auth_key.is_empty()).then(|| open.auth_key.clone());
+        let mut complaint = None;
+        let (auth_key, credential) = match auth_key.map(|key| split(&key)) {
+            Some(Ok((key, credential))) => (Some(key), credential),
+            Some(Err(why)) => {
+                complaint = Some(why.to_string());
+                (None, None)
+            }
+            None => (None, None),
+        };
+
+        let attempt = Attempt {
+            asked,
+            reach: open.reach.clone(),
+            old_key: usable.and_then(|profile| profile.old_node_key.clone()),
+            lock_key: profile
+                .as_ref()
+                .and_then(|profile| profile.lock_key.clone())
+                .unwrap_or_else(keys::new_lock_key),
+            key,
+            auth_key,
+            credential,
+            renew: needed,
+            wait: std::mem::take(&mut self.rejoin_after),
+            progress,
+        };
+        (attempt, complaint)
     }
 
     fn show_login(&self, phase: &MeshLogin) {
@@ -243,9 +278,11 @@ impl Attempt {
         let _ = self.progress.send(progress).await;
     }
 
-    /// Returns only what no other try can mend.
+    /// Returns an error only when no other try is to follow: none can mend it, or the user asked
+    /// for a login by the auth key and the server did not take it.
     async fn run(mut self) -> Result<Joined, NodeError> {
         pause(&mut self.reach, self.wait).await;
+        let by_key = self.asked == Some(MeshLoginBy::AuthKey);
         let mut backoff = Backoff::default();
         let mut session: Option<Session> = None;
         let mut link: Option<Secret> = None;
@@ -302,9 +339,13 @@ impl Attempt {
                         login,
                         session,
                         fresh: self.renew,
-                        by_link: false,
+                        asked: self.asked,
                         saved: false,
                     });
+                }
+                Ok(Outcome::Visit(_)) if by_key => {
+                    let why = "the control server asks for a browser login instead of the auth key";
+                    return Err(NodeError::NeedsLogin(why.into()));
                 }
                 Ok(Outcome::Visit(next)) => {
                     let same = link.as_ref() == Some(&next);
@@ -341,6 +382,7 @@ impl Attempt {
                     self.tell(Progress::Trouble(why.into())).await;
                     backoff.next()
                 }
+                Err(err @ NodeError::NeedsLogin(_)) if by_key => return Err(err),
                 Err(NodeError::NeedsLogin(why)) => {
                     link = None;
                     self.tell(Progress::Refused(why)).await;

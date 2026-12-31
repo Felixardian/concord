@@ -6,7 +6,7 @@ use std::net::{IpAddr, SocketAddr};
 use std::pin::pin;
 use std::sync::Arc;
 
-use concord_common::mesh::{MeshLogin, MeshPing, PEERAPI_PORT};
+use concord_common::mesh::{MeshLogin, MeshLoginBy, MeshPing, PEERAPI_PORT};
 use concord_common::{BoxStream, Tasks};
 use concord_proxy::stack::{DirectRx, DirectTx, Stack};
 use concord_tailscale::{
@@ -101,8 +101,11 @@ impl TailnetNode {
         self.node.serve_peerapi(conn, remote.ip());
     }
 
-    pub(crate) fn login(&self) -> impl Future<Output = io::Result<()>> + Send + use<> {
-        let asked = self.node.login();
+    pub(crate) fn login(
+        &self,
+        by: MeshLoginBy,
+    ) -> impl Future<Output = io::Result<()>> + Send + use<> {
+        let asked = self.node.login(by);
         async move { asked.await.map_err(io_error) }
     }
 

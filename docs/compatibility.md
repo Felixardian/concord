@@ -593,10 +593,13 @@ paths, fields, status codes, `Authorization: Bearer` secret and CORS. The differ
   `auth-key` and no saved login, a logout, or an expired key) asks the control server for a login URL; dials wait for
   it and then fail with it, or with the reason none came within 30 seconds, both logged at warning level. The node
   goes on asking, so a URL that comes later still shows; `mesh.login` asks for a new one without the configured
-  `auth-key`, also after the control server refused that key. After `mesh.logout`, or once a login URL has brought the
-  node in, that `auth-key` is not sent again, across reloads and restarts, until the profile names another (only the
-  last key set aside this way is remembered, so going back to an earlier one sends it); mihomo and sing-box send
-  theirs again at their next start. An `ephemeral` node forgets this with the rest of its state. Hosts observe node
+  `auth-key`, also after the control server refused that key. With `by: authKey` it sends the configured `auth-key`
+  instead, one that was set aside too: a refusal shows in `login` in the server's words and ends that login, with no
+  link in its place and the key not sent again, and a login that succeeds puts the key back in use. After
+  `mesh.logout`, or once a login URL has brought the node in, that `auth-key` is not sent again, across reloads and
+  restarts, until the profile names another (only the last key set aside this way is remembered, so going back to an
+  earlier one sends it); mihomo and sing-box send theirs again at their next start. An `ephemeral` node forgets this
+  with the rest of its state. Hosts observe node
   state, the login (`login.state`: `idle`, `fetching`, `ready` with `url`, or `failed` with `error`; it replaces
   `loginUrl`),
   peers and traffic counters through `mesh.status` and `mesh.watch` (reporting `stopped` when disabled; this replaces

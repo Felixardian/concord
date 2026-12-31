@@ -5,6 +5,7 @@ use std::path::{Path, PathBuf};
 
 use base64::Engine as _;
 use base64::prelude::BASE64_STANDARD;
+use concord_common::mesh::MeshLoginBy;
 use concord_platform::HomeDir;
 use serde_json::{Value, json};
 
@@ -238,7 +239,7 @@ async fn a_lock_directory_that_cannot_be_read_ends_the_node() {
         "{why:?}"
     );
     assert!(node.peer_ids().is_empty());
-    let login = within("a login", node.node.login()).await;
+    let login = within("a login", node.node.login(MeshLoginBy::Link)).await;
     assert!(login.is_err(), "{login:?}");
     let logout = within("a logout", node.node.logout()).await;
     assert!(logout.is_err(), "{logout:?}");

@@ -18,7 +18,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use concord_common::Tasks;
-use concord_common::mesh::MeshLogin;
+use concord_common::mesh::{MeshLogin, MeshLoginBy};
 use time::OffsetDateTime;
 use tokio::sync::{mpsc, watch};
 use tokio::time::{Instant, sleep_until, timeout};
@@ -137,8 +137,8 @@ impl Reach {
 
 enum Step {
     SignIn {
-        /// The user wants a link, and not another try of the auth key.
-        asked: bool,
+        /// What the user wants to sign in with; `None` when the node signs in by itself.
+        asked: Option<MeshLoginBy>,
         /// The key on file is of no more use.
         fresh: bool,
     },
@@ -255,7 +255,7 @@ impl Actor {
         commands: &mut mpsc::Receiver<ControlCommand>,
     ) -> Result<(), NodeError> {
         let mut step = Step::SignIn {
-            asked: false,
+            asked: None,
             fresh: false,
         };
         loop {
@@ -303,7 +303,7 @@ impl Actor {
             loop {
                 tokio::select! {
                     command = commands.recv() => match command {
-                        Some(ControlCommand::Login(reply)) => {
+                        Some(ControlCommand::Login(_, reply)) => {
                             let _ = reply.send(Err(NodeError::NeedsLogin(
                                 "tailscale node does not need a login".into(),
                             )));
@@ -314,7 +314,7 @@ impl Actor {
                                 || open.store.current().is_none_or(|profile| profile.logged_out);
                             let _ = reply.send(done);
                             if gone {
-                                return Ok(Step::SignIn { asked: false, fresh: true });
+                                return Ok(Step::SignIn { asked: None, fresh: true });
                             }
                         }
                         None => return std::future::pending().await,
@@ -326,7 +326,7 @@ impl Actor {
                             if !heard {
                                 self.rejoin_after = self.unheard.next();
                             }
-                            return Ok(Step::SignIn { asked: false, fresh: true });
+                            return Ok(Step::SignIn { asked: None, fresh: true });
                         }
                         Some(Fed::Map(response)) => {
                             let applied = if whole {
@@ -354,7 +354,7 @@ impl Actor {
                             match self.take_map(open, &mut joined, &tailnet).await? {
                                 Next::At(at) => due = at,
                                 Next::SignIn => {
-                                    return Ok(Step::SignIn { asked: false, fresh: true });
+                                    return Ok(Step::SignIn { asked: None, fresh: true });
                                 }
                             }
                         }
@@ -369,7 +369,7 @@ impl Actor {
                         match self.take_map(open, &mut joined, &tailnet).await? {
                             Next::At(at) => due = at,
                             Next::SignIn => {
-                                return Ok(Step::SignIn { asked: false, fresh: true });
+                                return Ok(Step::SignIn { asked: None, fresh: true });
                             }
                         }
                     }
@@ -469,10 +469,16 @@ impl Actor {
         if !joined.saved {
             let profile = joined.profile(open, tailnet);
             let known = profile.is_known();
+            let key = keys::hash(&open.auth_key);
+            let last = open.store.retired_auth_key();
             let change = Change::LoggedIn {
                 profile: Box::new(profile),
                 network: netmap::network_profile(tailnet),
-                retire: joined.by_link.then(|| keys::hash(&open.auth_key)).flatten(),
+                retired: match joined.asked {
+                    None => last,
+                    Some(MeshLoginBy::Link) => key.or(last),
+                    Some(MeshLoginBy::AuthKey) => last.filter(|_| last != key),
+                },
             };
             if let Err(err) = self.save(&mut open.store, change).await {
                 tracing::warn!("[Tailscale] {err}");

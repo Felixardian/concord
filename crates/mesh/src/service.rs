@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use arc_swap::ArcSwap;
 use async_trait::async_trait;
-use concord_common::mesh::{MeshControl, MeshPing, MeshStatus, TAILSCALE};
+use concord_common::mesh::{MeshControl, MeshLoginBy, MeshPing, MeshStatus, TAILSCALE};
 use concord_common::sync::lock;
 use concord_common::{IpVersion, Outbound, OutboundInfo, OutboundKind, Tasks};
 use concord_config::mesh::TailscaleMesh;
@@ -431,9 +431,9 @@ impl MeshControl for Mesh {
         }
     }
 
-    async fn login(&self) -> io::Result<()> {
+    async fn login(&self, by: MeshLoginBy) -> io::Result<()> {
         let launch = self.inner.active.load().awaiting_login()?;
-        launch.login().await
+        launch.login(by).await
     }
 
     async fn ping(&self, peer: IpAddr, deadline: tokio::time::Instant) -> io::Result<MeshPing> {
@@ -3433,7 +3433,7 @@ mod tests {
             io::ErrorKind::NotConnected
         );
         assert_eq!(
-            mesh.login().await.unwrap_err().kind(),
+            mesh.login(MeshLoginBy::Link).await.unwrap_err().kind(),
             io::ErrorKind::NotConnected
         );
 
@@ -3478,7 +3478,7 @@ mod tests {
         })
         .await
         .unwrap();
-        mesh.login().await.unwrap();
+        mesh.login(MeshLoginBy::Link).await.unwrap();
 
         // NeedsLogin and NeedsApproval must reject runtime controls (Blocking 3).
         assert_eq!(
@@ -3623,7 +3623,7 @@ mod tests {
         assert_eq!(pong.latency, Duration::from_micros(12_500));
         assert_eq!(pong.path, MeshPath::Direct("198.51.100.1:41641".into()));
         assert_eq!(
-            mesh.login().await.unwrap_err().kind(),
+            mesh.login(MeshLoginBy::Link).await.unwrap_err().kind(),
             io::ErrorKind::NotConnected
         );
         mesh.logout().await.unwrap();
@@ -4047,7 +4047,7 @@ mod tests {
                         .await
                         .unwrap_err(),
                     mesh.logout().await.unwrap_err(),
-                    mesh.login().await.unwrap_err(),
+                    mesh.login(MeshLoginBy::Link).await.unwrap_err(),
                 ] {
                     assert_eq!(err.kind(), io::ErrorKind::NotConnected);
                     assert_eq!(err.to_string(), "node failed");

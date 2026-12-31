@@ -684,7 +684,7 @@
       "kind": "unary",
       "exec": "serial",
       "params": {
-        "$ref": "#/$defs/MeshParams"
+        "$ref": "#/$defs/MeshLoginParams"
       },
       "result": {
         "$ref": "#/$defs/Empty"
@@ -5685,7 +5685,7 @@
           "required": [
             "state"
           ],
-          "description": "A link has been asked for and has not arrived."
+          "description": "Under way, with no link to open yet."
         },
         {
           "type": "object",
@@ -5719,10 +5719,10 @@
             "state",
             "error"
           ],
-          "description": "Why there is no link. `mesh.login` asks again; nothing else does."
+          "description": "Why. A bad key, a refusal or a browser login ends one by `authKey`; all else is retried."
         }
       ],
-      "description": "Where an interactive login stands."
+      "description": "Where a login stands."
     },
     "MeshPeer": {
       "type": "object",
@@ -5834,6 +5834,36 @@
         "network"
       ],
       "description": "Options every stream method accepts beside its own parameters."
+    },
+    "MeshLoginParams": {
+      "type": "object",
+      "properties": {
+        "network": {
+          "$ref": "#/$defs/MeshNetwork"
+        },
+        "by": {
+          "$ref": "#/$defs/MeshLoginBy",
+          "default": "link"
+        }
+      },
+      "required": [
+        "network"
+      ]
+    },
+    "MeshLoginBy": {
+      "oneOf": [
+        {
+          "type": "string",
+          "const": "link",
+          "description": "A link the user opens."
+        },
+        {
+          "type": "string",
+          "const": "authKey",
+          "description": "The configured auth key, even one a logout set aside. A refusal ends the login: it is\nnot sent again, and no link takes its place."
+        }
+      ],
+      "description": "What `mesh.login` signs in with."
     },
     "MeshPingParams": {
       "type": "object",

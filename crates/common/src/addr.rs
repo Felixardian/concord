@@ -261,7 +261,6 @@ pub fn is_public(ip: IpAddr) -> bool {
         && !matches!(ip, IpAddr::V4(ip) if matches!(ip.octets(), [100, 64..=127, ..] | [255, 255, 255, 255]))
 }
 
-/// Whether `text`, the answer of a service that tells a client its address, holds a public one.
 pub fn mentions_public_ip(text: &str) -> bool {
     text.split(|ch: char| !(ch == '.' || ch == ':' || ch.is_ascii_alphanumeric()))
         .filter_map(|word| word.parse().ok())

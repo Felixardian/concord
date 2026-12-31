@@ -188,7 +188,7 @@ macro_rules! with_methods {
             { kind: unary, fun: mesh_status, name: "mesh.status", exec: Concurrent, params: $crate::types::MeshParams, result: $crate::types::MeshStatus, event: (), policy: None, cap: None }
             { kind: stream, fun: mesh_watch, name: "mesh.watch", exec: Inline, params: $crate::types::MeshWatchParams, result: $crate::types::MeshStatus, event: $crate::types::MeshStatus, policy: Latest, cap: None }
             { kind: unary, fun: mesh_logout, name: "mesh.logout", exec: Serial, params: $crate::types::MeshParams, result: $crate::types::Empty, event: (), policy: None, cap: None }
-            { kind: unary, fun: mesh_login, name: "mesh.login", exec: Serial, params: $crate::types::MeshParams, result: $crate::types::Empty, event: (), policy: None, cap: None }
+            { kind: unary, fun: mesh_login, name: "mesh.login", exec: Serial, params: $crate::types::MeshLoginParams, result: $crate::types::Empty, event: (), policy: None, cap: None }
             { kind: unary, fun: mesh_ping, name: "mesh.ping", exec: Concurrent, params: $crate::types::MeshPingParams, result: $crate::types::MeshPingResult, event: (), policy: None, cap: None }
 
             { kind: unary, fun: probe_outbound_ip, name: "probe.outboundIp", exec: Concurrent, params: $crate::types::OutboundIpParams, result: $crate::types::OutboundIp, event: (), policy: None, cap: None }

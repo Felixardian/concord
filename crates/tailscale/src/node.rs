@@ -7,7 +7,7 @@ use std::pin::pin;
 use std::sync::Arc;
 use std::time::Duration;
 
-use concord_common::mesh::MeshPing;
+use concord_common::mesh::{MeshLoginBy, MeshPing};
 use concord_common::{BoxStream, Tasks};
 use tokio::sync::{mpsc, oneshot, watch};
 use tokio_util::sync::CancellationToken;
@@ -127,8 +127,13 @@ impl Node {
         self.doh.reset();
     }
 
-    pub fn login(&self) -> impl Future<Output = Result<(), NodeError>> + Send + use<> {
-        ask(self.control.clone(), ControlCommand::Login)
+    pub fn login(
+        &self,
+        by: MeshLoginBy,
+    ) -> impl Future<Output = Result<(), NodeError>> + Send + use<> {
+        ask(self.control.clone(), move |reply| {
+            ControlCommand::Login(by, reply)
+        })
     }
 
     pub fn logout(&self) -> impl Future<Output = Result<(), NodeError>> + Send + use<> {

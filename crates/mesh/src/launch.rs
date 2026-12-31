@@ -4,7 +4,7 @@ use std::pin::Pin;
 use std::sync::Arc;
 use std::time::Duration;
 
-use concord_common::mesh::{CONTROL_TIMEOUT, MeshPing};
+use concord_common::mesh::{CONTROL_TIMEOUT, MeshLoginBy, MeshPing};
 use concord_common::{BoxStream, Tasks};
 use concord_proxy::stack::{DirectRx, RxReturn};
 use concord_tailscale::{IdentityEpoch, Traffic};
@@ -73,9 +73,9 @@ impl ManagedNode {
         }
     }
 
-    fn login(&self) -> Answer<()> {
+    fn login(&self, by: MeshLoginBy) -> Answer<()> {
         match self {
-            Self::Tailnet(node, _) => Box::pin(node.login()),
+            Self::Tailnet(node, _) => Box::pin(node.login(by)),
             #[cfg(any(test, feature = "test-support"))]
             Self::Test(node) => node.login(),
         }
@@ -164,9 +164,9 @@ impl Launch {
         let _ = self.node().with(ManagedNode::link_changed);
     }
 
-    pub(super) async fn login(&self) -> io::Result<()> {
+    pub(super) async fn login(&self, by: MeshLoginBy) -> io::Result<()> {
         let deadline = tokio::time::Instant::now() + CONTROL_TIMEOUT;
-        self.ask(deadline, ManagedNode::login).await
+        self.ask(deadline, |node| node.login(by)).await
     }
 
     pub(super) async fn ping(

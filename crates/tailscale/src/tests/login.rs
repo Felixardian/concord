@@ -8,7 +8,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use base64::Engine as _;
-use concord_common::mesh::MeshLogin;
+use concord_common::mesh::{MeshLogin, MeshLoginBy};
 use serde_json::{Value, json};
 use tokio::time::timeout;
 
@@ -101,7 +101,9 @@ async fn login_after_a_refused_key_asks_for_a_link_without_it() {
     let why = node.failure().await;
     assert!(why.contains("invalid key"), "{why}");
 
-    within("login", node.node.login()).await.unwrap();
+    within("login", node.node.login(MeshLoginBy::Link))
+        .await
+        .unwrap();
     let link = node.link().await;
 
     assert!(link.starts_with(control.url()), "{link}");
@@ -116,7 +118,9 @@ async fn login_replaces_the_link_the_node_shows() {
     let mut node = machine.start();
     let first = node.link().await;
 
-    within("login", node.node.login()).await.unwrap();
+    within("login", node.node.login(MeshLoginBy::Link))
+        .await
+        .unwrap();
     let second = node.next_link(&first).await;
 
     assert_ne!(first, second);
@@ -135,14 +139,18 @@ async fn a_refusal_is_shown_in_the_servers_words_until_it_is_lifted() {
     assert!(why.contains("this tailnet takes no more devices"), "{why}");
     assert_eq!(node.view.borrow().digest.state, BackendState::NeedsLogin);
     let asked = control.registrations().len();
-    within("login", node.node.login()).await.unwrap();
+    within("login", node.node.login(MeshLoginBy::Link))
+        .await
+        .unwrap();
     let again = control.until(|| control.registrations().len() > asked);
     within("another request", again).await;
     let why = node.failure().await;
     assert!(why.contains("this tailnet takes no more devices"), "{why}");
 
     control.refuse_registration(None);
-    within("login", node.node.login()).await.unwrap();
+    within("login", node.node.login(MeshLoginBy::Link))
+        .await
+        .unwrap();
     node.link().await;
     node.stop().await;
 }
@@ -154,7 +162,7 @@ async fn a_running_node_refuses_a_login() {
     let mut node = machine.start();
     node.running().await;
 
-    let answer = within("login", node.node.login()).await;
+    let answer = within("login", node.node.login(MeshLoginBy::Link)).await;
 
     assert!(
         matches!(answer, Err(NodeError::NeedsLogin(_))),
@@ -257,6 +265,158 @@ async fn an_auth_key_is_not_sent_again_after_a_logout() {
     let mut node = machine.start();
     node.running().await;
     assert_eq!(control.registrations().pop().unwrap().auth_key, OTHER_KEY);
+    node.stop().await;
+}
+
+#[tokio::test]
+async fn login_by_key_sends_the_key_a_logout_set_aside_and_puts_it_back_in_use() {
+    let control = server().await;
+    let machine = Machine::new(&control, "alice").with_key(KEY);
+    let mut node = machine.start();
+    node.running().await;
+    within("logout", node.node.logout()).await.unwrap();
+    node.link().await;
+
+    let by_key = node.node.login(MeshLoginBy::AuthKey);
+    within("login", by_key).await.unwrap();
+    node.running().await;
+
+    assert_eq!(control.registrations().pop().unwrap().auth_key, KEY);
+    let key = machine.node_key();
+    control.expire_node_key();
+    let renewed = control.until(|| {
+        let last = control.registrations().pop().unwrap();
+        last.old_node_key == key && last.auth_key == KEY
+    });
+    within("a login with the key by the node itself", renewed).await;
+    node.running().await;
+
+    within("logout", node.node.logout()).await.unwrap();
+    node.link().await;
+    node.stop().await;
+    let before = control.registrations().len();
+    let mut node = machine.start();
+    node.link().await;
+    let after = control.registrations();
+    assert!(
+        after[before..]
+            .iter()
+            .all(|asked| asked.auth_key.is_empty())
+    );
+    node.stop().await;
+}
+
+#[tokio::test]
+async fn a_refused_login_by_key_says_why_and_neither_repeats_nor_turns_into_a_link() {
+    let control = server().await;
+    let machine = Machine::new(&control, "alice").with_key(KEY);
+    let mut node = machine.start();
+    node.running().await;
+    within("logout", node.node.logout()).await.unwrap();
+    node.link().await;
+    control.refuse_registration(Some("this key was used before"));
+
+    for _ in 0..2 {
+        let before = control.registrations().len();
+        let by_key = node.node.login(MeshLoginBy::AuthKey);
+        within("login", by_key).await.unwrap();
+        let why = node.failure().await;
+        assert_eq!(why, "this key was used before");
+        // A login the node begins by itself is tried again after 10 ms, 40 ms and 90 ms.
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        let asked = control.registrations().split_off(before);
+        let keys = asked.iter().map(|asked| &*asked.auth_key);
+        // The wait for the link given up may still have reached the server first.
+        let keys: Vec<_> = keys.skip_while(|key| key.is_empty()).collect();
+        assert_eq!(keys, [KEY]);
+        assert_eq!(node.view.borrow().login, MeshLogin::Failed(why));
+    }
+
+    control.refuse_registration(None);
+    let by_link = node.node.login(MeshLoginBy::Link);
+    within("login", by_link).await.unwrap();
+    node.link().await;
+    assert_eq!(control.registrations().pop().unwrap().auth_key, "");
+    node.stop().await;
+}
+
+#[tokio::test]
+async fn a_link_for_an_answer_ends_a_login_by_key() {
+    let control = server().await;
+    let machine = Machine::new(&control, "alice").with_key(KEY);
+    let mut node = machine.start();
+    node.running().await;
+    within("logout", node.node.logout()).await.unwrap();
+    node.link().await;
+    control.answer_keys_with_links();
+    let before = control.registrations().len();
+
+    let by_key = node.node.login(MeshLoginBy::AuthKey);
+    within("login", by_key).await.unwrap();
+    let why = node.failure().await;
+
+    assert!(why.contains("asks for a browser login"), "{why}");
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let asked = control.registrations().split_off(before);
+    let with_key = asked.iter().filter(|asked| !asked.auth_key.is_empty());
+    assert_eq!(with_key.count(), 1);
+    assert_eq!(node.view.borrow().login, MeshLogin::Failed(why));
+    node.stop().await;
+}
+
+#[tokio::test]
+async fn a_link_asked_for_during_a_login_by_key_takes_its_place() {
+    let control = server().await;
+    let machine = Machine::new(&control, "alice").with_key(KEY);
+    machine.env.refuse("127.0.0.1");
+    let mut node = machine.start();
+
+    for by in [MeshLoginBy::AuthKey, MeshLoginBy::Link] {
+        within("login", node.node.login(by)).await.unwrap();
+        assert_eq!(node.view.borrow().login, MeshLogin::Fetching);
+    }
+    machine.env.unblock("127.0.0.1");
+    node.link().await;
+
+    let asked = control.registrations();
+    assert!(asked.iter().all(|asked| asked.auth_key.is_empty()));
+    node.stop().await;
+}
+
+#[tokio::test]
+async fn login_by_a_damaged_key_says_so_while_the_node_still_asks_for_a_link() {
+    let control = server().await;
+    let machine = Machine::new(&control, "alice").with_key("tskey-a--TLdamaged");
+    machine.env.refuse("127.0.0.1");
+    let mut node = machine.start();
+    let fetching = node.until("the wait", |view| view.login == MeshLogin::Fetching);
+    fetching.await;
+
+    let by_key = node.node.login(MeshLoginBy::AuthKey);
+    within("login", by_key).await.unwrap();
+
+    assert_eq!(
+        node.failure().await,
+        "the auth key's Tailnet Lock part is damaged"
+    );
+    node.stop().await;
+}
+
+#[tokio::test]
+async fn login_by_key_without_a_key_is_an_error_and_leaves_the_link() {
+    let control = server().await;
+    let machine = Machine::new(&control, "alice");
+    let mut node = machine.start();
+    let link = node.link().await;
+
+    let by_key = node.node.login(MeshLoginBy::AuthKey);
+    let answer = within("login", by_key).await;
+
+    assert!(
+        matches!(&answer, Err(NodeError::NeedsLogin(why)) if why == "no auth key is set"),
+        "{answer:?}"
+    );
+    assert_eq!(node.view.borrow().login, MeshLogin::Ready(link));
     node.stop().await;
 }
 
@@ -593,7 +753,9 @@ async fn a_login_that_cannot_be_saved_says_why_and_is_saved_with_the_next_map() 
     let mut node = machine.start();
     node.failure().await;
     block_state(&machine);
-    within("login", node.node.login()).await.unwrap();
+    within("login", node.node.login(MeshLoginBy::Link))
+        .await
+        .unwrap();
     node.link().await;
     control.approve();
 
@@ -617,7 +779,9 @@ async fn a_refused_key_is_not_sent_again_after_a_sign_in_by_link() {
     let machine = Machine::new(&control, "alice").with_key("tskey-spent");
     let mut node = machine.start();
     node.failure().await;
-    within("login", node.node.login()).await.unwrap();
+    within("login", node.node.login(MeshLoginBy::Link))
+        .await
+        .unwrap();
     node.link().await;
     control.approve();
     node.running().await;
@@ -808,7 +972,9 @@ async fn a_node_that_needs_a_login_says_it_is_asking_and_has_no_node_of_its_own(
     assert_eq!(view.digest.state, BackendState::NeedsLogin);
     assert_eq!(view.digest.own, None);
     assert!(view.digest.peers.is_empty());
-    within("login", node.node.login()).await.unwrap();
+    within("login", node.node.login(MeshLoginBy::Link))
+        .await
+        .unwrap();
     control.set_silent(false);
     node.link().await;
     node.stop().await;

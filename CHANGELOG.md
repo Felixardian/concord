@@ -125,6 +125,8 @@
   connections of nodes that nothing uses.
 - `rule.list` and `proxy.groups` take `search` and `limit`, `rule.list` also an `offset`, `proxy.groups` also the name of
   one group, and `connection.watch` a `limit` for its first list.
+- `mesh.login` takes `by: authKey` to sign in with the configured Tailscale `auth-key`, also after a logout, which keeps
+  the key from being sent by itself.
 - `NodeInfo.dialerProxy` names the proxy a node goes out through.
 - `mitm.fetchModule` takes the `url` of one file, and asks for a file only if it changed.
 - Hosts can give `selectionSeq` and `label` in `config.apply`, so that a node picked while a config is on its way is

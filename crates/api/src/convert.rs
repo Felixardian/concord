@@ -49,7 +49,7 @@ pub use self::stats::core_stats;
 pub use self::capture::{
     body, certificate as mitm_certificate, exchange, exchange_list, query_answer,
 };
-pub use self::mesh::{mesh_ping, mesh_status};
+pub use self::mesh::{mesh_login_by, mesh_ping, mesh_status};
 
 pub use self::module::{module_status, module_view};
 pub use self::probe::{outbound_ip, service_item};
