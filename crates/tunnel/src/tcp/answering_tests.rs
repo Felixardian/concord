@@ -213,6 +213,24 @@ async fn an_answering_flow_is_not_read_while_it_dials_and_is_flushed_once_connec
 }
 
 #[tokio::test]
+async fn close_all_prevents_a_ready_dial_from_answering_the_client() {
+    let mut flow = answering(None);
+    timeout(WITHIN, flow.held.entered.notified()).await.unwrap();
+
+    // On this single-thread runtime both are ready before the dial is polled again.
+    flow.tunnel.table().close_all();
+    flow.held.open.notify_one();
+
+    let mut byte = [0];
+    let n = timeout(WITHIN, flow.client.read(&mut byte))
+        .await
+        .expect("the cancelled client stayed open")
+        .unwrap();
+    assert_eq!(n, 0);
+    assert!(lock(&flow.seen).is_empty(), "{:?}", lock(&flow.seen));
+}
+
+#[tokio::test]
 async fn an_answering_flow_that_cannot_connect_is_refused_with_the_dial_error_and_shut_down() {
     let mut flow = answering(Some(io::ErrorKind::ConnectionRefused));
     flow.held.open.notify_one();

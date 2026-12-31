@@ -22,12 +22,12 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt, DuplexStream, duplex};
 
 use self::server::{Fixture, serve_tcp, serve_udp};
 use self::server_obfs::TlsServer;
+use super::SsrUdp;
 use super::chain::Rc4;
 use super::cipher::SsrCipher;
 use super::obfs::ObfsFactory;
 use super::protocol::{ProtocolFactory, Sha1V4Decoder, Sha1V4Encoder, adler32};
 use super::stream::codec;
-use super::{SsrUdp, stream_udp};
 use crate::ctx::{BuildCtx, BuildError};
 use crate::dgram::Encoder as _;
 use crate::testing::{LoopbackHop, send_round, test_env, test_env_with};
@@ -149,7 +149,7 @@ async fn a_datagram_the_socket_refuses_is_sealed_again_in_place() {
     for protocol in ["origin", "auth_aes128_md5", "auth_aes128_sha1"] {
         crate::dgram::assert_sealed_anew_in_place(datagrams(protocol), 16).await;
     }
-    let chacha = stream_udp(SsrCipher::pick("chacha20", "pw").unwrap());
+    let chacha = super::stream_udp(SsrCipher::pick("chacha20", "pw").unwrap());
     crate::dgram::assert_sealed_anew_in_place(chacha, 8).await;
 }
 
