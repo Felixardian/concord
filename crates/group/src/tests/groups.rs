@@ -322,6 +322,27 @@ async fn routing_before_the_probe_of_a_dead_pick_leaves_the_pick_to_the_probe() 
 }
 
 #[tokio::test(start_paused = true)]
+async fn the_probe_of_an_earlier_pick_leaves_the_later_one_alone() {
+    let rig = Rig::new(&config(&format!(
+        "  - {{name: f, type: fallback, proxies: [c, a, b], url: '{TEST_URL}'}}\n"
+    )));
+    for name in ["a", "b"] {
+        let node = rig.out.node(name).unwrap();
+        node.health()
+            .record(History::Configured, &key(TEST_URL), ProbeResult::Failed);
+    }
+    let earlier = rig.out.stage_selection("f", "a").unwrap();
+    let later = rig.out.stage_selection("f", "b").unwrap();
+    rig.out.probe_selection(&earlier).await;
+    rig.out.settle_selection(earlier);
+    assert_eq!(rig.leaf("f"), "c");
+    assert_eq!(rig.store.get("f").as_deref(), Some("b"));
+    rig.out.probe_selection(&later).await;
+    assert!(rig.out.settle_selection(later));
+    assert_eq!(rig.leaf("f"), "b");
+}
+
+#[tokio::test(start_paused = true)]
 async fn a_url_test_group_picks_the_fastest_and_keeps_it_within_tolerance() {
     let rig = Rig::new(&config(&format!(
         "  - {{name: wide, type: url-test, proxies: [a, b], url: '{TEST_URL}', tolerance: 100}}\n  - {{name: tight, type: url-test, proxies: [a, b], url: '{TEST_URL}', tolerance: 10}}\n"

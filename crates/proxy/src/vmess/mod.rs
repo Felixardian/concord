@@ -210,6 +210,10 @@ impl PacketSession for VmessPackets {
         MAX_ADDR_LEN
     }
 
+    fn has_one_destination(&self) -> bool {
+        matches!(self.mode, VmessPacketMode::Fixed(_))
+    }
+
     fn close(&self) {
         self.closed.store(true, Ordering::Relaxed);
         self.outbox.close();

@@ -129,8 +129,7 @@ pub struct TcpStack {
     by_addr: HashMap<(SocketAddr, SocketAddr), u32>,
     notifier: Arc<Notifier>,
     pool: Arc<ChunkPool>,
-    /// A set: a deadline scheduled again, as a keepalive is after every busy spell, is one
-    /// entry.
+    /// At most one entry a connection, at its `sched_at`.
     timers: BTreeSet<(u64, u32, u32)>,
     touched: Vec<ConnId>,
     blocked: Vec<ConnId>,
@@ -326,6 +325,9 @@ impl TcpStack {
     fn remove(&mut self, id: ConnId, conn: Box<Conn>) {
         if self.by_addr.get(&(conn.tcb.local, conn.tcb.remote)) == Some(&id.index) {
             self.by_addr.remove(&(conn.tcb.local, conn.tcb.remote));
+        }
+        if let Some(at) = conn.sched_at {
+            self.timers.remove(&(at, id.index, id.generation));
         }
         self.live -= 1;
         {
@@ -570,10 +572,6 @@ impl TcpStack {
             let Some(mut conn) = self.take(id) else {
                 continue;
             };
-            if conn.sched_at != Some(at) {
-                self.put_back(id, conn);
-                continue;
-            }
             conn.sched_at = None;
             if conn.tcb.next_deadline().is_some_and(|due| due <= now) {
                 conn.tcb
@@ -635,7 +633,9 @@ impl TcpStack {
             if let Some(due) = conn.tcb.next_deadline()
                 && conn.sched_at.is_none_or(|at| due < at)
             {
-                conn.sched_at = Some(due);
+                if let Some(at) = conn.sched_at.replace(due) {
+                    self.timers.remove(&(at, id.index, id.generation));
+                }
                 self.timers.insert((due, id.index, id.generation));
             }
             self.put_back(id, conn);

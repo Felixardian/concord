@@ -233,6 +233,7 @@ async fn gost_relay_outbound_handshakes_before_payload_and_binds_udp_through_dia
         if udp {
             let hint = Address::new("localhost", 53);
             let session = opened(outbound.associate(&cx, &hint)).await;
+            assert!(session.has_one_destination());
             let mut packet = PacketBuf::with_headroom(session.headroom());
             packet.extend_from_slice(b"hi");
             send_packet(session.as_ref(), &mut packet, &target)

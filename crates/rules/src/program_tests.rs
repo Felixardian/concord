@@ -429,6 +429,61 @@ fn logic_rules_combine_conditions() {
 }
 
 #[test]
+fn a_condition_answered_before_a_lookup_is_not_asked_again_after_the_next_one() {
+    let kit = Kit::new();
+    for last in ["PROCESS-NAME,curl", "SCRIPT,ads"] {
+        let rule = format!(
+            "AND,((NOT,((IP-CIDR,192.0.2.0/24,no-resolve))),(IP-CIDR,192.0.2.0/24),({last})),PROXY"
+        );
+        let program = kit.compile(&[&rule, "MATCH,DIRECT"], 8);
+        let flow = Flow {
+            process: Some(("curl", "/usr/bin/curl", 0)),
+            scripts: &["ads"],
+            ..resolving("a.test", "192.0.2.1")
+        };
+        assert_eq!(accepted(&kit, &program, &flow), pick(0, "PROXY"), "{last}");
+    }
+}
+
+#[test]
+fn a_swapped_set_answered_before_a_lookup_is_not_asked_again_after_it() {
+    let kit = Kit::new();
+    let cidrs = ["SRC-IP-CIDR,192.0.2.0/24", "SRC-IP-CIDR,198.51.100.0/24"];
+    let suffix = ["SRC-IP-SUFFIX,0.0.0.1/8"];
+    let flow = resolving("a.test", "192.0.2.1");
+    for (merge, payload) in [(2, &cidrs[..]), (1000, &cidrs[..]), (2, &suffix[..])] {
+        let entries: Vec<String> = payload.iter().map(|line| line.to_string()).collect();
+        let handle = kit.sets.declare("office", Behavior::Classical);
+        handle.store(RuleSet::from_entries(Behavior::Classical, &entries, &kit.env(merge)).set);
+        for (last, lookups) in [("IP-CIDR,192.0.2.0/24", 1), ("DOMAIN,a.test", 0)] {
+            let rule = format!("AND,((NOT,((RULE-SET,office,src))),({last})),PROXY");
+            let trace = drive(
+                &kit.compile(&[&rule, "MATCH,DIRECT"], 8),
+                &kit.geo,
+                &flow,
+                true,
+            );
+            assert_eq!(
+                (trace.accepted, trace.ip_lookups),
+                (pick(0, "PROXY"), lookups),
+                "{payload:?}, {last}"
+            );
+        }
+        let direct = Flow {
+            host: None,
+            literal_ip: flow.resolves_to,
+            ..flow.clone()
+        };
+        let program = kit.compile(&["RULE-SET,office,OFFICE,src", "MATCH,DIRECT"], 8);
+        assert_eq!(
+            accepted(&kit, &program, &direct),
+            pick(0, "OFFICE"),
+            "{payload:?}"
+        );
+    }
+}
+
+#[test]
 fn logic_children_honour_their_own_flags() {
     let kit = Kit::new();
     let quiet = kit.compile(

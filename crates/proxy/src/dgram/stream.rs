@@ -139,6 +139,7 @@ pub(crate) struct StreamSession<E, D> {
     reader: Mutex<Reader<D>>,
     remote: Address,
     headroom: usize,
+    has_one_destination: bool,
     closed: AtomicBool,
 }
 
@@ -154,9 +155,9 @@ impl<E: Encoder, D: Decoder> StreamSession<E, D> {
         tasks: &Tasks,
     ) -> Self {
         let (read, write) = io.into_split();
-        let headroom = encoder.headroom();
         StreamSession {
-            headroom,
+            headroom: encoder.headroom(),
+            has_one_destination: encoder.has_one_destination(),
             outbox: StreamOutbox::new(write, encoder, tasks),
             reader: Mutex::new(Reader {
                 io: read,
@@ -334,6 +335,10 @@ impl<E: Encoder, D: Decoder> PacketSession for StreamSession<E, D> {
 
     fn headroom(&self) -> usize {
         self.headroom
+    }
+
+    fn has_one_destination(&self) -> bool {
+        self.has_one_destination
     }
 
     fn close(&self) {

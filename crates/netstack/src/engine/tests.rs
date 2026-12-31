@@ -68,7 +68,7 @@ fn from_peer(stack: &mut TcpStack, out: &mut Sent, flags: u8, seq: u32, ack: u32
 }
 
 #[tokio::test(flavor = "current_thread", start_paused = true)]
-async fn a_connection_that_keeps_going_idle_holds_a_bounded_number_of_timers() {
+async fn a_connection_that_keeps_going_idle_holds_one_timer() {
     let mut stack = TcpStack::new(StackConfig::default());
     let mut out = Sent::default();
     let mut stream = stack
@@ -96,11 +96,29 @@ async fn a_connection_that_keeps_going_idle_holds_a_bounded_number_of_timers() {
     }
 
     assert_eq!(stack.len(), 1);
-    assert!(
-        stack.timers.len() <= 2,
-        "{} timer entries for one connection after ten minutes",
-        stack.timers.len()
-    );
+    assert_eq!(stack.timers.len(), 1);
+}
+
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn a_connection_takes_its_timer_with_it() {
+    let mut stack = TcpStack::new(StackConfig::default());
+    let mut out = Sent::default();
+    let _stream = stack
+        .connect(
+            "10.0.0.2:40000".parse().unwrap(),
+            "10.0.0.1:443".parse().unwrap(),
+            Congestion::Cubic,
+        )
+        .unwrap();
+    stack.poll(&mut out);
+    let start = sent_end(&mut out);
+    from_peer(&mut stack, &mut out, FLAG_SYN | FLAG_ACK, 999, start);
+    tokio::time::advance(Duration::from_secs(2)).await;
+    stack.poll(&mut out);
+    assert_eq!((stack.len(), stack.timers.len()), (1, 1));
+    from_peer(&mut stack, &mut out, FLAG_RST | FLAG_ACK, 1000, start);
+    assert_eq!(stack.poll(&mut out), None);
+    assert_eq!((stack.len(), stack.timers.len()), (0, 0));
 }
 
 fn sent_flags(out: &mut Sent) -> Vec<(u8, u32)> {

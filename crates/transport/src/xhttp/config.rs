@@ -98,6 +98,11 @@ impl Settings {
             SC_MAX_EACH_POST_BYTES,
             "sc-max-each-post-bytes",
         )?;
+        // An upload with room for nothing never starts.
+        let sc_max_each_post_bytes = Range::new(
+            sc_max_each_post_bytes.min().max(1),
+            sc_max_each_post_bytes.max(),
+        );
         let sc_min_posts_interval_ms = limit(
             &opts.request.sc_min_posts_interval_ms,
             Range::fixed(30),
@@ -308,6 +313,23 @@ mod tests {
         assert_eq!(settings.session_key, "X-Session");
         assert_eq!(settings.seq_key, "x_seq");
         assert_eq!(settings.uplink_chunk_size, Range::new(3072, 4096));
+    }
+
+    #[test]
+    fn an_upload_always_has_room_for_a_byte() {
+        let resolve = |sizes: &str| {
+            Settings::resolve(&XhttpOptions {
+                request: XhttpClientOptions {
+                    sc_max_each_post_bytes: sizes.into(),
+                    ..XhttpClientOptions::default()
+                },
+                ..XhttpOptions::default()
+            })
+        };
+        for (sizes, drawn) in [("0-1", Range::fixed(1)), ("0-4096", Range::new(1, 4096))] {
+            assert_eq!(resolve(sizes).unwrap().sc_max_each_post_bytes, drawn);
+        }
+        assert!(resolve("0").is_err());
     }
 
     #[test]

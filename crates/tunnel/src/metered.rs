@@ -226,6 +226,10 @@ impl PacketSession for MeteredSession {
         self.inner.headroom()
     }
 
+    fn has_one_destination(&self) -> bool {
+        self.inner.has_one_destination()
+    }
+
     fn close(&self) {
         self.inner.close();
     }

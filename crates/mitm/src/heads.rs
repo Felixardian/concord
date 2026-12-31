@@ -17,6 +17,10 @@ pub(crate) struct HeadConditions {
 }
 
 impl HeadConditions {
+    pub(crate) fn is_empty(&self) -> bool {
+        self.request.is_none() && self.response.is_none()
+    }
+
     pub(crate) fn compile(
         def: &HeadConditionsDef,
         regexes: &Arc<Regexes>,

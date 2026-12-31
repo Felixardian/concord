@@ -32,7 +32,6 @@ type SystemClockWriter = Box<dyn Fn(SystemTime) -> io::Result<()> + Send + Sync>
 pub(crate) type CurrentEnv = Box<dyn Fn() -> Arc<DialEnv> + Send + Sync>;
 
 struct Reply {
-    server_time: SystemTime,
     offset_nanos: i128,
 }
 
@@ -98,16 +97,10 @@ fn parse(
     let destination = stamp_nanos(ntp_stamp(received_at));
     let offset_nanos =
         ((stamp_nanos(receive) - origin) + (stamp_nanos(transmit) - destination)) / 2;
-    let transmit_unix = unix_nanos(transmit);
-    let server_time = u64::try_from(transmit_unix)
-        .ok()
-        .map(Duration::from_nanos)
-        .and_then(|since| UNIX_EPOCH.checked_add(since))
-        .ok_or_else(|| bad("time before 1970"))?;
-    Ok(Reply {
-        server_time,
-        offset_nanos,
-    })
+    if unix_nanos(transmit) < 0 {
+        return Err(bad("time before 1970"));
+    }
+    Ok(Reply { offset_nanos })
 }
 
 async fn query(env: &DialEnv, settings: &NtpSettings) -> io::Result<Reply> {
@@ -197,17 +190,26 @@ impl Service {
             } else if reply.offset_nanos < 0 {
                 tracing::info!("System clock is ahead of NTP time by {offset:?}");
             }
-            self.clock
-                .set(i64::try_from(reply.offset_nanos).unwrap_or(0));
+            let mut left = i64::try_from(reply.offset_nanos).unwrap_or(0);
             if self.settings.write_to_system {
-                match (self.write)(reply.server_time) {
-                    Ok(()) => tracing::info!("Sync system time success: {:?}", reply.server_time),
+                let now = SystemTime::now();
+                let time = if reply.offset_nanos < 0 {
+                    now - offset
+                } else {
+                    now + offset
+                };
+                match (self.write)(time) {
+                    Ok(()) => {
+                        tracing::info!("Sync system time success: {time:?}");
+                        left = 0;
+                    }
                     Err(err) => {
                         tracing::error!("Write time to system: {err}");
                         self.settings.write_to_system = false;
                     }
                 }
             }
+            self.clock.set(left);
             return Ok(());
         }
         Err(last)
@@ -501,7 +503,6 @@ mod tests {
             "{}",
             parsed.offset_nanos
         );
-        assert_eq!(parsed.server_time, server_clock);
     }
 
     #[tokio::test]
@@ -545,9 +546,9 @@ mod tests {
             write,
             stop.clone(),
         );
-        assert!(settled(&clock, |nanos| near(nanos, -HOUR)).await);
+        assert!(settled(&clock, |_| lock(&written).len() > 1).await);
+        assert_eq!(clock.nanos(), 0, "the correction was applied twice");
         let written = lock(&written).clone();
-        assert!(!written.is_empty());
         let behind = SystemTime::now().duration_since(written[0]).unwrap();
         assert!(behind > Duration::from_secs(3_500), "{behind:?}");
         stop.cancel();

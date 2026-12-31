@@ -2395,6 +2395,29 @@ async fn a_request_under_way_when_its_engine_is_replaced_is_answered_in_full() {
 }
 
 #[tokio::test]
+async fn a_replaced_engine_s_sessions_count_towards_the_limit() {
+    let (service, entered, release) = held_origin();
+    let server = start_service(&["http/1.1"], service).await;
+    let rig = rig_for(&server, None);
+    let limited = |rewrite| {
+        let mut section = section(rewrite);
+        section["limits"] = json!({"max-sessions": 1});
+        section
+    };
+    rig.config(limited("a")).await;
+    let mut client = rig.client().await;
+    let pending = tokio::spawn(async move { client.get("/slow").await });
+    entered.notified().await;
+
+    rig.config(limited("b")).await;
+    let core = rig.mitm.engine().unwrap().core.clone();
+    assert!(core.enter_session("second.test").is_err());
+    release.notify_one();
+    assert_eq!(pending.await.unwrap().text(), "done");
+    assert!(eventually(|| core.enter_session("second.test").is_ok()).await);
+}
+
+#[tokio::test]
 async fn an_h2_client_of_a_replaced_engine_gets_goaway_and_its_open_stream_finishes() {
     use http_body_util::BodyExt;
 

@@ -32,6 +32,11 @@ pub(crate) trait Encoder: Send + 'static {
     fn headroom(&self) -> usize;
     fn encode(&self, pkt: &mut PacketBuf, dst: &Address) -> io::Result<()>;
 
+    /// See `PacketSession::has_one_destination`.
+    fn has_one_destination(&self) -> bool {
+        false
+    }
+
     /// The part of `headroom` a datagram to `dst` needs, without padding, for which `encode`
     /// finds room itself.
     fn headroom_to(&self, _dst: &Address) -> usize {

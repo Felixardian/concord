@@ -313,7 +313,10 @@ impl<'p> Run<'p> {
                 self.eval_op_sub(prog, op, frame.pos, &mut ev)
             };
             match outcome {
-                Outcome::Yield(step) => break step,
+                Outcome::Yield(step) => {
+                    self.replay = ev.counted;
+                    break step;
+                }
                 Outcome::Next => {
                     if ev.trial {
                         self.leave_undecided(prog, op, &ev, track);
@@ -558,12 +561,7 @@ impl<'p> Run<'p> {
         if track.all_disabled(start, run.end) {
             return Outcome::Next;
         }
-        let ip = if run.src {
-            Ok(ev.src_ip())
-        } else {
-            ev.dst_ip(run.resolves)
-        };
-        match ip {
+        match ev.ip(run.src, run.resolves) {
             Err(why) => Outcome::Yield(self.yielded(why)),
             Ok(None) => {
                 track.record_run(start, run.end, None);
@@ -588,12 +586,9 @@ impl<'p> Run<'p> {
         )
     }
 
-    fn yielded(&mut self, why: Yield) -> Step<'p> {
+    fn yielded(&self, why: Yield) -> Step<'p> {
         match why {
-            Yield::Ip(counted) => {
-                self.replay = counted;
-                Step::NeedIp
-            }
+            Yield::Ip => Step::NeedIp,
             Yield::Process => Step::NeedProcess,
             Yield::Script(id) => Step::NeedScript {
                 id,

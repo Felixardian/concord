@@ -1,5 +1,8 @@
+use std::sync::Arc;
+
 use super::*;
 use crate::rules::parse_url_rewrite;
+use crate::script::Script;
 
 const PATTERNS: [&str; 17] = [
     r"^http:\/\/launch\.cloud\.a\.test\/Article\/LaunchLogo",
@@ -337,52 +340,40 @@ fn unicode_case_folding_and_regex_set_match_linear_oracle() {
     }
 }
 
-#[test]
-fn non_http_scripts_are_excluded_from_http_indexes_and_hooks_take_first() {
+fn scripts(lines: &[&str]) -> Vec<Arc<Script>> {
     use crate::script::testkit::{host_with, sync_program};
-    use crate::script::{CheckedScript, Script, ScriptKind, ScriptResult};
+    use crate::script::{CheckedScript, ScriptResult};
     let dir = tempfile::tempdir().unwrap();
     let host = host_with(
         dir.path(),
         vec![("a", sync_program(|_| Ok(ScriptResult::default())))],
     );
     let resources = crate::rules::ResourceDir::from_dir(dir.path());
-    let make = |line: &str| -> std::sync::Arc<Script> {
+    let compile = |line: &&str| {
         let def = concord_config::mitm::parse_script(line).unwrap();
         let prepared =
             crate::rules::PreparedResources::read_whole(&resources, "script-path", &def.path);
-        std::sync::Arc::new(
-            CheckedScript::new(&def, &Default::default())
-                .unwrap()
-                .compile(
-                    &host,
-                    &mut Vec::new(),
-                    0,
-                    &prepared,
-                    &mut Default::default(),
-                )
-                .unwrap(),
-        )
+        let checked = CheckedScript::new(&def, &Default::default()).unwrap();
+        let (mut fresh, mut read) = (Vec::new(), Default::default());
+        let script = checked.compile(&host, &mut fresh, 0, &prepared, &mut read);
+        Arc::new(script.unwrap())
     };
-    let mut rules = Rules::default();
-    rules.scripts.push(make(
-        r#"c1 = type=cron,cronexp="0 8 * * *",script-path=a.js"#,
-    ));
-    rules.scripts.push(make(
-        r"e1 = type=event,event-name=network-changed,script-path=a.js",
-    ));
-    rules
-        .scripts
-        .push(make(r"dup = type=rule,script-path=a.js,argument=first"));
-    rules
-        .scripts
-        .push(make(r"dup = type=rule,script-path=a.js,argument=second"));
-    rules
-        .scripts
-        .push(make(r"g1 = type=generic,script-path=a.js"));
-    rules.scripts.push(make(
-        r"e2 = type=event,event-name=network-changed,script-path=a.js",
-    ));
+    lines.iter().map(compile).collect()
+}
+
+#[test]
+fn non_http_scripts_are_excluded_from_http_indexes_and_hooks_take_first() {
+    let rules = Rules {
+        scripts: scripts(&[
+            r#"c1 = type=cron,cronexp="0 8 * * *",script-path=a.js"#,
+            r"e1 = type=event,event-name=network-changed,script-path=a.js",
+            r"dup = type=rule,script-path=a.js,argument=first",
+            r"dup = type=rule,script-path=a.js,argument=second",
+            r"g1 = type=generic,script-path=a.js",
+            r"e2 = type=event,event-name=network-changed,script-path=a.js",
+        ]),
+        ..Rules::default()
+    };
     rules.index();
 
     let scan = rules.scan_request("https://example.com/anything");
@@ -397,6 +388,26 @@ fn non_http_scripts_are_excluded_from_http_indexes_and_hooks_take_first() {
     );
     assert_eq!(rules.event_scripts("network-changed"), &[1, 5]);
     assert!(rules.event_scripts("engine-started").is_empty());
+}
+
+#[test]
+fn a_response_plan_counts_every_script_that_may_run() {
+    let reads_body = |lines: &[&str]| {
+        let lines: Vec<String> = lines
+            .iter()
+            .map(|line| format!(r"s = type=http-response,pattern=^https://a\.test/,{line}"))
+            .collect();
+        let lines: Vec<&str> = lines.iter().map(String::as_str).collect();
+        let rules = Rules {
+            scripts: scripts(&lines),
+            ..Rules::default()
+        };
+        rules.response_plan_rewrites_body(&rules.prepare_response("https://a.test/x"))
+    };
+    let may_run = "response-head=X-Mode,script-path=a.js";
+    let reads = "requires-body=1,script-path=a.js";
+    assert!(reads_body(&[may_run, reads]));
+    assert!(!reads_body(&[may_run, "script-path=a.js", reads]));
 }
 
 #[test]

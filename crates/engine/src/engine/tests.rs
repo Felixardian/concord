@@ -2587,7 +2587,8 @@ async fn a_selection_change_of_a_config_taken_over_is_not_reported_after_the_one
     let report = |outbounds: &Arc<concord_group::Outbounds>| {
         let store = Arc::new(SelectionStore::new());
         store.set("G", "REJECT");
-        store.revoke(&Arc::from("G"));
+        let pick = store.get("G").unwrap();
+        assert!(store.revoke(&Arc::from("G"), &pick));
         let stop = CancellationToken::new();
         let task = tokio::spawn(super::proxies::report_selection_changes(
             store,

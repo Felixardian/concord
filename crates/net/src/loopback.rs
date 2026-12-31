@@ -18,8 +18,11 @@ use tokio::net::{TcpStream, UdpSocket};
 pub struct LoopbackGuard {
     enabled: bool,
     tcp: DashMap<SocketAddr, Vec<Option<SocketAddr>>>,
-    udp_ports: DashSet<u16>,
+    udp_ports: DashSet<UdpPort>,
 }
+
+/// Whether the socket is IPv6, and its port. Each family hands out its own ports.
+type UdpPort = (bool, u16);
 
 impl LoopbackGuard {
     pub fn new(enabled: bool) -> Arc<Self> {
@@ -59,7 +62,7 @@ impl LoopbackGuard {
     ) -> io::Result<()> {
         let ip = unmap(src.ip());
         let local = ip.is_loopback() || ip.is_unspecified() || is_local_ip(ip);
-        if self.enabled && local && self.udp_ports.contains(&src.port()) {
+        if self.enabled && local && self.udp_ports.contains(&(ip.is_ipv6(), src.port())) {
             return Err(CoreError::Loopback(src.to_string()).into());
         }
         Ok(())
@@ -93,7 +96,7 @@ impl LoopbackGuard {
         let port = socket
             .local_addr()
             .ok()
-            .map(|addr| addr.port())
+            .map(|addr| (unmap(addr.ip()).is_ipv6(), addr.port()))
             .filter(|_| self.enabled);
         if let Some(port) = port {
             self.udp_ports.insert(port);
@@ -255,7 +258,7 @@ impl AsyncWrite for TrackedWrite {
 
 /// Keeps a DIRECT UDP socket's port in the table for as long as it is held.
 pub struct UdpTicket {
-    registered: Option<(Arc<LoopbackGuard>, u16)>,
+    registered: Option<(Arc<LoopbackGuard>, UdpPort)>,
 }
 
 impl Drop for UdpTicket {
@@ -268,11 +271,13 @@ impl Drop for UdpTicket {
 
 #[cfg(test)]
 mod tests {
-    use concord_common::CoreError;
+    use std::net::{Ipv4Addr, Ipv6Addr};
+
+    use concord_common::{CoreError, SocketFactory};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     use super::*;
-    use crate::test_support::{loopback_pair, loopback_udp};
+    use crate::test_support::{FakePlatform, loopback_pair, loopback_udp};
 
     #[tokio::test]
     async fn a_flow_from_a_tracked_socket_that_arrived_at_its_peer_is_refused_until_it_is_dropped()
@@ -426,6 +431,35 @@ mod tests {
         drop(read);
         assert!(guard.check_flow(local, Some(peer)).is_ok());
         assert!(guard.tcp.is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_udp_port_is_held_for_its_own_address_family() {
+        let guard = LoopbackGuard::new(true);
+        let sockets = crate::Sockets::new(Arc::new(FakePlatform::default()));
+        let bind = |addr: SocketAddr| sockets.bind_udp_at(addr, &Default::default());
+        let (v4, v6) = (0..32)
+            .find_map(|_| {
+                let v4 = bind("127.0.0.1:0".parse().unwrap()).unwrap();
+                let port = v4.local_addr().unwrap().port();
+                let v6 = bind(SocketAddr::from((Ipv6Addr::LOCALHOST, port))).ok()?;
+                Some((v4, v6))
+            })
+            .expect("no port was free in both families");
+        let refused = |socket: &UdpSocket| {
+            let source = socket.local_addr().unwrap();
+            guard.check_udp_source(source, |_| false).is_err()
+        };
+
+        let held = guard.track_udp(&v4);
+        assert!(refused(&v4) && !refused(&v6));
+        let port = v4.local_addr().unwrap().port();
+        let mapped = SocketAddr::from((Ipv4Addr::LOCALHOST.to_ipv6_mapped(), port));
+        assert!(guard.check_udp_source(mapped, |_| false).is_err());
+        drop(guard.track_udp(&v6));
+        assert!(refused(&v4) && !refused(&v6));
+        drop(held);
+        assert!(!refused(&v4));
     }
 
     #[tokio::test]

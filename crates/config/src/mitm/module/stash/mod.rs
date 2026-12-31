@@ -484,21 +484,21 @@ fn read_dns(
                 out.fake_ip_filter = Some(edit(items));
                 Ok(())
             }
-            ("nameserver-policy", Value::Object(policy)) => {
-                policy.iter().try_for_each(|(domain, value)| {
+            ("nameserver-policy", Value::Object(policy)) => policy
+                .iter()
+                .map(|(domain, value)| {
                     let listed = match value {
                         Value::Array(items) => items.iter().map(text_of).collect(),
                         other => vec![text_of(other)],
                     };
-                    let values = servers(&listed)?;
-                    out.policy.push(DomainEntry {
+                    Ok(DomainEntry {
                         domain: domain.clone(),
-                        values,
+                        values: servers(&listed)?,
                         line,
-                    });
-                    Ok(())
+                    })
                 })
-            }
+                .collect::<Result<_, _>>()
+                .map(|entries| out.policy = entries),
             _ => {
                 reader.ignore(line, IgnoreReason::Setting, Some(format!("dns.{key}")));
                 continue;

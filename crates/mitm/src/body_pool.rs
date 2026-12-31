@@ -45,7 +45,8 @@ impl State {
 }
 
 /// Cross-reload dynamic FIFO budget shared across all [`crate::engine::MitmEngine`]
-/// generations: bytes of bodies, and what [`crate::limits::ScriptPool`] counts.
+/// generations: bytes of bodies, decrypted connections, and what [`crate::limits::ScriptPool`]
+/// counts.
 pub(crate) struct BodyPool {
     state: Mutex<State>,
 }

@@ -232,6 +232,12 @@ impl Owner {
             self.state
                 .pick(Stamp::now(), traffic, &candidates, pin.as_deref(), touch);
         if touch {
+            if actions.revoke_pin
+                && let Some(pin) = &pin
+                && group.shared().selections.revoke(group.name(), pin)
+            {
+                group.shared().route.moved();
+            }
             run(group, actions);
         }
         index
@@ -322,9 +328,6 @@ pub(crate) fn run(group: &Arc<Group>, actions: Actions) {
         return;
     };
     let shared = group.shared();
-    if actions.revoke_pin && shared.selections.revoke(group.name()) {
-        shared.route.moved();
-    }
     if actions.refresh {
         shared.request_refresh();
     }

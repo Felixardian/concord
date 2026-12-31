@@ -22,9 +22,8 @@ use crate::text::equal_fold;
 /// Why evaluation stopped before an answer.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Yield {
-    /// The destination IP is needed. The count is how many address-dependent
-    /// checks ran, unanswered, before this one in the same rule.
-    Ip(u32),
+    /// The destination IP is needed.
+    Ip,
     Process,
     /// The verdict of the rule script the program numbers so.
     Script(u32),
@@ -158,7 +157,8 @@ pub(crate) struct Ev<'a> {
     swapped: bool,
     quiet: bool,
     budget: u32,
-    counted: u32,
+    /// How many address-dependent checks of this rule went unanswered so far.
+    pub(crate) counted: u32,
     /// The last `false` came from a geo database still loading, an HTTP request not read or
     /// what a trial has no connection to ask, so `NOT` keeps it from matching.
     pub(crate) unknown: bool,
@@ -235,12 +235,12 @@ impl<'a> Ev<'a> {
         self.state.ip.is_none() && !self.state.ip_resolved && self.state.host.is_some()
     }
 
-    /// The destination address as this check sees it. `resolves` marks a check
-    /// that, in mihomo, calls the resolver first: it yields when the address is
-    /// still unknown. Checks answered before the yield keep seeing "unknown" when
-    /// the rule is evaluated again, as mihomo does not revisit them.
-    pub(crate) fn dst_ip(&mut self, resolves: bool) -> Result<Option<IpAddr>, Yield> {
-        if self.swapped {
+    /// The address on one side as this check sees it. `resolves` marks a check
+    /// that, in mihomo, calls the resolver first: it yields when the flow's
+    /// destination is still unknown. Checks answered before the yield keep seeing
+    /// "unknown" when the rule is evaluated again, as mihomo does not revisit them.
+    pub(crate) fn ip(&mut self, src: bool, resolves: bool) -> Result<Option<IpAddr>, Yield> {
+        if src != self.swapped {
             return Ok(self.source().map(|src| src.ip()));
         }
         if self.budget > 0 {
@@ -250,28 +250,12 @@ impl<'a> Ev<'a> {
         }
         if self.dst_unknown() {
             if resolves && !self.quiet {
-                return Err(Yield::Ip(self.counted));
+                return Err(Yield::Ip);
             }
             self.counted += 1;
             return Ok(None);
         }
         Ok(self.state.ip)
-    }
-
-    pub(crate) fn src_ip(&mut self) -> Option<IpAddr> {
-        if self.swapped {
-            self.state.ip
-        } else {
-            self.source().map(|src| src.ip())
-        }
-    }
-
-    fn view_ip(&mut self, src: bool, resolves: bool) -> Result<Option<IpAddr>, Yield> {
-        if src {
-            Ok(self.src_ip())
-        } else {
-            self.dst_ip(resolves)
-        }
     }
 
     fn port(&mut self, kind: PortKind) -> Option<u16> {
@@ -306,7 +290,7 @@ impl<'a> Ev<'a> {
             return Ok(false);
         }
         if resolves {
-            self.dst_ip(true)?;
+            self.ip(false, true)?;
         }
         let verdict = self.state.scripts.iter().find(|(asked, _)| *asked == id);
         verdict
@@ -362,7 +346,7 @@ impl<'a> Ev<'a> {
                 src,
                 resolves,
             } => {
-                let Some(ip) = self.view_ip(*src, *resolves)? else {
+                let Some(ip) = self.ip(*src, *resolves)? else {
                     return Ok(false);
                 };
                 let geo = self.geo;
@@ -373,7 +357,7 @@ impl<'a> Ev<'a> {
                 self.unknown = true;
                 false
             }
-            Node::Asn { asn, src, resolves } => match self.view_ip(*src, *resolves)? {
+            Node::Asn { asn, src, resolves } => match self.ip(*src, *resolves)? {
                 Some(ip) => {
                     let geo = self.geo;
                     let seen = self.observed.asn_mut(*src != self.swapped);
@@ -387,15 +371,15 @@ impl<'a> Ev<'a> {
                 }
                 None => false,
             },
-            Node::Cidr { net, src, resolves } => self
-                .view_ip(*src, *resolves)?
-                .is_some_and(|ip| net.contains(ip)),
+            Node::Cidr { net, src, resolves } => {
+                self.ip(*src, *resolves)?.is_some_and(|ip| net.contains(ip))
+            }
             Node::IpSuffix {
                 ip: rule,
                 bits,
                 src,
                 resolves,
-            } => match self.view_ip(*src, *resolves)? {
+            } => match self.ip(*src, *resolves)? {
                 Some(ip) => ip_suffix_match(*rule, *bits, ip),
                 None => false,
             },

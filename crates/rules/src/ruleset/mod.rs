@@ -295,7 +295,7 @@ impl RuleSet {
         match &self.body {
             Body::Domain(set) => Ok(set.as_ref().is_some_and(|set| set.has(ev.host))),
             Body::Ip(set) => {
-                let ip = ev.dst_ip(true)?;
+                let ip = ev.ip(false, true)?;
                 Ok(ip.is_some_and(|ip| set.contains(ip)))
             }
             Body::Classical { prog, .. } => prog.any_match(ev),
@@ -303,7 +303,7 @@ impl RuleSet {
                 if domains.as_ref().is_some_and(|set| set.has(ev.host)) {
                     return Ok(true);
                 }
-                let ip = ev.dst_ip(true)?;
+                let ip = ev.ip(false, true)?;
                 Ok(ip.is_some_and(|ip| ips.contains(ip)))
             }
         }

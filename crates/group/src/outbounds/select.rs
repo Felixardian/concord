@@ -85,8 +85,8 @@ impl Outbounds {
     /// Stores the pick, as mihomo's `Set` does before it tests a fallback
     /// member (`fallback.go:139-145`); `settle_selection` tells whether routing
     /// moved once `probe_selection` has run. A fallback member believed dead is
-    /// marked under test before it is stored, so routing in between cannot drop
-    /// the pick before the test decides.
+    /// stored as under test, so routing in between cannot drop the pick before
+    /// its test decides.
     pub fn publish_selection(&self, prepared: Prepared) -> Staged {
         let Prepared { target, proxy } = prepared;
         let group = target.name();
@@ -103,9 +103,10 @@ impl Outbounds {
                     .find(&proxy)
                     .is_some_and(|node| !node.health().alive_for(target.url()))
             {
-                probing = Some(store.probing(group));
+                probing = Some(store.set_probing(group, &proxy));
+            } else {
+                store.set(group, &proxy);
             }
-            store.set(group, &proxy);
         }
         // A pin moves when a smart group next changes by itself. Woken here, the background refresher still
         // looks again when the caller drops the request before `settle_selection`.

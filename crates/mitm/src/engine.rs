@@ -3,7 +3,7 @@ use std::collections::HashMap;
 use std::fmt::Display;
 use std::io;
 use std::net::IpAddr;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
@@ -20,7 +20,7 @@ use tokio::time::{Instant, timeout, timeout_at};
 use tokio_rustls::TlsAcceptor;
 use tokio_util::sync::CancellationToken;
 
-use crate::body_pool::BodyPool;
+use crate::body_pool::{BodyPermit, BodyPool};
 use crate::ca::Authority;
 use crate::capture::CaptureStore;
 use crate::clienthello::{
@@ -78,6 +78,8 @@ pub(crate) struct Shared {
     pub room: Arc<Room>,
     /// Cross-reload dynamic byte budget shared across winding-down and active engines.
     pub bodies: Arc<BodyPool>,
+    /// The connections being decrypted, those of engines winding down included.
+    pub sessions: Arc<BodyPool>,
 }
 
 impl Shared {
@@ -94,6 +96,10 @@ impl Shared {
         self.jq.slots.set_limit(limits.script_concurrency);
         self.bodies
             .set_limit(usize::try_from(limits.body_buffer).unwrap_or(1));
+        self.sessions.set_limit(match limits.max_sessions {
+            0 => usize::MAX,
+            most => most,
+        });
     }
 }
 
@@ -125,23 +131,12 @@ pub(crate) struct Core {
     /// Cancelled once another section's engine takes over or MITM is turned off: each
     /// session finishes the requests it is serving and takes no new one.
     pub replaced: CancellationToken,
-    sessions: AtomicUsize,
     quic: Mutex<QuicCache>,
     trust: Arc<TrustStore>,
     client_h2: OnceLock<Result<Arc<ClientConfig>, Arc<TlsError>>>,
     client_h1: OnceLock<Result<Arc<ClientConfig>, Arc<TlsError>>>,
     unverified_h2: OnceLock<Result<Arc<ClientConfig>, Arc<TlsError>>>,
     unverified_h1: OnceLock<Result<Arc<ClientConfig>, Arc<TlsError>>>,
-}
-
-pub(crate) struct SessionSlot {
-    core: Arc<Core>,
-}
-
-impl Drop for SessionSlot {
-    fn drop(&mut self) {
-        self.core.sessions.fetch_sub(1, Ordering::Relaxed);
-    }
 }
 
 pub(crate) fn host_of(flow: &InterceptFlow) -> String {
@@ -392,15 +387,14 @@ impl Core {
 
     #[cfg(test)]
     pub(crate) fn open_sessions(&self) -> usize {
-        self.sessions.load(Ordering::Relaxed)
+        self.shared.sessions.used()
     }
 
-    /// Tells why a connection opened besides `open` others is left to the tunnel, if it is.
-    fn check_room(&self, open: usize, host: &str) -> Result<(), Undecrypted> {
-        let limit = self.config.limits.max_sessions;
+    /// Tells why a connection is left to the tunnel, if it is.
+    fn check_room(&self, is_full: bool, host: &str) -> Result<(), Undecrypted> {
         let why = if self.shared.room.check() {
             Undecrypted::Pressure
-        } else if limit > 0 && open >= limit {
+        } else if is_full {
             Undecrypted::Sessions
         } else {
             return Ok(());
@@ -408,10 +402,10 @@ impl Core {
         Err(self.tell(why, host, None))
     }
 
-    pub fn enter_session(self: &Arc<Self>, host: &str) -> Result<SessionSlot, Undecrypted> {
-        let open = self.sessions.fetch_add(1, Ordering::Relaxed);
-        let slot = SessionSlot { core: self.clone() };
-        self.check_room(open, host).map(|()| slot)
+    pub fn enter_session(&self, host: &str) -> Result<BodyPermit, Undecrypted> {
+        let slot = self.shared.sessions.try_acquire(1);
+        self.check_room(slot.is_none(), host)?;
+        slot.ok_or(Undecrypted::Sessions)
     }
 
     pub(crate) fn check_script_pressure(&self, kind: ScriptKind) -> Result<(), Shortage> {
@@ -502,7 +496,6 @@ impl MitmEngine {
             trust,
             tasks,
             replaced: CancellationToken::new(),
-            sessions: AtomicUsize::new(0),
             quic: Mutex::default(),
             client_h2: OnceLock::new(),
             client_h1: OnceLock::new(),
@@ -559,8 +552,8 @@ impl MitmEngine {
             let why = core.tell(Undecrypted::Protocol, &server_name, None);
             return declined(peeker, Some(why));
         }
-        let open = core.sessions.load(Ordering::Relaxed);
-        if let Err(why) = core.check_room(open, &server_name) {
+        let (open, most) = core.shared.sessions.usage();
+        if let Err(why) = core.check_room(open >= most, &server_name) {
             return declined(peeker, Some(why));
         }
         let session = Session::new(

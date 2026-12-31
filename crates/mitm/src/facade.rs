@@ -304,6 +304,7 @@ impl Mitm {
             bodies: crate::body_pool::BodyPool::new(
                 usize::try_from(defaults.body_buffer).unwrap_or(1),
             ),
+            sessions: crate::body_pool::BodyPool::new(usize::MAX),
         });
         Mitm {
             #[cfg(feature = "script")]

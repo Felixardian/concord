@@ -514,16 +514,16 @@ impl Group {
             }
             Policy::Fallback => {
                 let url = &self.parts.url;
-                if let Some(pin) = self.parts.shared.selections.get(&self.parts.name)
-                    && let Some(node) = members.find(&pin)
+                if let Some(pin) = self.parts.shared.selections.held(&self.parts.name)
+                    && let Some(node) = members.find(&pin.proxy)
                 {
                     if node.health().alive_for(url) {
                         return Pick::Node(node.clone());
                     }
                     let selections = &self.parts.shared.selections;
                     if touch != Touch::Peek
-                        && !selections.is_probing(&self.parts.name)
-                        && selections.revoke(&self.parts.name)
+                        && !pin.probing
+                        && selections.revoke(&self.parts.name, &pin.proxy)
                     {
                         self.parts.shared.route.moved();
                     }

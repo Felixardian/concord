@@ -540,12 +540,14 @@ impl Rules {
     }
 
     pub(crate) fn response_plan_rewrites_body(&self, plan: &ResponsePlan) -> bool {
+        let scripts = plan.scripts.iter();
+        // Which of them runs is known only from the response's head, but none after one
+        // without conditions does.
         !plan.bodies.is_empty()
-            || plan.scripts.first().is_some_and(|&idx| {
-                self.scripts
-                    .get(idx as usize)
-                    .is_some_and(|script| script.requires_body)
-            })
+            || scripts
+                .filter_map(|&idx| self.scripts.get(idx as usize))
+                .find(|script| script.requires_body || script.conditions.is_empty())
+                .is_some_and(|script| script.requires_body)
     }
 
     pub(crate) fn response_rules_from(
