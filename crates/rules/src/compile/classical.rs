@@ -9,6 +9,7 @@ use crate::ruleset::GeoFault;
 pub(crate) struct Classical {
     pub(crate) prog: Prog,
     pub(crate) http: bool,
+    pub(crate) network: bool,
     pub(crate) count: usize,
     pub(crate) warnings: Vec<String>,
     pub(crate) geo_faults: Vec<GeoFault>,
@@ -54,6 +55,7 @@ pub(crate) fn compile_classical(
     Classical {
         prog,
         http: cx.http,
+        network: cx.network,
         count,
         warnings,
         geo_faults,

@@ -47,6 +47,7 @@ enum Body {
         prog: Prog,
         heap_bytes: usize,
         http: bool,
+        network: bool,
         looked_outside: bool,
     },
     /// Bare domains and bare IP ranges in one list; it counts as classical.
@@ -128,6 +129,7 @@ impl RuleSet {
                 prog: Prog::default(),
                 heap_bytes: 0,
                 http: false,
+                network: false,
                 looked_outside: false,
             },
         };
@@ -193,6 +195,10 @@ impl RuleSet {
         matches!(self.body, Body::Classical { http: true, .. })
     }
 
+    pub(crate) fn reads_network(&self) -> bool {
+        matches!(self.body, Body::Classical { network: true, .. })
+    }
+
     pub fn from_entries(
         behavior: Behavior,
         entries: impl IntoIterator<Item = impl AsRef<str>>,
@@ -234,6 +240,7 @@ impl RuleSet {
                     heap_bytes: built.prog.heap_bytes(),
                     prog: built.prog,
                     http: built.http,
+                    network: built.network,
                     looked_outside: built.looked_outside,
                 }
             }

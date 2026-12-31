@@ -346,6 +346,7 @@ mod tests {
             home: PathBuf::from("home"),
             watchdog: Default::default(),
             network: None,
+        }));
         assert_eq!(parse_args(&["-c", "a.yaml", "-d", "home"]), Ok(expected));
         let expected = Command::Run(Box::new(Options {
             config: Some(PathBuf::from("a.yaml")),
@@ -357,8 +358,8 @@ mod tests {
                 memory_report_only: Some(true),
                 ..Default::default()
             },
-        });
             network: None,
+        }));
         assert_eq!(
             parse_args(&[
                 "--directory",
