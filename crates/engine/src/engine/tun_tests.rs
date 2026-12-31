@@ -223,6 +223,7 @@ fn inherited() -> InheritedTun {
         mtu: None,
         address: vec!["172.19.0.1/30".into()],
         dns: Vec::new(),
+        refuse_ipv6: false,
         congestion_controller: None,
     }
 }

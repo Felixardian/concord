@@ -73,6 +73,11 @@ while it is up, so the host sends the network's DNS servers with `network.update
 calls `network.closeIdle`, which closes the proxy connections nothing uses. Lines that cannot reach a session's
 `log.watch` go to unified logging.
 
+iOS sends what a tunnel does not take over the network below it, so a tunnel with IPv4 alone lets apps go around it over
+IPv6. A host that offers such a tunnel gives the system an IPv6 address and routes all the same and sets `refuseIpv6` in
+`tun.start`: the core then answers TCP with a reset and UDP with port unreachable at once, so that apps can go on over
+IPv4. An app that does not connect its UDP socket is not told of the answer and waits for its own timeout.
+
 MITM and scripts run in the extension under the limits of the iOS host profile (`docs/usage.md`, MITM In An iOS Packet
 Tunnel). Build the library with `cargo build --release --target aarch64-apple-ios -p concord-ios`. It allocates with
 jemalloc, set to give freed pages back at once: those the system allocator keeps for reuse leave the extension's

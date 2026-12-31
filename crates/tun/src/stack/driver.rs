@@ -62,7 +62,7 @@ fn tx_pool_slots(mtu: usize) -> usize {
 }
 
 fn stack_config(options: &StackOptions, mtu: usize, budget: QueueBudget) -> StackConfig {
-    StackConfig {
+    let mut config = StackConfig {
         tcp: TcpConfig {
             mtu,
             congestion: options.congestion,
@@ -72,7 +72,12 @@ fn stack_config(options: &StackOptions, mtu: usize, budget: QueueBudget) -> Stac
         max_connections: budget.tcp_flows,
         pool_limit: budget.pool_chunks,
         ..StackConfig::default()
+    };
+    if options.refuse_ipv6 {
+        // An app waits for a retransmission where it gets no answer, and a round reads no more.
+        config.reset_burst = RX_BATCH as u32;
     }
+    config
 }
 
 enum QueueRole {

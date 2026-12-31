@@ -44,6 +44,7 @@ impl Control {
                                 mtu: params.mtu,
                                 address: params.address,
                                 dns: params.dns,
+                                refuse_ipv6: params.refuse_ipv6,
                                 congestion_controller: params.congestion_controller,
                             },
                         )

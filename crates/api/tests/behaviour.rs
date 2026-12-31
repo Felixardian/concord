@@ -3298,6 +3298,7 @@ async fn a_service_with_a_capability_it_lacks_answers_unsupported() {
             mtu: None,
             address: vec![],
             dns: vec![],
+            refuse_ipv6: false,
             congestion_controller: None,
         })
         .await
@@ -3326,6 +3327,7 @@ async fn failed_fd_replacements_clear_the_old_tun_fault_in_events_and_new_snapsh
         mtu: None,
         address: vec![address.to_owned()],
         dns: vec![],
+        refuse_ipv6: false,
         congestion_controller: None,
     };
     let state = || rig.control.engine_state(EngineStateParams::default());
@@ -3377,6 +3379,7 @@ async fn an_inherited_tun_that_cannot_start_tells_the_host_why() {
             mtu: None,
             address: vec!["nonsense".to_string()],
             dns: vec![],
+            refuse_ipv6: false,
             congestion_controller: None,
         })
         .await

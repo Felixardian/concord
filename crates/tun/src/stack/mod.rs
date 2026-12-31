@@ -129,6 +129,8 @@ pub struct StackOptions {
     pub broadcast: Option<IpAddr>,
     pub udp_timeout: Duration,
     pub disable_icmp_forwarding: bool,
+    /// Answers IPv6 as sing-tun answers what it rejects (`flow_reject.go:10-23`).
+    pub refuse_ipv6: bool,
     pub congestion: Congestion,
     pub dns: Option<Arc<DnsConfig>>,
     pub stats: Arc<StackStats>,
@@ -144,6 +146,7 @@ impl StackOptions {
             broadcast: None,
             udp_timeout: crate::options::UDP_TIMEOUT,
             disable_icmp_forwarding: false,
+            refuse_ipv6: false,
             congestion: Congestion::Cubic,
             dns: None,
             stats: Arc::default(),

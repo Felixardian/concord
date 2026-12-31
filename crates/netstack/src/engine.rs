@@ -74,6 +74,8 @@ pub struct StackConfig {
     pub tcp: TcpConfig,
     pub max_connections: usize,
     pub pool_limit: usize,
+    /// The most resets of no connection, and refusals of a host's own, between two polls.
+    pub reset_burst: u32,
     /// For packets a remote peer built. A TUN's come from the local kernel.
     pub verify_tcp_checksum: bool,
 }
@@ -84,6 +86,7 @@ impl Default for StackConfig {
             tcp: TcpConfig::default(),
             max_connections: MAX_CONNECTIONS,
             pool_limit: POOL_LIMIT,
+            reset_burst: RESET_BURST,
             verify_tcp_checksum: false,
         }
     }
@@ -163,7 +166,7 @@ impl TcpStack {
             live: 0,
             evict_cursor: 0,
             batch_now: None,
-            resets_left: RESET_BURST,
+            resets_left: config.reset_burst,
             flow_owner: None,
         }
     }
@@ -504,7 +507,7 @@ impl TcpStack {
     /// Runs application notifications and due timers and sends what is pending. Returns
     /// when to call again at the latest, in the stack's clock.
     pub fn poll(&mut self, egress: &mut dyn Egress) -> Option<u64> {
-        self.resets_left = RESET_BURST;
+        self.resets_left = self.config.reset_burst;
         let now = self.now();
         self.run_dirty(now, egress);
         self.run_timers(now, egress);

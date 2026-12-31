@@ -121,6 +121,8 @@
 - `mitm.fetchModule` takes the `url` of one file, and asks for a file only if it changed.
 - Hosts can give `selectionSeq` and `label` in `config.apply`, so that a node picked while a config is on its way is
   kept.
+- `tun.start` takes `refuseIpv6`, for a host whose system lets apps go around a tunnel over IPv6. IPv6 that reaches the
+  inherited device is refused at once, so that apps can go on over IPv4. It is off unless the host sets it.
 
 ### Fixes
 

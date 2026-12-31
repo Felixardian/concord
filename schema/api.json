@@ -5457,6 +5457,11 @@
           },
           "default": []
         },
+        "refuseIpv6": {
+          "type": "boolean",
+          "description": "An inherited device takes IPv6 only for it to be refused at once, so that no app goes\naround the device over it. The core's own IPv6 connections are not affected.",
+          "default": false
+        },
         "congestionController": {
           "type": [
             "string",

@@ -407,6 +407,10 @@ dto! {
         pub address: Vec<String>,
         #[serde(default)]
         pub dns: Vec<String>,
+        /// An inherited device takes IPv6 only for it to be refused at once, so that no app goes
+        /// around the device over it. The core's own IPv6 connections are not affected.
+        #[serde(default)]
+        pub refuse_ipv6: bool,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pub congestion_controller: Option<String>,
     }

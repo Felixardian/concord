@@ -1106,3 +1106,91 @@ async fn a_packet_too_big_from_the_host_resends_at_the_path_size() {
     drop(stream);
     h.shutdown().await;
 }
+
+#[tokio::test]
+async fn refused_ipv6_is_answered_at_once_and_reaches_nothing() {
+    let mut h = start(StackOptions {
+        refuse_ipv6: true,
+        ..with_dns()
+    });
+    let answer = async |net: &FakeNet| {
+        let taken = timeout(Duration::from_secs(2), net.take_vec()).await;
+        taken.expect("no answer from the stack")
+    };
+    for port in [443, 53] {
+        let mut six = TcpPeer::new("[fd00::2]:4000", &format!("[2001:db8::1]:{port}"));
+        h.net.inject(&six.syn());
+        let reset = six.parse(&answer(&h.net).await).unwrap();
+        assert!(reset.rst && !reset.syn);
+        assert_eq!(reset.ack, Some(six.seq));
+
+        let datagram = udp_packet(six.client, six.server, b"hello");
+        h.net.inject(&datagram);
+        let raw = answer(&h.net).await;
+        let (from, to, l4) = split_ip(&raw).unwrap();
+        assert_eq!((from, to), (six.server.ip(), six.client.ip()));
+        assert_eq!(&l4[..2], [1, 4], "port unreachable");
+        assert_eq!(&l4[8..], datagram);
+    }
+
+    // No multicast is answered, so what comes next is IPv4's.
+    let client = "[fd00::2]:4001".parse().unwrap();
+    let group = "[ff02::fb]:5353".parse().unwrap();
+    h.net.inject(&udp_packet(client, group, b"hello"));
+    let mut four = TcpPeer::new("10.0.0.2:4000", "1.1.1.1:443");
+    h.net.inject(&four.syn());
+    assert!(four.parse(&answer(&h.net).await).unwrap().syn);
+    assert!(h.udp.try_recv().is_err());
+    assert!(h.tcp.try_recv().is_err());
+    h.shutdown().await;
+}
+
+#[tokio::test]
+async fn every_refusal_of_a_burst_is_answered() {
+    let h = start(StackOptions {
+        refuse_ipv6: true,
+        ..with_dns()
+    });
+    for port in 0..100 {
+        let mut peer = TcpPeer::new(&format!("[fd00::2]:{}", 4000 + port), "[2001:db8::1]:443");
+        let packet = match port % 2 {
+            0 => peer.syn(),
+            _ => udp_packet(peer.client, peer.server, b"hello"),
+        };
+        assert!(h.net.inject(&packet));
+    }
+    for answered in 0..100 {
+        let answer = timeout(Duration::from_secs(2), h.net.take_vec()).await;
+        assert!(answer.is_ok(), "{answered} of 100 were answered");
+    }
+    h.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_refusal_takes_no_place_in_a_full_table() {
+    let mut h = start(StackOptions {
+        refuse_ipv6: true,
+        limits: concord_tun::StackLimits {
+            tcp_flows: std::num::NonZeroUsize::new(1),
+            ..Default::default()
+        },
+        ..with_dns()
+    });
+    let mut four = TcpPeer::new("10.0.0.2:4000", "1.1.1.1:443");
+    h.net.inject(&four.syn());
+    let synack = next_seg(&h.net, &four).await;
+    assert!(synack.syn);
+    four.absorb(&synack);
+
+    let mut six = TcpPeer::new("[fd00::2]:4000", "[2001:db8::1]:443");
+    h.net.inject(&six.syn());
+    assert!(next_seg(&h.net, &six).await.rst);
+
+    h.net.inject(&four.ack());
+    let opened = timeout(Duration::from_secs(2), h.tcp.recv()).await;
+    assert_eq!(opened.unwrap().unwrap().0.src, four.client);
+
+    h.net.inject(&six.syn());
+    assert!(next_seg(&h.net, &six).await.rst);
+    h.shutdown().await;
+}

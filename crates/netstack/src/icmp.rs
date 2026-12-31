@@ -7,10 +7,12 @@ use crate::wire::{
 };
 
 const V4_UNREACHABLE: u8 = 3;
+const V4_PORT_UNREACHABLE: u8 = 3;
 const V4_FRAGMENTATION_NEEDED: u8 = 4;
 const V4_TIME_EXCEEDED: u8 = 11;
 const V4_PARAMETER_PROBLEM: u8 = 12;
 const V6_UNREACHABLE: u8 = 1;
+const V6_PORT_UNREACHABLE: u8 = 4;
 const V6_PACKET_TOO_BIG: u8 = 2;
 const V6_TIME_EXCEEDED: u8 = 3;
 const V6_PARAMETER_PROBLEM: u8 = 4;
@@ -135,6 +137,14 @@ fn v6_at(packet: &[u8], at: usize) -> Option<IpAddr> {
 /// Quotes `original` as connect-ip-go `67ccdb0cf771` does (`icmp.go:13-73`), from its
 /// destination back to its sender.
 pub fn build_packet_too_big(out: &mut [u8], original: &[u8], mtu: usize) -> Option<usize> {
+    build_error(out, original, Some(mtu))
+}
+
+pub fn build_port_unreachable(out: &mut [u8], original: &[u8]) -> Option<usize> {
+    build_error(out, original, None)
+}
+
+fn build_error(out: &mut [u8], original: &[u8], mtu: Option<usize>) -> Option<usize> {
     let (src, dst, quote) = match *original.first()? >> 4 {
         4 => {
             let ihl = usize::from(original.first()? & 0x0f) * 4;
@@ -163,12 +173,20 @@ pub fn build_packet_too_big(out: &mut [u8], original: &[u8], mtu: usize) -> Opti
     icmp.get_mut(ERROR_HEADER..)?.copy_from_slice(quote);
     let pseudo = if src.is_ipv4() {
         *icmp.first_mut()? = V4_UNREACHABLE;
-        *icmp.get_mut(1)? = V4_FRAGMENTATION_NEEDED;
-        put16(icmp, 6, u16::try_from(mtu).unwrap_or(u16::MAX))?;
+        *icmp.get_mut(1)? = V4_PORT_UNREACHABLE;
+        if let Some(mtu) = mtu {
+            *icmp.get_mut(1)? = V4_FRAGMENTATION_NEEDED;
+            put16(icmp, 6, u16::try_from(mtu).unwrap_or(u16::MAX))?;
+        }
         0
     } else {
-        *icmp.first_mut()? = V6_PACKET_TOO_BIG;
-        put32(icmp, 4, u32::try_from(mtu).unwrap_or(u32::MAX))?;
+        *icmp.first_mut()? = V6_UNREACHABLE;
+        *icmp.get_mut(1)? = V6_PORT_UNREACHABLE;
+        if let Some(mtu) = mtu {
+            *icmp.first_mut()? = V6_PACKET_TOO_BIG;
+            *icmp.get_mut(1)? = 0;
+            put32(icmp, 4, u32::try_from(mtu).unwrap_or(u32::MAX))?;
+        }
         pseudo_header(src, dst, PROTO_ICMPV6, len)
     };
     let sum = finish(sum_bytes(pseudo, icmp));

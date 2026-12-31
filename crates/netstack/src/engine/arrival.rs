@@ -72,11 +72,11 @@ impl<'a> TcpArrival<'_, 'a> {
             stack.send_reset(egress, local, remote, Reset::reply(&seg));
             return TcpInput::Reset;
         }
-        if stack.live >= stack.config.max_connections && !stack.evict_flow() {
-            return TcpInput::Refused;
-        }
         match admit(remote, local) {
             Admit::Accept(tag) => {
+                if stack.live >= stack.config.max_connections && !stack.evict_flow() {
+                    return TcpInput::Refused;
+                }
                 let iss = stack.iss(local, remote, now);
                 let tcb = Tcb::passive(local, remote, &seg, stack.config.tcp, iss, now);
                 if stack.insert(tcb, tag, true).is_some() {
@@ -118,7 +118,14 @@ impl TcpStack {
         })
     }
 
-    /// A reply draws on the budget `poll` refills each pass; a connection's ABORT does not.
+    /// Draws on the budget of refusals `poll` refills each pass.
+    pub fn may_refuse(&mut self) -> bool {
+        let left = self.resets_left.checked_sub(1);
+        self.resets_left = left.unwrap_or_default();
+        left.is_some()
+    }
+
+    /// A reply draws on the budget of refusals; a connection's ABORT does not.
     pub(super) fn send_reset(
         &mut self,
         egress: &mut dyn Egress,
@@ -126,11 +133,8 @@ impl TcpStack {
         remote: SocketAddr,
         reset: Reset,
     ) {
-        if matches!(reset, Reset::Reply { .. }) {
-            if self.resets_left == 0 {
-                return;
-            }
-            self.resets_left -= 1;
+        if matches!(reset, Reset::Reply { .. }) && !self.may_refuse() {
+            return;
         }
         send_rst(egress, local, remote, reset);
     }
