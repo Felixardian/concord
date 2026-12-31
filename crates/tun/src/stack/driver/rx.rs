@@ -6,7 +6,6 @@ use std::task::{Context, Poll};
 
 use concord_common::{UdpRound, under_memory_pressure};
 use concord_netstack::Gather;
-use concord_netstack::wire::DropReason;
 use concord_platform::SparseBuf;
 
 use super::{Driver, READ_RETRY_INITIAL, ROUND_READ_BYTES, RX_BATCH, RX_IDLE};
@@ -221,7 +220,7 @@ impl<D: Device> Driver<D> {
             round.next += 1;
             let packet = filled.get(start..start + len);
             let Some(packet) = packet.filter(|packet| !packet.is_empty()) else {
-                self.pool.stats.count_drop(DropReason::Malformed);
+                self.pool.stats.count_drop();
                 continue;
             };
             let start = round.base + start;

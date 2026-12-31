@@ -17,7 +17,7 @@ use concord_common::{
     Address, BoxStream, BoxWrite, DialCx, Initiator, Outbound, PacketBuf, Stream,
 };
 use concord_config::proxy::ProxyKind;
-use concord_config::{Capabilities, ProxyParse, parse_proxy};
+use concord_config::{Capabilities, parse_proxy};
 use concord_tls::TrustStore;
 use serde_json::{Value, json};
 use tokio::io::{AsyncReadExt, AsyncWriteExt, DuplexStream};
@@ -30,7 +30,7 @@ use super::reader::Reader;
 use super::stream::MieruStream;
 use super::underlay::{Dialed, Handle, Underlay, Wire};
 use crate::BuildCtx;
-use crate::build_outbound;
+use crate::build::build_usable;
 use crate::dgram::{Decoded, Decoder, Encoder};
 use crate::testing::HeldLookup;
 use crate::util::lock;
@@ -672,21 +672,20 @@ fn definition(extra: Value) -> Result<(), String> {
     }
     let map = base.as_object().unwrap();
     match parse_proxy(map, &Capabilities::full()) {
-        Ok(ProxyParse::Ok(def)) => {
+        Ok(def) => {
             assert!(matches!(def.kind, ProxyKind::Mieru(_)));
             let ctx = BuildCtx::new(
                 TrustStore::new(b"", Vec::new()),
                 crate::testing::test_tasks(),
             );
-            build_outbound(&def, &ctx).map(|_| ()).map_err(|err| {
-                if err.is_unsupported() {
+            build_usable(&def, &ctx).map(|_| ()).map_err(|err| {
+                if matches!(err, crate::BuildError::Unavailable(_)) {
                     format!("unsupported: {err}")
                 } else {
                     err.to_string()
                 }
             })
         }
-        Ok(_) => Err("quarantined".to_string()),
         Err(err) => Err(err.to_string()),
     }
 }
@@ -709,7 +708,7 @@ fn the_options_are_validated_like_mihomo() {
         (json!({"username": null}), "username"),
         (json!({"multiplexing": "MULTIPLEXING_HUGE"}), "multiplexing"),
         (json!({"handshake-mode": "HANDSHAKE_FAST"}), "handshake"),
-        (json!({"traffic-pattern": "%%%"}), "traffic pattern"),
+        (json!({"traffic-pattern": "%%%"}), "traffic-pattern"),
     ] {
         let err = definition(extra.clone()).unwrap_err();
         assert!(err.contains(needle), "{extra}: {err}");
@@ -742,8 +741,7 @@ async fn an_underlay_made_across_a_reset_is_not_kept() {
         "transport": "TCP", "username": USER, "password": PASSWORD,
         "handshake-mode": "HANDSHAKE_NO_WAIT",
     });
-    let Ok(ProxyParse::Ok(def)) = parse_proxy(proxy.as_object().unwrap(), &Capabilities::full())
-    else {
+    let Ok(def) = parse_proxy(proxy.as_object().unwrap(), &Capabilities::full()) else {
         panic!("does not parse");
     };
     let ProxyKind::Mieru(opts) = &def.kind else {

@@ -26,6 +26,7 @@ use crate::ctx::{BuildCtx, BuildError};
 use crate::lazy::{HeadFirst, Kick};
 use crate::node::Egress;
 use crate::quic::{LinkTransport, QuicLink, controller, node_crypto};
+use crate::tlsmap::check_identity;
 use crate::uot;
 
 pub(crate) const MAX_FRAME: usize = 1400;
@@ -73,15 +74,10 @@ impl Tuic {
         }
         send.write_all(&head).await.map_err(io_error)?;
         let mut answer = [0u8; 3];
-        let read = recv.read_exact(&mut answer);
-        let read = if self.request_timeout.is_zero() {
-            read.await
-        } else {
-            tokio::time::timeout(self.request_timeout, read)
-                .await
-                .map_err(|_| io::Error::from(io::ErrorKind::TimedOut))?
-        };
-        read.map_err(io_error)?;
+        tokio::time::timeout(self.request_timeout, recv.read_exact(&mut answer))
+            .await
+            .map_err(|_| io::Error::from(io::ErrorKind::TimedOut))?
+            .map_err(io_error)?;
         check_response(&answer)?;
         Ok(Box::new(QuicStream::new(
             send,
@@ -172,24 +168,20 @@ fn transport(
     .build()
 }
 
-fn parse_uuid(text: &str) -> Result<[u8; 16], BuildError> {
-    uuid::Uuid::parse_str(text)
-        .map(|uuid| *uuid.as_bytes())
-        .map_err(|_| BuildError::invalid("invalid tuic uuid"))
-}
-
 pub(crate) fn build(
     def: &ProxyDef,
     opts: &TuicOpts,
     ctx: &BuildCtx,
 ) -> Result<Arc<dyn Outbound>, BuildError> {
+    check_identity(&opts.tls, ctx)?;
     let version = if opts.token.is_empty() {
         Version::V5
     } else {
         Version::V4
     };
     let uuid = if version == Version::V5 {
-        parse_uuid(&opts.uuid)?
+        // mihomo sends one of all zeros for a uuid it cannot read.
+        uuid::Uuid::parse_str(&opts.uuid).map_or([0; 16], uuid::Uuid::into_bytes)
     } else {
         [0; 16]
     };
@@ -275,10 +267,7 @@ pub(crate) fn build(
         },
     });
     Ok(Arc::new(Tuic {
-        info: shared
-            .link
-            .egress
-            .info(def.kind.outbound_kind(), &opts.server, opts.port, true),
+        info: shared.link.egress.info(def, &opts.server, opts.port),
         shared,
         tcp: Pool::new(false, i64::from(client_max_open)),
         udp: Pool::new(true, i64::from(client_max_open)),
@@ -319,9 +308,7 @@ mod tests {
             raw.as_object().unwrap(),
             &concord_config::Capabilities::full(),
         );
-        let concord_config::ProxyParse::Ok(def) = parsed.unwrap() else {
-            panic!("tuic was quarantined");
-        };
+        let def = parsed.unwrap();
         let concord_config::proxy::ProxyKind::Tuic(opts) = &def.kind else {
             unreachable!()
         };

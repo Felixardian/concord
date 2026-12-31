@@ -21,7 +21,7 @@ use crate::privileged_port;
 use crate::provider::{
     ProxyProviderDef, ProxySource, RuleProviderDef, read_proxy_provider, take_rule_providers,
 };
-use crate::proxy::{Capabilities, ProxyDef, ProxyParse, Quarantined, parse_proxy, proxy_notes};
+use crate::proxy::{Capabilities, ProxyDef, ProxyKind, miswritten, parse_proxy, proxy_notes};
 use crate::raw::{RawConfig, parse_raw};
 use crate::report::{Cause, Kind, LoadReport, Notice, Platform, SubjectKind, Warning};
 use crate::rule::{RuleDef, RuleLines};
@@ -55,10 +55,7 @@ pub struct Profile {
     pub ntp: NtpConfig,
     pub mesh: MeshConfig,
     pub proxies: Vec<ProxyDef>,
-    pub quarantined: Vec<Quarantined>,
-    pub quarantined_names: HashSet<String>,
     pub groups: Vec<GroupDef>,
-    pub refused_groups: Vec<String>,
     pub proxy_providers: Vec<ProxyProviderDef>,
     pub rule_providers: Vec<RuleProviderDef>,
     /// Checked lines, parsed one at a time when they are compiled. Definitions for all
@@ -107,7 +104,6 @@ pub fn load_str(text: &str, options: &LoadOptions) -> Result<Profile> {
 struct Names {
     known: HashSet<String>,
     groups: HashSet<String>,
-    quarantined: HashSet<String>,
     /// Those of `proxies` that only what names them reaches.
     standalone: HashSet<String>,
     reserved: HashSet<String>,
@@ -133,20 +129,17 @@ impl Names {
         Names {
             known,
             groups: HashSet::new(),
-            quarantined: HashSet::new(),
             standalone: HashSet::new(),
             reserved,
         }
     }
 
     fn resolves(&self, name: &str) -> bool {
-        self.known.contains(name) || self.quarantined.contains(name)
+        self.known.contains(name)
     }
 
     fn proxy_duplicate(&self, name: &str) -> bool {
-        (self.known.contains(name) && !is_builtin(name))
-            || self.reserved.contains(name)
-            || self.quarantined.contains(name)
+        (self.known.contains(name) && !is_builtin(name)) || self.reserved.contains(name)
     }
 }
 
@@ -181,13 +174,11 @@ fn parse_provider_proxies(
                 "parse proxy provider {} error: proxy {index}: ",
                 provider.name
             );
-            let parsed =
+            let def =
                 parse_proxy(mapping, &options.capabilities).map_err(|err| err.prefixed(&prefix))?;
-            match parsed {
-                ProxyParse::Ok(def) => report.provider_node_options(&provider.name, index, &def),
-                ProxyParse::Quarantined { name, reason, .. } => {
-                    report.quarantined_node(Some((&provider.name, index)), &name, &reason);
-                }
+            report.provider_node_options(&provider.name, index, &def);
+            if let ProxyKind::Unavailable(why) = &def.kind {
+                report.unavailable_node(Some((&provider.name, index)), &def.name, &why.reason);
             }
         }
     }
@@ -203,7 +194,10 @@ fn node_notices(def: &ProxyDef, path: &str) -> impl Iterator<Item = Notice> {
     let said = proxy_notes(def).into_iter().map(move |text| {
         Notice::new(Kind::Info(subject.option_code()), path, text).subject(subject, name)
     });
-    ignored.chain(said)
+    let wrong = miswritten(def).into_iter().map(move |text| {
+        Notice::new(Kind::Warn(Cause::ProxyMiswritten), path, text).subject(subject, name)
+    });
+    ignored.chain(said).chain(wrong)
 }
 
 fn report_proxy_notes(report: &mut LoadReport, def: &ProxyDef, path: &str) {
@@ -221,44 +215,18 @@ impl LoadReport {
         node_notices(def, &path).for_each(|notice| self.add_provider_node(notice));
     }
 
-    /// A node this core does not run: one of `proxies`, or the one a proxy provider holds at an
-    /// index.
-    pub fn quarantined_node(&mut self, provided: Option<(&str, usize)>, name: &str, reason: &str) {
+    /// A node that cannot be used: one of `proxies`, or the one a proxy provider holds at an index.
+    pub fn unavailable_node(&mut self, provided: Option<(&str, usize)>, name: &str, reason: &str) {
         let path = match provided {
             Some((provider, index)) => provider_node_path(provider, index),
             None => format!("proxies.{name}"),
         };
-        let notice = Notice::new(Kind::Warn(Cause::ProxyQuarantined), path, reason)
+        let notice = Notice::new(Kind::Warn(Cause::ProxyUnavailable), path, reason)
             .subject(SubjectKind::Node, name);
         match provided {
             Some(_) => self.add_provider_node(notice),
             None => self.add(notice),
         }
-    }
-}
-
-fn quarantine_dependents(
-    proxies: &mut Vec<ProxyDef>,
-    quarantined: &mut Vec<Quarantined>,
-    names: &mut Names,
-    report: &mut LoadReport,
-) {
-    while let Some(position) = proxies.iter().position(|p| {
-        !p.common.dialer_proxy.is_empty() && names.quarantined.contains(&p.common.dialer_proxy)
-    }) {
-        let def = proxies.remove(position);
-        let reason = format!(
-            "dialer-proxy '{}' is not supported by this core",
-            def.common.dialer_proxy
-        );
-        report.quarantined_node(None, &def.name, &reason);
-        names.known.remove(&def.name);
-        names.quarantined.insert(def.name.clone());
-        quarantined.push(Quarantined {
-            name: def.name.clone(),
-            kind: def.kind.type_name().to_string(),
-            reason,
-        });
     }
 }
 
@@ -320,8 +288,7 @@ fn resolve_groups(
     proxy_names: &[String],
     provider_defs: &[ProxyProviderDef],
     report: &mut LoadReport,
-    quarantined_refs: &mut HashSet<String>,
-) -> Result<(Vec<GroupDef>, Vec<String>)> {
+) -> Result<Vec<GroupDef>> {
     let mut groups = Vec::with_capacity(raw.proxy_groups.len());
     let mut filters = Vec::with_capacity(raw.proxy_groups.len());
     for (index, map) in raw.proxy_groups.iter().enumerate() {
@@ -361,10 +328,6 @@ fn resolve_groups(
     let mut sorted_providers: Vec<&str> = provider_defs.iter().map(|p| p.name.as_str()).collect();
     sorted_providers.sort_unstable();
 
-    let set_aside = names.quarantined.difference(&names.standalone);
-    let set_aside: HashSet<String> = set_aside.cloned().collect();
-
-    let mut refused = Vec::new();
     for (index, (group, filter)) in groups.iter_mut().zip(filters).enumerate() {
         let line = raw.lines.proxy_groups.get(index).copied();
         let fail = |message: String| {
@@ -385,9 +348,8 @@ fn resolve_groups(
         if group.include_all_providers {
             group.use_providers = sorted_providers.iter().map(|s| (*s).to_string()).collect();
         }
-        let mut dropped = Vec::new();
         if group.include_all_proxies {
-            dropped = group.expand_proxies(&sorted_proxies, &set_aside, filter);
+            group.expand_proxies(&sorted_proxies, filter);
             if group.proxies.is_empty() && group.use_providers.is_empty() {
                 group.proxies = vec![fallback.clone()];
             }
@@ -399,52 +361,18 @@ fn resolve_groups(
             return Err(fail(issue));
         }
         let had_proxies = !group.proxies.is_empty();
-        let mut kept = Vec::with_capacity(group.proxies.len());
-        for proxy in std::mem::take(&mut group.proxies) {
-            if names.known.contains(&proxy) || is_node(&proxy) {
-                kept.push(proxy);
-            } else if names.quarantined.contains(&proxy) {
-                quarantined_refs.insert(proxy.clone());
-                dropped.push(proxy);
-            } else {
-                return Err(fail(format!("{}: '{proxy}' not found", group.name)));
-            }
+        let mut members = group.proxies.iter();
+        if let Some(proxy) = members.find(|name| !names.resolves(name) && !is_node(name)) {
+            return Err(fail(format!("{}: '{proxy}' not found", group.name)));
         }
-        group.proxies = kept;
         if had_proxies && provider_defs.iter().any(|p| p.name == group.name) {
             return Err(fail(format!("{}: duplicate provider name", group.name)));
-        }
-        if !dropped.is_empty() {
-            report.warn(
-                Cause::GroupMembersDropped,
-                format!("proxy-groups.{}", group.name),
-                format!("dropped quarantined members: {}", dropped.join(", ")),
-            );
-        }
-        if had_proxies && group.proxies.is_empty() && group.use_providers.is_empty() {
-            report.warn(
-                Cause::GroupRefused,
-                format!("proxy-groups.{}", group.name),
-                "every member is unsupported, connections through this group are refused",
-            );
-            refused.push(group.name.clone());
-        }
-        if names.quarantined.contains(&group.default_selected) {
-            report.warn(
-                Cause::GroupDefaultIgnored,
-                format!("proxy-groups.{}", group.name),
-                format!(
-                    "default-selected '{}' is unsupported and ignored",
-                    group.default_selected
-                ),
-            );
-            group.default_selected.clear();
         }
         if group.kind != GroupKind::Select && had_proxies && group.interval == 0 {
             group.interval = DEFAULT_GROUP_INTERVAL;
         }
     }
-    Ok((groups, refused))
+    Ok(groups)
 }
 
 fn note_ignored_sections(raw: &RawConfig, report: &mut LoadReport) {
@@ -503,38 +431,27 @@ pub fn load_raw(mut raw: RawConfig, options: &LoadOptions) -> Result<Profile> {
     let mesh = MeshConfig::read(&raw.mesh)?;
     let mut names = Names::initial(&mesh);
     let mut proxies: Vec<ProxyDef> = Vec::with_capacity(raw.proxies.len());
-    let mut quarantined: Vec<Quarantined> = Vec::new();
     for (index, map) in std::mem::take(&mut raw.proxies).into_iter().enumerate() {
         let line = raw.lines.proxies.get(index).copied();
         let fail = |err: ConfigError| err.prefixed(&format!("proxy {index}: ")).with_line(line);
-        let parsed = parse_proxy(&map, &options.capabilities).map_err(fail)?;
-        let name = match &parsed {
-            ProxyParse::Ok(def) => def.name.clone(),
-            ProxyParse::Quarantined { name, .. } => name.clone(),
-        };
-        if names.proxy_duplicate(&name) {
+        let def = parse_proxy(&map, &options.capabilities).map_err(fail)?;
+        if names.proxy_duplicate(&def.name) {
             return Err(
-                ConfigError::new(format!("proxy {name} is the duplicate name")).with_line(line),
+                ConfigError::new(format!("proxy {} is the duplicate name", def.name))
+                    .with_line(line),
             );
         }
         let mut fields = Fields::new(&map, "", false);
         if fields.boolean("standalone").map_err(fail)? {
-            names.standalone.insert(name.clone());
+            names.standalone.insert(def.name.clone());
         }
-        match parsed {
-            ProxyParse::Ok(def) => {
-                report_proxy_notes(&mut report, &def, &format!("proxies[{index}]"));
-                names.known.insert(name);
-                proxies.push(*def);
-            }
-            ProxyParse::Quarantined { name, kind, reason } => {
-                report.quarantined_node(None, &name, &reason);
-                names.quarantined.insert(name.clone());
-                quarantined.push(Quarantined { name, kind, reason });
-            }
+        report_proxy_notes(&mut report, &def, &format!("proxies[{index}]"));
+        if let ProxyKind::Unavailable(why) = &def.kind {
+            report.unavailable_node(None, &def.name, &why.reason);
         }
+        names.known.insert(def.name.clone());
+        proxies.push(def);
     }
-    quarantine_dependents(&mut proxies, &mut quarantined, &mut names, &mut report);
 
     let mut proxy_providers = Vec::with_capacity(raw.proxy_providers.len());
     for (name, map) in std::mem::take(&mut raw.proxy_providers) {
@@ -568,14 +485,12 @@ pub fn load_raw(mut raw: RawConfig, options: &LoadOptions) -> Result<Profile> {
     let proxy_names = proxies.iter().map(|proxy| &proxy.name);
     let proxy_names = proxy_names.filter(|name| !names.standalone.contains(*name));
     let proxy_names: Vec<String> = proxy_names.cloned().collect();
-    let mut referenced_quarantined = HashSet::new();
-    let (mut groups, refused_groups) = resolve_groups(
+    let mut groups = resolve_groups(
         &raw,
         &mut names,
         &proxy_names,
         &proxy_providers,
         &mut report,
-        &mut referenced_quarantined,
     )?;
     validate_dialers(&proxies, &names)?;
     validate_mesh_dialer(&mesh, &names)?;
@@ -603,7 +518,7 @@ pub fn load_raw(mut raw: RawConfig, options: &LoadOptions) -> Result<Profile> {
         checked_rules(rules, &raw.lines.rules, &mut modules, &ctx, &mut report)?;
     check_fake_ip_filter(&dns, &provider_names)?;
     let inbounds = crate::listener::from_general(raw.general(), platform, &mut report)?;
-    crate::listener::check_refs(&inbounds, &names.known, &names.quarantined, &sub_rules)?;
+    crate::listener::check_refs(&inbounds, &names.known, &sub_rules)?;
 
     let profile = privileged_port::close_in(Profile {
         general,
@@ -615,10 +530,7 @@ pub fn load_raw(mut raw: RawConfig, options: &LoadOptions) -> Result<Profile> {
         ntp,
         mesh,
         proxies,
-        quarantined_names: names.quarantined,
-        quarantined,
         groups,
-        refused_groups,
         proxy_providers,
         rule_providers,
         sub_rules,
@@ -704,7 +616,7 @@ rules:
     }
 
     #[test]
-    fn unsupported_nodes_are_quarantined_and_their_references_dropped() {
+    fn unavailable_nodes_stay_wherever_the_profile_names_them() {
         let text = "\
 proxies:
   - {name: a, type: socks5, server: 127.0.0.1, port: 1080}
@@ -712,20 +624,34 @@ proxies:
   - {name: kcp, type: vmess, server: x, port: 1, uuid: u, cipher: auto, network: mkcp}
 proxy-groups:
   - {name: mixed, type: select, proxies: [a, ts]}
-  - {name: only, type: select, proxies: [ts, kcp]}
+  - {name: only, type: select, proxies: [ts, kcp], default-selected: kcp, empty-fallback: ts}
+  - {name: every, type: select, include-all: true}
 rules:
   - MATCH,ts
 ";
         let profile = load_text(text).unwrap();
-        assert_eq!(profile.proxies.len(), 1);
-        assert_eq!(profile.quarantined.len(), 2);
-        assert!(
-            profile.quarantined_names.contains("ts") && profile.quarantined_names.contains("kcp")
+        let unavailable = profile.proxies.iter();
+        let unavailable = unavailable.filter(|def| matches!(def.kind, ProxyKind::Unavailable(_)));
+        let names: Vec<_> = unavailable.map(|def| def.name.as_str()).collect();
+        assert_eq!(names, ["ts", "kcp"]);
+        assert_eq!(profile.groups[0].proxies, ["a", "ts"]);
+        let only = &profile.groups[1];
+        assert_eq!(only.proxies, ["ts", "kcp"]);
+        assert_eq!(
+            (&*only.default_selected, &*only.empty_fallback),
+            ("kcp", "ts")
         );
-        assert_eq!(profile.groups[0].proxies, ["a"]);
-        assert_eq!(profile.refused_groups, ["only"]);
+        assert_eq!(profile.groups[2].proxies, ["a", "kcp", "ts"]);
         assert_eq!(profile.rules.get(0), Some("MATCH,ts"));
-        assert!(warns(&profile));
+        let reported = profile.warnings();
+        let reported: Vec<_> = reported.iter().map(|w| (w.code(), w.path())).collect();
+        assert_eq!(
+            reported,
+            [
+                ("proxy_unavailable", "proxies.ts"),
+                ("proxy_unavailable", "proxies.kcp")
+            ]
+        );
     }
 
     #[test]
@@ -981,23 +907,12 @@ proxy-groups:
             );
             let profile = load_text(&text).unwrap();
             let groups = profile.groups.iter().map(|group| group.proxies.join(" "));
-            let dropped = profile
-                .warnings()
-                .into_iter()
-                .filter(|warning| warning.path().starts_with("proxy-groups."))
-                .count();
-            (groups.collect::<Vec<_>>(), dropped)
+            groups.collect::<Vec<_>>()
         };
         let named = "DIRECT REJECT a every proxies named";
-        assert_eq!(
-            of(", standalone: true"),
-            (["a", "a", "b", named].map(String::from).to_vec(), 1)
-        );
-        let every = "DIRECT REJECT a b every proxies named";
-        assert_eq!(
-            of(""),
-            (["a b", "a b", "b", every].map(String::from).to_vec(), 3)
-        );
+        assert_eq!(of(", standalone: true"), ["a", "a", "b gone", named]);
+        let every = "DIRECT REJECT a b gone every proxies named";
+        assert_eq!(of(""), ["a b gone", "a b gone", "b gone", every]);
     }
 
     #[test]
@@ -1020,12 +935,7 @@ proxy-groups:
             let (mut expected, _) = parse_with_filter(map).unwrap();
             if expected.include_all_proxies {
                 let filter = expected.compile_filter().unwrap();
-                let dropped =
-                    expected.expand_proxies(&["hk", "jp"], &loaded.quarantined_names, filter);
-                assert_eq!(
-                    !dropped.is_empty(),
-                    matches!(got.name.as_str(), "both" | "all")
-                );
+                expected.expand_proxies(&["hk", "hk-x", "jp"], filter);
             }
             assert_eq!(got.proxies, expected.proxies);
         }
@@ -1149,31 +1059,6 @@ proxy-groups:
             .unwrap()
             .message();
         assert_eq!(message, "mixed-port is ignored: 70000 is out of range");
-    }
-
-    #[test]
-    fn an_include_all_group_names_the_set_aside_nodes_it_lost() {
-        let profile = load_text(
-            "proxies:\n  - {name: hk-a, type: socks5, server: 127.0.0.1, port: 1}\n  - {name: hk-b, type: zerotier}\n\
-             proxy-groups:\n  - {name: HK, type: select, include-all-proxies: true, filter: hk}\n  \
-             - {name: TS, type: select, include-all-proxies: true, filter: hk-b, empty-fallback: DIRECT}\n",
-        )
-        .unwrap();
-        let reported = profile.warnings();
-        let dropped: Vec<(&str, &str)> = reported
-            .iter()
-            .filter(|w| w.code() == "group_members_dropped")
-            .map(|w| (w.path(), w.message()))
-            .collect();
-        assert_eq!(
-            dropped,
-            [
-                ("proxy-groups.HK", "dropped quarantined members: hk-b"),
-                ("proxy-groups.TS", "dropped quarantined members: hk-b"),
-            ]
-        );
-        let ts = profile.groups.iter().find(|g| g.name == "TS").unwrap();
-        assert_eq!(ts.proxies, ["DIRECT"]);
     }
 
     #[test]
@@ -1484,9 +1369,9 @@ proxy-groups:
         let profile = load_text(text).unwrap();
         assert_eq!(profile.proxy_providers.len(), 2);
         let reported = profile.warnings();
-        let set_aside = reported.iter().find(|w| w.code() == "proxy_quarantined");
+        let unavailable = reported.iter().find(|w| w.code() == "proxy_unavailable");
         assert_eq!(
-            set_aside.map(|w| w.path()),
+            unavailable.map(|w| w.path()),
             Some("proxy-providers.inline[1]")
         );
         assert!(
@@ -1591,19 +1476,15 @@ proxy-groups:
     }
 
     #[test]
-    fn proxy_type_tailscale_is_quarantined_and_points_to_mesh_tailscale() {
+    fn proxy_type_tailscale_is_unavailable_and_points_to_mesh_tailscale() {
         let profile = load_text(
             "proxies:\n  - {name: old-ts, type: tailscale, hostname: laptop}\n\
              rules:\n  - MATCH,DIRECT\n",
         )
         .unwrap();
-        assert!(profile.proxies.is_empty());
-        assert_eq!(profile.quarantined.len(), 1);
-        assert_eq!(profile.quarantined[0].name, "old-ts");
-        assert!(
-            profile.quarantined[0].reason.contains("mesh.tailscale"),
-            "{}",
-            profile.quarantined[0].reason
-        );
+        let ProxyKind::Unavailable(why) = &profile.proxies[0].kind else {
+            panic!("{:?}", profile.proxies[0]);
+        };
+        assert!(why.reason.contains("mesh.tailscale"), "{}", why.reason);
     }
 }

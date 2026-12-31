@@ -6,8 +6,6 @@ use std::sync::Arc;
 use bytes::Bytes;
 use concord_common::serve::InboundCx;
 use concord_common::{Address, BoxStream};
-use concord_platform::HomeDir;
-use concord_tls::{TlsConnector, TlsOptions, TrustStore};
 use http::header::ACCEPT;
 use http::{Method, StatusCode};
 use hyper::body::Incoming;
@@ -18,7 +16,7 @@ use super::{
     CONNECT_RESP_TIMEOUT, CONTROL_TIMEOUT, DEFAULT_TTL_SECS, DEREGISTER_TIMEOUT, RealmConfig,
 };
 use crate::hysteria2::realm::control::{path_escape, read, send, status_error};
-use crate::server::{ServerError, inner};
+use crate::server::inner;
 
 #[derive(Debug)]
 pub(super) enum ControlError {
@@ -210,100 +208,5 @@ impl ControlClient {
             return Err(status_error(status.as_u16(), &body));
         }
         Ok(response.into_body())
-    }
-}
-
-pub(super) fn build_tls(
-    opts: &concord_config::proxy::Hysteria2Realm,
-    home: &Arc<HomeDir>,
-    trust: Option<&Arc<TrustStore>>,
-) -> Result<TlsConnector, ServerError> {
-    let mut tls_opts = TlsOptions {
-        server_name: (!opts.sni.is_empty()).then(|| opts.sni.clone()),
-        skip_cert_verify: opts.skip_cert_verify,
-        name_cert_verify: (!opts.name_cert_verify.is_empty())
-            .then(|| opts.name_cert_verify.clone()),
-        fingerprint: (!opts.fingerprint.is_empty()).then(|| opts.fingerprint.clone()),
-        alpn: vec!["http/1.1".into()],
-        ..TlsOptions::default()
-    };
-    if !opts.certificate.is_empty() && !opts.private_key.is_empty() {
-        tls_opts.certificate = Some(
-            crate::ctx::read_pem_or_file(
-                Some(home),
-                &opts.certificate,
-                concord_tls::has_certificate_pem,
-            )
-            .map_err(|source| ServerError::File {
-                diagnostic_name: opts.certificate.clone(),
-                source,
-            })?,
-        );
-        tls_opts.private_key = Some(
-            crate::ctx::read_pem_or_file(
-                Some(home),
-                &opts.private_key,
-                concord_tls::has_private_key_pem,
-            )
-            .map_err(|source| ServerError::File {
-                diagnostic_name: opts.private_key.clone(),
-                source,
-            })?,
-        );
-    }
-    let store = trust
-        .cloned()
-        .unwrap_or_else(|| TrustStore::new(&[], Vec::new()));
-    TlsConnector::new(tls_opts, store)
-        .map_err(|err| ServerError::Invalid(format!("realm-opts TLS: {err}")))
-}
-
-#[cfg(all(test, unix))]
-mod tests {
-    use std::os::unix::fs::{MetadataExt, symlink};
-
-    use super::*;
-
-    #[test]
-    fn elevated_realm_resolve_pem_refuses_hard_links_and_symlink_parents() {
-        let dir = tempfile::tempdir().unwrap();
-        let outside = tempfile::tempdir().unwrap();
-        let made = rcgen::generate_simple_self_signed(vec!["realm.test".into()]).unwrap();
-        let pem = made.cert.pem();
-        let key_pem = made.signing_key.serialize_pem();
-        std::fs::write(dir.path().join("cert.pem"), &pem).unwrap();
-        std::fs::write(dir.path().join("origin.pem"), &pem).unwrap();
-        std::fs::hard_link(dir.path().join("origin.pem"), dir.path().join("hard.pem")).unwrap();
-        std::fs::hard_link(
-            dir.path().join("origin.pem"),
-            dir.path().join("-----BEGIN-hard.pem"),
-        )
-        .unwrap();
-        std::fs::write(outside.path().join("ext.pem"), &pem).unwrap();
-        symlink(outside.path(), dir.path().join("linkdir")).unwrap();
-        symlink(outside.path(), dir.path().join("-----BEGIN")).unwrap();
-
-        let meta = std::fs::metadata(dir.path()).unwrap();
-        let home = Arc::new(HomeDir::with_owner(dir.path(), meta.uid(), meta.gid()));
-        let opts = |cert: &str, key: &str| concord_config::proxy::Hysteria2Realm {
-            certificate: cert.into(),
-            private_key: key.into(),
-            ..Default::default()
-        };
-
-        assert!(build_tls(&opts("cert.pem", &key_pem), &home, None).is_ok());
-        assert!(build_tls(&opts(&pem, &key_pem), &home, None).is_ok());
-        for bad in [
-            "hard.pem",
-            "-----BEGIN-hard.pem",
-            "linkdir/ext.pem",
-            "-----BEGIN/ext.pem",
-            &outside.path().join("ext.pem").to_string_lossy(),
-        ] {
-            assert!(
-                build_tls(&opts(bad, &key_pem), &home, None).is_err(),
-                "{bad} must be rejected when elevated"
-            );
-        }
     }
 }

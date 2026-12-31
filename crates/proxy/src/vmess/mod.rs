@@ -210,6 +210,10 @@ impl PacketSession for VmessPackets {
         MAX_ADDR_LEN
     }
 
+    fn has_one_destination(&self) -> bool {
+        matches!(self.mode, VmessPacketMode::Fixed(_))
+    }
+
     fn close(&self) {
         self.closed.store(true, Ordering::Relaxed);
         self.outbox.close();
@@ -246,12 +250,7 @@ pub(crate) fn build(
         ctx.clock.clone(),
     );
     Ok(Arc::new(Vmess {
-        info: link.egress.info(
-            def.kind.outbound_kind(),
-            &opts.server,
-            opts.port,
-            def.common.udp,
-        ),
+        info: link.egress.info(def, &opts.server, opts.port),
         link,
         cfg: Arc::new(cfg),
         mode: PacketEncoding::of_vmess(opts.packet_addr, opts.xudp, &opts.packet_encoding),
@@ -647,7 +646,8 @@ mod tests {
 
         use tokio::io::AsyncReadExt;
 
-        use super::crypto::{BodyDecoder, Chunk, legacy_response_decryptor};
+        use super::cfb::CfbDecryptor;
+        use super::crypto::{BodyDecoder, Chunk};
 
         let cases = [
             ("none", RequestOptions::default()),
@@ -722,7 +722,7 @@ mod tests {
                 .expect("wire read timed out")
                 .unwrap();
             if security == Security::Legacy {
-                legacy_response_decryptor(&request.key, &request.nonce)
+                CfbDecryptor::new(&request.key, &request.nonce)
                     .unwrap()
                     .decrypt(&mut body)
                     .unwrap();

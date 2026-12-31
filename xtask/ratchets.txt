@@ -3,21 +3,20 @@
 file-lines crates/dns/src/resolver.rs 803
 file-lines crates/netstack/src/wire.rs 807
 file-lines tools/bench/src/load.rs 811 raised from 808: the `tcp-duplex` workload is listed, named and dispatched here, with its own module for the rest; back down when the UDP workloads leave load.rs
-fn-lines crates/config/src/profile.rs::load_raw 154 raised from 152: each rule set is marked as a module's or the profile's where both are first together, so a host need not tell them apart by name, and the proxies marked `standalone` are noted as they are read and kept out of the names a group can take; back down when the providers are read in a function of their own
-fn-lines crates/config/src/profile.rs::resolve_groups 132 raised from 129: a quarantined `standalone` proxy is no member a group has lost, which only the call that expands the group can tell it; back down when expanding a group is a function of its own
+fn-lines crates/config/src/profile.rs::load_raw 138
 fn-lines crates/dns/src/build.rs::Resolver::assemble 126
 fn-lines crates/rules/src/compile.rs::node_for_cond 156 raised from 148: SUBNET/CELLULAR-RADIO compilation; back down when metadata predicates leave node_for_cond
 fn-lines crates/rules/src/eval.rs::Ev::eval 131
 fn-lines tools/bench/src/cases.rs::build 229 raised from 228: each case names its one server instead of filling the fields the other servers leave empty; back down when the cases Concord's own server takes are built in a function of their own
 fn-lines tools/bench/src/main.rs::run 270
 string-errors bins/desktop 3
-string-errors crates/group 3
+string-errors crates/group 1
 string-errors crates/mitm 8
 string-errors crates/proxy 15
 string-errors crates/rules 3
 string-errors crates/tls 1
 string-errors crates/tunnel 1
-string-errors tools/bench 84
+string-errors tools/bench 83
 test-only crates/common 6
 test-only crates/config 2
 test-only crates/dns 2
@@ -25,13 +24,13 @@ test-only crates/engine 9
 test-only crates/group 44
 test-only crates/inbound 2
 test-only crates/mesh 14
-test-only crates/mitm 58
+test-only crates/mitm 29
 test-only crates/net 1
 test-only crates/netstack 7
 test-only crates/platform 2
 test-only crates/proxy 20
 test-only crates/rules 15
-test-only crates/tls 9
+test-only crates/tls 8
 test-only crates/transport 12
 test-only crates/tun 1
 test-only crates/tunnel 11

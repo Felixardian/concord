@@ -6,7 +6,9 @@ This describes the tree as it is. Where this file and the code disagree, the cod
 
 - **Config is data.** `concord-config` parses YAML into typed definitions with no sockets, no tokio and no runtime
   objects, so parsing, validation, share links and dumps work on their own.
-- **No global mutable state.** Everything hangs off an `Engine` instance; tests run several at once.
+- **No global mutable state.** Everything hangs off an `Engine` instance; tests run several at once. The exceptions
+  belong to the process as its memory does: the pools of packet, stream and netstack buffers and of splice pipes, and
+  the memory pressure a host reports (`common::pressure`).
 - **Capabilities are types.** Closed enums and explicit `Stream` methods (`tcp`, `into_tcp`, `peer_addr`,
   `needs_handshake`, `direct`, `into_split`, the buffer requirements and `poll_*_buffer`), never `Any` and downcasts.
 - **Abstraction cost follows frequency.** Per connection may box (`async_trait`, `Box<dyn Stream>`); per packet may
@@ -16,8 +18,9 @@ This describes the tree as it is. Where this file and the code disagree, the cod
 - **A config snapshot is separate from state that outlives it.** Selections, the connection table and counters are
   not part of the config.
 - **Platform differences stay in `concord-platform` and `concord-tun`** where an interface can carry them. A socket
-  option, a file permission or a packet path one system lacks is `cfg` in the crate that uses it (`net`, `netstack`,
-  `proxy`, `inbound`, `dns`, `engine`, `api`).
+  option, a file permission, a packet path one system lacks, a limit for a system that gives less memory or the name
+  of the system itself is `cfg` in the crate that uses it (`config`, `net`, `tls`, `netstack`, `quic`, `proxy`,
+  `tailscale`, `mesh`, `inbound`, `engine`, `api`, `ipc`, `ffi`, `embed`).
 
 ## Crate Layers
 
@@ -28,7 +31,7 @@ The exact edges are in `xtask/src/layers.rs`. From the bottom up:
 | Base | `common` | Addresses, flow metadata, `Stream`, `Outbound`, `PacketSession`, events, errors, and the injected traits (`FlowHandler`, `SocketFactory`, `HostResolver`, `NodeDialer`, `EventSink`, `intercept`) |
 | Pure | `config`, `compose`, `rules` | Profile parsing and validation; making a profile from a source, a script and a patch, for a host that brings its own files; the rule compiler and route program. No tokio |
 | OS | `platform` | The `Platform` trait a host implements (`protect`, process lookup, default interface) and native system calls (sockopts, splice, tproxy, rlimits, owned mmap buffers) |
-| Sockets and crypto | `net`, `tls`, `netstack` | Socket factory, dialing, loopback guard, the relay; rustls and BoringSSL backends, fingerprints, REALITY, ECH; the user-space TCP/IP stack shared by TUN and WireGuard |
+| Sockets and crypto | `net`, `tls`, `netstack` | Socket factory, dialing, loopback guard, the relay, and the server of files from a folder; rustls and BoringSSL backends, fingerprints, REALITY, ECH; the user-space TCP/IP stack shared by TUN and WireGuard |
 | Links | `transport`, `quic`, `proxy` | ws, gRPC, h2, xhttp, obfs, ShadowTLS, sing-mux; QUIC for the outbounds and DNS: the quinn runtime on the engine's tasks, QUIC over a `PacketSession`, socket obfuscation and port hopping, congestion controllers, shared connections and streams; the outbound protocols and how a node's link is composed; behind `server`, the protocol servers a listener runs |
 | Mesh | `tailscale`, `mesh` | A Tailscale node on the caller's packet stack and sockets: its control client, its paths to peers and its packet filter; the networks a device joins, their names, addresses and dials, over `proxy`'s stack |
 | Services | `download`, `dns`, `group` | HTTP client and bounded resource downloads; resolver, upstreams, fake-ip, cache; groups, providers, health checks |
@@ -62,24 +65,26 @@ The control crates take what they need below `api` from the crate that owns it: 
 1. An inbound or the TUN stack produces `FlowMeta` and a `BoxStream` and calls `FlowHandler::handle_tcp`.
 2. Pre-handle: fake-ip reverse lookup, hosts; an unmapped fake-ip is dropped.
 3. Sniff: a bounded peek (TLS SNI, HTTP Host); the bytes are kept and replayed with `PeekedStream`.
-4. MITM offer, when an interceptor is installed: it takes the flow or hands it back.
-5. Route and dial, overlapped with reading the client's first bytes: the route program resolves IP and process
-   lazily, groups resolve to a leaf, the leaf's `Outbound::connect` dials through `Sockets`. The flow is dialed once
-   under a 5 s deadline. Within it, `net/src/dial.rs` tries each resolved address of the target or server (in order,
-   all at once with `tcp-concurrent`; with both families the preferred one has 300 ms to win) and stops at a
-   `no_retry` error or descriptor exhaustion. A failed dial is not retried; it is reported to the url-test, fallback
-   and load-balance groups on the chain. MITM (`mitm/src/session/connect.rs`) dials again for a client it is to
-   decrypt, and only its first try may report a failed dial. A chain through a smart group is the exception
-   (`tunnel/src/smart.rs` connects, `group/src/outbounds/smart/dial.rs` says through which member and for how long):
-   after a node-level failure (a timeout, a refused connect or another node error, not a target refusal) the
-   group's next member is dialed, at most four more within the same 5 s, ejected members last. An attempt that a
-   member not yet tried, not ejected and with a route could still follow is bounded by what its member's connects
-   usually take, never above their RTO (at least 1 s); a member that ran out of that bound while another then
-   connected in its usual time is reported as failed. What a member left of its RTO is kept for it: the last other
-   member gets the time beyond that, and then the dial goes back to those it left early
-   (`group/src/smart/redial.rs`). Two of a dial that ran out, one of them before its RTO, mean a slow local network:
-   none is reported, and those left early get a longer bound next time. A group a selection holds on one member is not
-   redialed.
+4. MITM offer, when an interceptor is installed: it takes the flow, one its rules reject by the server name included, or
+   hands it back. One whose client is still silent is dialed meanwhile, unless the rules reject it, and offered again if
+   the client speaks before the server (`tunnel/src/tcp/silent.rs`); that dial is then used only if the flow is handed
+   back after it connected.
+5. Route and dial, overlapped with reading the client's first bytes: the route program resolves IP and process lazily,
+   groups resolve to a leaf, the leaf's `Outbound::connect` dials through `Sockets`. The flow is dialed once, except
+   where step 4 says otherwise, under a 5 s deadline. Within it, `net/src/dial.rs` tries each resolved address of the
+   target or server (in order, all at once with `tcp-concurrent`; with both families the preferred one has 300 ms to
+   win) and stops at a `no_retry` error or descriptor exhaustion. A failed dial is not retried; it is reported to the
+   url-test, fallback and load-balance groups on the chain. MITM (`mitm/src/session/connect.rs`) dials again for a
+   client it is to decrypt, and only its first try may report a failed dial. A chain through a smart group is the
+   exception (`tunnel/src/smart.rs` connects, `group/src/outbounds/smart/dial.rs` says through which member and for how
+   long): after a node-level failure (a timeout, a refused connect or another node error, not a target refusal) the
+   group's next member is dialed, at most four more within the same 5 s, ejected members last. An attempt that a member
+   not yet tried, not ejected and with a route could still follow is bounded by what its member's connects usually take,
+   never above their RTO (at least 1 s); a member that ran out of that bound while another then connected in its usual
+   time is reported as failed. What a member left of its RTO is kept for it: the last other member gets the time beyond
+   that, and then the dial goes back to those it left early (`group/src/smart/redial.rs`). Two of a dial that ran out,
+   one of them before its RTO, mean a slow local network: none is reported, and those left early get a longer bound next
+   time. A group a selection holds on one member is not redialed.
 6. Track: the connection is registered in `ConnTable`, which owns metering and cancellation; dropping the
    registration removes it.
 7. Relay: `net/src/relay.rs` drives both directions in one task. Each ordinary read borrows a pooled buffer with a
@@ -203,8 +208,9 @@ trade-offs against sing-tun's engine goroutine are under "TUN driver scheduling"
 `concord-engine` owns home, platform, the event hub, `ConnTable`, selections, route counters, options, listeners and
 the current runtime. An apply is serialized: load the profile, compile the route program, build the runtime, swap it,
 then reconcile listeners, TUN and DNS; providers load afterwards and report `loaded`. A rejected profile falls back to
-the built-in empty config and says so. Background tasks belong to the engine's `TaskTracker` and are awaited on
-shutdown, up to a bound. Every other crate registers its tasks there through `concord_common::Tasks`. A config's
+the built-in empty config and says so, except that a core running its own profile keeps the config it runs.
+Background tasks belong to the engine's `TaskTracker` and are awaited on shutdown, up to a bound. Every other crate
+registers its tasks there through `concord_common::Tasks`. A config's
 nodes, resolver and groups get one whose tasks end when that part is dropped or the engine stops; the tunnel and the
 connection table get one the stop leaves alone, because closing every connection ends their flows. The listeners,
 the TUN stack and MITM outlive a shutdown, so they take the config's `Tasks` each time they start or apply, not once:

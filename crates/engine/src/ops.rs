@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use concord_config::mitm::module::ModuleLimit;
-use concord_config::proxy::ProxyParse;
+use concord_config::proxy::ProxyKind;
 use concord_config::{
     Capabilities, Map, Platform, crypt, filter, parse_proxy, parse_raw, share_link,
 };
@@ -17,6 +17,9 @@ use crate::error::Failure;
 use crate::views::{ValidationIssue, WarningView};
 
 const PARSE_STACK_BYTES: usize = 32 * 1024 * 1024;
+
+/// The working copy of the profile, in the home directory.
+pub const PROFILE_FILE: &str = "config.yaml";
 
 /// The longest file the profile parser can take: a byte order mark and the `u32::MAX` bytes of
 /// text `concord_config::yaml::parse_document` indexes. Nothing longer is read.
@@ -234,12 +237,16 @@ pub(crate) fn validate_proxies(proxies: &[Map], ctx: Option<&BuildCtx>) -> Vec<V
     let mut issues = Vec::new();
     for (index, proxy) in proxies.iter().enumerate() {
         let message = match parse_proxy(proxy, &capabilities) {
-            Ok(ProxyParse::Ok(def)) => match ctx.map(|ctx| build_outbound(&def, ctx)) {
-                Some(Err(err)) => err.to_string(),
-                _ => continue,
-            },
-            Ok(ProxyParse::Quarantined { reason, .. }) => reason,
             Err(err) => err.to_string(),
+            Ok(def) => match (&def.kind, ctx.map(|ctx| build_outbound(&def, ctx))) {
+                (ProxyKind::Unavailable(why), _) => why.reason.to_string(),
+                (_, None) => continue,
+                (_, Some(Err(err))) => err.to_string(),
+                (_, Some(Ok(outbound))) => match outbound.unavailable() {
+                    Some(why) => why.reason.to_string(),
+                    None => continue,
+                },
+            },
         };
         issues.push(ValidationIssue { index, message });
     }

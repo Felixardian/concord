@@ -45,10 +45,7 @@ pub(super) fn build(server: &MieruServer, kept: &Arc<Replays>) -> Result<Protoco
         .check()
         .map_err(|reason| ServerError::Invalid(format!("mieru: {reason}")))?;
     let pattern = Pattern::parse(&server.traffic_pattern).map_err(|err| {
-        ServerError::Invalid(format!(
-            "mieru: failed to decode traffic pattern {:?}: {err}",
-            server.traffic_pattern
-        ))
+        ServerError::Invalid(format!("mieru: failed to decode traffic-pattern: {err}"))
     })?;
     let shared = Arc::new(Shared {
         users: Arc::new(Users::new(&server.users)),

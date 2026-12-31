@@ -9,7 +9,7 @@ use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
 use crate::http1::invalid;
 use crate::outgoing::Outgoing;
-use crate::read_byte::poll_byte;
+use crate::read_byte::{poll_byte, poll_fill};
 
 const FRONT_HEADROOM: usize = 6 + 10;
 
@@ -265,31 +265,17 @@ impl ReadLayer for Read {
         loop {
             match &mut *self {
                 Read::Header { buf: head, have } => {
-                    let Some(window) = head.get_mut(*have..) else {
-                        return Poll::Ready(Err(invalid("gRPC header overflow")));
+                    if !ready!(poll_fill(io, cx, head, have))? {
+                        return Poll::Ready(Ok(()));
+                    }
+                    let [compressed, len @ ..] = *head;
+                    if compressed != 0 {
+                        return Poll::Ready(Err(invalid("compressed gRPC message")));
+                    }
+                    *self = match u64::from(u32::from_be_bytes(len)) {
+                        0 => Read::header(),
+                        msg_len => Read::Tag { msg_len },
                     };
-                    let mut window = ReadBuf::new(window);
-                    ready!(Pin::new(&mut *io).poll_read(cx, &mut window))?;
-                    let got = window.filled().len();
-                    if got == 0 {
-                        if *have == 0 {
-                            return Poll::Ready(Ok(()));
-                        }
-                        return Poll::Ready(Err(io::ErrorKind::UnexpectedEof.into()));
-                    }
-                    *have += got;
-                    if *have == head.len() {
-                        if head[0] != 0 {
-                            return Poll::Ready(Err(invalid("compressed gRPC message")));
-                        }
-                        let msg_len =
-                            u64::from(u32::from_be_bytes([head[1], head[2], head[3], head[4]]));
-                        *self = if msg_len == 0 {
-                            Read::header()
-                        } else {
-                            Read::Tag { msg_len }
-                        };
-                    }
                 }
                 Read::Tag { msg_len } => {
                     if ready!(poll_byte(io, cx))? != 0x0A {

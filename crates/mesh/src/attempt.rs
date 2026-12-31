@@ -141,7 +141,6 @@ impl NodeSlot {
 
 #[derive(Clone)]
 pub(crate) struct Attempt {
-    pub(crate) id: u64,
     pub(crate) generation: u64,
     pub(crate) stop: CancellationToken,
     pub(crate) node: Arc<NodeSlot>,
@@ -149,14 +148,13 @@ pub(crate) struct Attempt {
 }
 
 impl Attempt {
-    pub(crate) fn new(id: u64, tasks: &Tasks) -> (Self, Tasks) {
+    pub(crate) fn new(tasks: &Tasks) -> (Self, Tasks) {
         let stop = tasks.child_token();
         let (node_tasks, receipt) = tasks.child_scope(stop.clone());
         let node = NodeSlot::empty(&receipt);
         receipt.close();
         (
             Self {
-                id,
                 generation: 0,
                 stop,
                 node,
@@ -174,7 +172,7 @@ struct AttemptExitState {
 }
 
 /// Sole teardown owner for one start attempt: constructed BEFORE `node_tasks.spawn(run_start(..))`
-/// and transferred synchronously into `supervise` inside `Launch::spawn_supervise`. Closes the
+/// and transferred synchronously into `supervise` inside `Bridge::spawn_with`. Closes the
 /// slot if the attempt is still the one in it, then drops the node.
 pub(crate) struct AttemptExit(Option<AttemptExitState>);
 

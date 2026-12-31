@@ -122,7 +122,7 @@ async fn accept_protocol(
                 Box::new(codec(io, encoder, AesDecoder(AesKeys::new(hash, user_key)))),
             )
         }
-        Kind::Chain(kind) => {
+        Kind::Chain(ref kind) => {
             read_to(&mut io, &mut frame, 36).await?;
             let client_hash = hmac_md5(&mac_key, &frame[..4]);
             assert_eq!(client_hash[..8], frame[4..12]);
@@ -130,7 +130,7 @@ async fn accept_protocol(
             assert_eq!(server_hash[..4], frame[32..36]);
             let half = |hash| {
                 let rc4 = rc4_for(user_key, &client_hash);
-                Half::new(kind, f.base.overhead, user_key, f.sizes.clone(), hash, rc4)
+                Half::new(kind.clone(), f.base.overhead, user_key, hash, rc4)
             };
             let encoder = ServerChain {
                 inner: ChainEncoder {

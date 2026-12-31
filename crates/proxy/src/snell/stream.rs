@@ -159,7 +159,6 @@ impl<D: Decode> Frames<D> {
 struct Incoming<D> {
     frames: Frames<D>,
     reply: Reply,
-    awaiting_reply: bool,
     peer_zero: bool,
 }
 
@@ -189,7 +188,6 @@ impl<S, E: Encode, D: Decode> SnellStream<S, E, D> {
             incoming: Incoming {
                 frames: Frames::new(opener),
                 reply: Reply::Start,
-                awaiting_reply: true,
                 peer_zero: false,
             },
             outgoing: Outgoing {
@@ -293,9 +291,8 @@ impl<D: Decode> Incoming<D> {
         io: &mut R,
         buf: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
-        if self.awaiting_reply {
+        if !matches!(self.reply, Reply::Done) {
             ready!(self.poll_reply(cx, io))?;
-            self.awaiting_reply = false;
         }
         if !self.peer_zero && ready!(self.frames.poll_read(cx, io, buf))? != Filled::Data {
             self.end();

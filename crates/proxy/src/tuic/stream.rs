@@ -62,15 +62,12 @@ impl ReadLayer for V4Answer {
                 return Poll::Ready(Err(io::ErrorKind::InvalidData.into()));
             };
             if Pin::new(&mut *inner).poll_read(cx, window)?.is_pending() {
-                if !self.timeout.is_zero() {
-                    let timeout = self.timeout;
-                    let deadline = self
-                        .deadline
-                        .get_or_insert_with(|| Box::pin(sleep(timeout)));
-                    ready!(deadline.as_mut().poll(cx));
-                    return Poll::Ready(Err(io::ErrorKind::TimedOut.into()));
-                }
-                return Poll::Pending;
+                let timeout = self.timeout;
+                let deadline = self
+                    .deadline
+                    .get_or_insert_with(|| Box::pin(sleep(timeout)));
+                ready!(deadline.as_mut().poll(cx));
+                return Poll::Ready(Err(io::ErrorKind::TimedOut.into()));
             }
             let added = window.filled().len();
             if added == 0 {
@@ -91,10 +88,12 @@ mod tests {
 
     use super::*;
 
+    const TIMEOUT: Duration = Duration::from_secs(8);
+
     #[tokio::test]
     async fn the_answer_is_consumed_and_data_follows() {
         let (near, mut far) = duplex(64);
-        let mut stream = v4_response(near, Duration::ZERO);
+        let mut stream = v4_response(near, TIMEOUT);
         far.write_all(&[4, 0xff, 0, b'o', b'k']).await.unwrap();
         let mut got = [0u8; 2];
         stream.read_exact(&mut got).await.unwrap();
@@ -104,7 +103,7 @@ mod tests {
     #[tokio::test]
     async fn the_halves_work_at_once_and_shutdown_keeps_reading() {
         let (near, mut far) = duplex(64);
-        let stream: concord_common::BoxStream = Box::new(v4_response(near, Duration::ZERO));
+        let stream: concord_common::BoxStream = Box::new(v4_response(near, TIMEOUT));
         let (mut read, mut write) = stream.into_split();
         let reader = tokio::spawn(async move {
             let mut got = Vec::new();
@@ -129,7 +128,7 @@ mod tests {
     #[tokio::test]
     async fn a_failed_answer_is_an_error() {
         let (near, mut far) = duplex(64);
-        let mut stream = v4_response(near, Duration::ZERO);
+        let mut stream = v4_response(near, TIMEOUT);
         far.write_all(&[4, 0xff, 0xff]).await.unwrap();
         let err = stream.read(&mut [0u8; 4]).await.unwrap_err();
         assert_eq!(err.to_string(), "connect failed");
@@ -143,7 +142,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn a_silent_server_times_out_after_the_request_timeout() {
         let (near, _far) = duplex(64);
-        let mut stream = v4_response(near, Duration::from_secs(8));
+        let mut stream = v4_response(near, TIMEOUT);
         let err = stream.read(&mut [0u8; 4]).await.unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::TimedOut);
     }

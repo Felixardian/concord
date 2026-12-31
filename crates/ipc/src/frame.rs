@@ -130,14 +130,6 @@ impl<T: Connection> FramedChannel<T> {
             max_write: MAX_MESSAGE,
         }
     }
-
-    pub fn with_limit(io: T, max: u64) -> Self {
-        FramedChannel {
-            io,
-            max_read: max,
-            max_write: max,
-        }
-    }
 }
 
 pub struct FramedReader<T> {

@@ -8,6 +8,7 @@ use ipnetwork::IpNetwork;
 use serde::Serialize;
 
 use super::source::{ListMark, list_mark};
+use crate::dns::{UpstreamScheme, parse_upstream};
 use crate::hosts::SCRIPT_PREFIX;
 use crate::mitm::text::quote;
 
@@ -244,21 +245,18 @@ impl NetworkEdits {
         let plain = fold(Key::PlainDns);
         let encrypted = fold(Key::EncryptedDns);
         def.default_nameserver = match (&plain, &encrypted) {
-            (Some(plain), Some(_)) if !loon => Some(ListEdit {
-                replace: plain.replace,
-                before: plain
-                    .before
-                    .iter()
-                    .filter(|s| is_plain_dns(s))
-                    .cloned()
-                    .collect(),
-                after: plain
-                    .after
-                    .iter()
-                    .filter(|s| is_plain_dns(s))
-                    .cloned()
-                    .collect(),
-            }),
+            (Some(plain), Some(_)) if !loon => {
+                let kept = |servers: &[String]| -> Vec<String> {
+                    let usable = servers.iter().filter(|server| needs_no_lookup(server));
+                    usable.cloned().collect()
+                };
+                let (before, after) = (kept(&plain.before), kept(&plain.after));
+                (!before.is_empty() || !after.is_empty()).then_some(ListEdit {
+                    replace: plain.replace,
+                    before,
+                    after,
+                })
+            }
             _ => None,
         };
         def.nameserver = match (plain, encrypted) {
@@ -300,21 +298,32 @@ pub(super) fn dns_server(server: &str) -> Option<String> {
     if value == "system" || value == "syslib" {
         return Some("system://".to_string());
     }
-    if let Some(rest) = value.strip_prefix("h3://") {
-        let mark = if rest.contains('#') { '&' } else { '#' };
-        return Some(format!("https://{rest}{mark}h3=true"));
-    }
-    if let Some((scheme, rest)) = value.split_once("://")
-        && [
-            "udp", "tcp", "tls", "https", "http", "quic", "system", "dhcp", "rcode",
-        ]
-        .contains(&scheme)
-        && !rest.is_empty()
-        && !rest.contains(char::is_whitespace)
-    {
-        return Some(value.to_string());
-    }
-    plain_address(value).map(|_| value.to_string())
+    let written = match value.strip_prefix("h3://") {
+        Some(rest) => {
+            let mark = if rest.contains('#') { '&' } else { '#' };
+            format!("https://{rest}{mark}h3=true")
+        }
+        None => value.to_string(),
+    };
+    let upstream = parse_upstream(&written).ok()?;
+    let taken = match value.split_once("://") {
+        // An `easytier` server names a node of the profile, which no module can know.
+        Some((_, rest)) => {
+            upstream.scheme != UpstreamScheme::EasyTier
+                && !rest.is_empty()
+                && !rest.contains(char::is_whitespace)
+        }
+        None => plain_address(value).is_some(),
+    };
+    taken.then_some(written)
+}
+
+pub(super) fn bootstrap_server(server: &str) -> Option<String> {
+    dns_server(server).filter(|server| needs_no_lookup(server))
+}
+
+fn needs_no_lookup(server: &str) -> bool {
+    parse_upstream(server).is_ok_and(|upstream| upstream.is_pure_ip())
 }
 
 fn plain_address(value: &str) -> Option<IpAddr> {
@@ -337,10 +346,6 @@ fn plain_address(value: &str) -> Option<IpAddr> {
 
 fn is_port(text: &str) -> bool {
     !text.is_empty() && text.len() <= 5 && text.bytes().all(|b| b.is_ascii_digit())
-}
-
-fn is_plain_dns(server: &str) -> bool {
-    server == "system://" || plain_address(server).is_some()
 }
 
 /// A route as a CIDR; an address alone covers that host.

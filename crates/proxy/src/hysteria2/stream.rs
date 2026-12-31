@@ -6,7 +6,7 @@ use concord_common::CoreError;
 use concord_common::layered::{HeadRead, ReadLayer};
 use tokio::io::{AsyncRead, ReadBuf};
 
-use super::wire::{MAX_RESPONSE_HEAD, Response, parse_tcp_response};
+use super::wire::{Response, parse_tcp_response};
 
 enum Phase {
     Header(Vec<u8>),
@@ -64,12 +64,6 @@ impl ReadLayer for Hy2Head {
                                 "remote error: {message}"
                             ))
                             .into()));
-                        }
-                        None if head.len() > MAX_RESPONSE_HEAD => {
-                            return Poll::Ready(Err(io::Error::new(
-                                io::ErrorKind::InvalidData,
-                                "oversized hysteria2 response",
-                            )));
                         }
                         None => {}
                     }

@@ -3,22 +3,22 @@ use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 
 use arc_swap::ArcSwap;
+use concord_common::DialEnv;
 use concord_common::mesh::{MeshLogin, MeshState, NameClaim};
-use concord_common::{DialEnv, SockOpts};
 use concord_proxy::stack::{Retired, TcpBufferCeilings};
 use concord_tailscale::Digest;
 use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
 
 use crate::claims::{Claims, under_any};
-use crate::launch::{Attempt, Launch};
+use crate::launch::Attempt;
 pub(crate) use crate::receipts::{
     AdmitResult, DirReceipts, LifecycleReceipt, NodeIdentity, canonical_dir_key,
 };
 use crate::remembered::SuffixWrite;
 use crate::slot::TailnetSlot;
 use crate::tailnet::Snapshot;
-use crate::tunnel::Tunnel;
+use crate::tunnel::{Bridge, Tunnel};
 
 /// Immutable set of prior-generation snapshots and remembered suffixes held across handover,
 /// restart, sealing, or retirement. Never touches disk.
@@ -79,7 +79,7 @@ pub(crate) enum SlotPhase {
         authority: Authority,
         attempt: Attempt,
         /// `None` while the node is still starting.
-        launch: Option<Arc<Launch>>,
+        launch: Option<Arc<Bridge>>,
         gen_env: GenerationEnv,
         tunnel_ver: u64,
         tunnel: TunnelState,
@@ -89,7 +89,7 @@ pub(crate) enum SlotPhase {
     Ended {
         authority: Authority,
         attempt: Attempt,
-        launch: Option<Arc<Launch>>,
+        launch: Option<Arc<Bridge>>,
         reason: String,
     },
     Failed {
@@ -221,7 +221,7 @@ pub(crate) struct StepOutcome {
     pub(crate) result: ApplyResult,
     pub(crate) effect: SlotEffect,
     pub(crate) stop_launch: Option<CancellationToken>,
-    pub(crate) dropped_launch: Option<Arc<Launch>>,
+    pub(crate) dropped_launch: Option<Arc<Bridge>>,
     pub(crate) persist: Option<SuffixWrite>,
     /// Ends what it admitted when dropped, so it leaves the state lock first.
     pub(crate) revoked: Retired,
@@ -246,7 +246,7 @@ impl StepOutcome {
     pub(crate) fn with_teardown(
         mut self,
         stop_launch: Option<CancellationToken>,
-        dropped_launch: Option<Arc<Launch>>,
+        dropped_launch: Option<Arc<Bridge>>,
     ) -> Self {
         self.stop_launch = stop_launch;
         self.dropped_launch = dropped_launch;
@@ -276,21 +276,19 @@ pub(crate) fn bump_watch(events: &watch::Sender<u64>) {
     events.send_modify(|version| *version = version.wrapping_add(1));
 }
 
-/// Shared runtime dial environment and socket options for one node generation, updated in place
-/// by `keep_running` and `swap_env` while the slot is `Active`.
+/// Shared runtime dial environment for one node generation, updated in place by `keep_running` and
+/// `swap_env` while the slot is `Active`.
 #[derive(Clone)]
 pub(crate) struct GenerationEnv {
     pub(crate) env: Arc<ArcSwap<DialEnv>>,
-    pub(crate) opts: Arc<ArcSwap<SockOpts>>,
     /// What the host lets one TCP connection through the node buffer.
     pub(crate) tcp_buffers: Option<TcpBufferCeilings>,
 }
 
 impl GenerationEnv {
-    pub(crate) fn new(env: DialEnv, opts: SockOpts) -> Self {
+    pub(crate) fn new(env: DialEnv) -> Self {
         Self {
             env: Arc::new(ArcSwap::from_pointee(env)),
-            opts: Arc::new(ArcSwap::from_pointee(opts)),
             tcp_buffers: None,
         }
     }
@@ -302,9 +300,8 @@ impl GenerationEnv {
         }
     }
 
-    pub(crate) fn swap(&self, env: &DialEnv, opts: &SockOpts) {
+    pub(crate) fn swap(&self, env: &DialEnv) {
         self.env.store(Arc::new(env.clone()));
-        self.opts.store(Arc::new(opts.clone()));
     }
 }
 
@@ -368,9 +365,8 @@ pub(crate) enum SlotEvent<'a> {
     },
     Start(StartRequest<'a>),
     RegisterLaunch {
-        id: u64,
         generation: u64,
-        launch: Arc<Launch>,
+        launch: Arc<Bridge>,
     },
     Tunnel {
         generation: u64,
@@ -389,7 +385,6 @@ pub(crate) enum SlotEvent<'a> {
         lease: &'a AtomicBool,
     },
     Fail {
-        attempt_id: u64,
         generation: u64,
         reason: ExitReason,
     },

@@ -29,10 +29,16 @@ impl NativePlatform {
         netinfo::without_tun(servers, &sync::read(&self.tun_dns))
     }
 
+    /// `local_prefixes` for a phone: only of interfaces on a LAN. A carrier numbers its link from
+    /// private ranges too, and a subnet route that overlaps one is still wanted there.
+    pub fn lan_prefixes(&self) -> Vec<(IpAddr, u8)> {
+        self.tables().lan_prefixes()
+    }
+
     fn tables(&self) -> Arc<netinfo::Tables> {
         self.tables.get(|| {
-            let excluded = sync::read(&self.excluded);
-            netinfo::Tables::read(&excluded)
+            let excluded = sync::read(&self.excluded).clone();
+            netinfo::Tables::read(excluded)
         })
     }
 }
@@ -61,7 +67,8 @@ impl Platform for NativePlatform {
     }
 
     fn gateway(&self) -> Option<(Ipv4Addr, Ipv4Addr)> {
-        netinfo::gateway(&sync::read(&self.excluded).clone())
+        let excluded = sync::read(&self.excluded).clone();
+        netinfo::gateway(&excluded)
     }
 
     fn interface_for(&self, dest: IpAddr) -> Option<InterfaceInfo> {
@@ -74,11 +81,19 @@ impl Platform for NativePlatform {
 
     fn system_dns(&self) -> Option<Vec<SocketAddr>> {
         #[cfg(linux_host)]
-        return netinfo::system_upstreams(&sync::read(&self.tun_dns).clone());
+        {
+            let tun_dns = sync::read(&self.tun_dns).clone();
+            netinfo::system_upstreams(&tun_dns)
+        }
         #[cfg(target_os = "macos")]
-        return self.system_upstreams(netinfo::system_dns());
+        {
+            self.system_upstreams(netinfo::system_dns())
+        }
         #[cfg(windows)]
-        return netinfo::system_dns(&sync::read(&self.excluded).clone());
+        {
+            let excluded = sync::read(&self.excluded).clone();
+            netinfo::system_dns(&excluded)
+        }
         #[cfg(not(any(linux_host, target_os = "macos", windows)))]
         Some(netinfo::system_dns())
     }

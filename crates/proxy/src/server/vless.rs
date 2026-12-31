@@ -36,7 +36,7 @@ struct Account {
 }
 
 impl Vless {
-    pub(super) fn new(users: &[VlessUser]) -> Self {
+    pub(super) fn new(users: &[VlessUser], mux: Arc<MuxServe>) -> Self {
         let users: HashMap<_, _> = users
             .iter()
             .map(|entry| {
@@ -51,7 +51,7 @@ impl Vless {
             vision: users.values().any(|account| account.vision),
             users,
             decryption: None,
-            mux: Arc::default(),
+            mux,
         }
     }
 
@@ -61,12 +61,6 @@ impl Vless {
             None => None,
         };
         Ok(self)
-    }
-
-    /// The listener's `mux-option`; without it, sing-mux sessions neither pad nor run Brutal.
-    pub(super) fn with_mux(mut self, mux: Arc<MuxServe>) -> Self {
-        self.mux = mux;
-        self
     }
 }
 
@@ -417,7 +411,10 @@ mod tests {
             uuid: uuid.into(),
             flow: flow.into(),
         };
-        Vless::new(&[user("pat", PLAIN, ""), user("vic", VISION, FLOW_VISION)])
+        Vless::new(
+            &[user("pat", PLAIN, ""), user("vic", VISION, FLOW_VISION)],
+            Arc::default(),
+        )
     }
 
     /// A TCP request to 1.2.3.4:80 from `uuid`, with `flow` in its addons.

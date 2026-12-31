@@ -134,7 +134,7 @@ fn construct(def: &ProxyDef, opts: &OpenVpnOpts, ctx: &BuildCtx) -> Result<OpenV
     let egress = Egress::new(&def.name, &def.common);
     Ok(OpenVpn {
         shared: Arc::new(Shared {
-            info: egress.info(def.kind.outbound_kind(), &opts.server, opts.port, true),
+            info: egress.info(def, &opts.server, opts.port),
             egress,
             config: Arc::new(config),
             slot: SessionSlot::default(),

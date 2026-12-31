@@ -5,7 +5,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use async_trait::async_trait;
 use concord_common::{
-    Address, BoxStream, CoreError, DialCx, Initiator, IpVersion, Outbound, OutboundInfo, PacketBuf,
+    Address, BoxStream, CoreError, DialCx, IpVersion, Outbound, OutboundInfo, PacketBuf,
     PacketSession,
 };
 use concord_config::proxy::{ProxyDef, Socks5Opts};
@@ -15,7 +15,8 @@ use crate::addr_codec::SOCKS;
 use crate::ctx::{BuildCtx, BuildError};
 use crate::dgram::{Encoder, Opener, Prefix, ReadHeader, UdpRelay, Unframe, Watch};
 use crate::link::simple_link;
-use crate::node::Link;
+use crate::node::{Link, resolve_server};
+use crate::tlsmap::check_identity;
 
 const VERSION: u8 = 5;
 const CMD_CONNECT: u8 = 1;
@@ -146,19 +147,8 @@ impl Socks5 {
         if let Some(peer) = peer.filter(|_| !self.link.egress.is_via()) {
             return Ok(peer.ip());
         }
-        match &self.link.server {
-            Address::Socket(addr) => Ok(addr.ip()),
-            Address::Domain(host, _) => {
-                let found = cx
-                    .env
-                    .resolver
-                    .lookup(host, IpVersion::Ipv4Prefer, Initiator::Proxy)
-                    .await?;
-                found
-                    .first(IpVersion::Ipv4Prefer)
-                    .ok_or_else(|| concord_common::CoreError::IpNotFound(host.to_string()).into())
-            }
-        }
+        let server = resolve_server(cx, &self.link.server, IpVersion::Ipv4Prefer).await?;
+        Ok(server.ip())
     }
 }
 
@@ -230,15 +220,13 @@ pub(crate) fn build(
     if tls.server_name.is_empty() {
         tls.server_name.clone_from(&opts.server);
     }
+    if tls.enabled {
+        check_identity(&tls, ctx)?;
+    }
     let link = simple_link(def, &opts.server, opts.port, &tls, ctx)?;
     let auth = (!opts.username.is_empty()).then(|| (opts.username.clone(), opts.password.clone()));
     Ok(Arc::new(Socks5 {
-        info: link.egress.info(
-            def.kind.outbound_kind(),
-            &opts.server,
-            opts.port,
-            def.common.udp,
-        ),
+        info: link.egress.info(def, &opts.server, opts.port),
         link,
         auth,
     }))
@@ -253,7 +241,7 @@ mod tests {
     use super::*;
     use crate::testing::{outbound, send_round, test_env};
     use concord_common::PacketSessionExt as _;
-    use concord_common::{RecvBatch, recv_packet};
+    use concord_common::{Initiator, RecvBatch, recv_packet};
 
     #[cfg(unix)]
     #[tokio::test]
@@ -436,6 +424,34 @@ mod tests {
             .associate(&cx, &Address::new("203.0.113.9", 53))
             .await
             .unwrap()
+    }
+
+    #[tokio::test]
+    async fn the_relay_of_a_server_behind_a_dialer_proxy_is_at_its_ip4p_address() {
+        let node = serde_json::json!({
+            "name": "s", "type": "socks5", "server": "2001::fa0:a00:5", "port": 9,
+            "udp": true, "dialer-proxy": "hop",
+        });
+        let full = concord_config::Capabilities::full();
+        let def = concord_config::parse_proxy(node.as_object().unwrap(), &full).unwrap();
+        let tasks = crate::testing::test_tasks();
+        let link = Link::plain(&def, "2001::fa0:a00:5", 9, &tasks);
+        let node = Socks5 {
+            info: link.egress.info(&def, "2001::fa0:a00:5", 9),
+            link,
+            auth: None,
+        };
+        let platform = Arc::new(concord_platform::NativePlatform::new());
+        let sockets = Arc::new(concord_net::Sockets::new(platform));
+        sockets.set_ip4p(true);
+        let env = concord_common::DialEnv {
+            sockets,
+            ..test_env()
+        };
+        let cx = DialCx::new(&env, Initiator::Direct, None);
+        let hop = "127.0.0.1:1080".parse().unwrap();
+        let ip = node.server_ip(&cx, Some(hop)).await.unwrap();
+        assert_eq!(ip, IpAddr::from([10, 0, 0, 5]));
     }
 
     fn round() -> Vec<Vec<u8>> {

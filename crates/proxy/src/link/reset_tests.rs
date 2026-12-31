@@ -8,7 +8,7 @@ use concord_common::sync::lock;
 use concord_common::{
     Address, BoxStream, CoreError, DialCx, DialEnv, Initiator, NodeDialer, Outbound, PacketSession,
 };
-use concord_config::{Capabilities, ProxyParse, parse_proxy};
+use concord_config::{Capabilities, parse_proxy};
 use concord_tls::TrustStore;
 use serde_json::{Value, json};
 use tokio::io::{AsyncRead, AsyncWrite};
@@ -79,11 +79,7 @@ impl NodeDialer for Hop {
 }
 
 fn node(value: Value) -> Arc<dyn Outbound> {
-    let ProxyParse::Ok(def) =
-        parse_proxy(value.as_object().unwrap(), &Capabilities::full()).unwrap()
-    else {
-        panic!("quarantined: {value}");
-    };
+    let def = parse_proxy(value.as_object().unwrap(), &Capabilities::full()).unwrap();
     let ctx = BuildCtx::new(
         TrustStore::new(b"", Vec::new()),
         crate::testing::test_tasks(),

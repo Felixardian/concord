@@ -92,11 +92,7 @@ async fn xhttp_h3_talks_to_xray_in_all_three_modes() {
                 "server": "127.0.0.1", "port": front.port, "tls": false, "alpn": ["h2"]
             });
         }
-        let ProxyParse::Ok(def) =
-            parse_proxy(node.as_object().unwrap(), &Capabilities::full()).unwrap()
-        else {
-            panic!("quarantined");
-        };
+        let def = parse_proxy(node.as_object().unwrap(), &Capabilities::full()).unwrap();
         let outbound = build_outbound(
             &def,
             &BuildCtx::new(
@@ -233,11 +229,7 @@ async fn reality_browser_fingerprints_talk_to_xray() {
                     },
                 }),
             );
-            let ProxyParse::Ok(def) =
-                parse_proxy(node.as_object().unwrap(), &Capabilities::full()).unwrap()
-            else {
-                panic!("quarantined");
-            };
+            let def = parse_proxy(node.as_object().unwrap(), &Capabilities::full()).unwrap();
             let outbound = build_outbound(
                 &def,
                 &BuildCtx::new(

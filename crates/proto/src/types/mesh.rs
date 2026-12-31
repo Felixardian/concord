@@ -23,18 +23,30 @@ pub enum MeshState {
     Failed,
 }
 
-/// Where an interactive login stands.
+/// What `mesh.login` signs in with.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub enum MeshLoginBy {
+    /// A link the user opens.
+    #[default]
+    Link,
+    /// The configured auth key, even one a logout set aside. A refusal ends the login: it is
+    /// not sent again, and no link takes its place.
+    AuthKey,
+}
+
+/// Where a login stands.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "state", rename_all = "camelCase")]
 pub enum MeshLogin {
     /// None is under way.
     #[default]
     Idle,
-    /// A link has been asked for and has not arrived.
+    /// Under way, with no link to open yet.
     Fetching,
     /// The link the user has to open.
     Ready { url: String },
-    /// Why there is no link. `mesh.login` asks again; nothing else does.
+    /// Why. A bad key, a refusal or a browser login ends one by `authKey`; all else is retried.
     Failed { error: String },
 }
 
@@ -49,6 +61,12 @@ pub enum MeshPath {
 dto! {
     pub struct MeshParams {
         pub network: MeshNetwork,
+    }
+
+    pub struct MeshLoginParams {
+        pub network: MeshNetwork,
+        #[serde(default)]
+        pub by: MeshLoginBy,
     }
 
     pub struct MeshWatchParams {

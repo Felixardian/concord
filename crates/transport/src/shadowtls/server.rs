@@ -10,6 +10,7 @@ use std::sync::{Arc, Mutex};
 
 use aws_lc_rs::constant_time::verify_slices_are_equal;
 use concord_common::addr::join_host_port;
+use concord_common::plugin::ShadowTlsVersion;
 use concord_common::serve::HANDSHAKE_TIMEOUT;
 use concord_common::sync::lock;
 use concord_common::{BoxStream, PeekedStream};
@@ -29,13 +30,6 @@ const V2_FALLBACK_AFTER: usize = 2;
 /// Go's `io.Copy` buffer: the client hashes whole writes (`v2.go:52-64`).
 const V2_COPY: usize = 32 * 1024;
 const V2_HASH: usize = 8;
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum ShadowTlsVersion {
-    V1,
-    V2,
-    V3,
-}
 
 /// `wildcard-sni` (`server.go:263-273`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -89,7 +83,7 @@ enum V2 {
 
 /// `v2.go:39-80`: the hash before the last write still matches a client that read ahead.
 struct WriteSums {
-    mac: Option<HmacSha1>,
+    mac: HmacSha1,
     previous: Option<[u8; V2_HASH]>,
     wrote: bool,
 }
@@ -153,14 +147,14 @@ impl ShadowTlsServer {
             .unwrap_or(&self.options.handshake);
         let handshake = dial(target)?;
         let (mut from_handshake, mut to_handshake) = tokio::io::split(handshake);
-        let sums = Mutex::new(WriteSums {
-            mac: Some(new_hmac(self.options.password.as_bytes())),
-            previous: None,
-            wrote: false,
-        });
         let copying = Copying::default();
         let (mut from_client, mut to_client) = client.split();
         let (decided, ended) = {
+            let sums = Mutex::new(WriteSums {
+                mac: new_hmac(self.options.password.as_bytes()),
+                previous: None,
+                wrote: false,
+            });
             let mut down = pin!(hashing_copy(
                 &mut from_handshake,
                 &mut to_client,
@@ -193,7 +187,6 @@ impl ShadowTlsServer {
             V2::Hashed(request) => request,
             V2::Fallback => {
                 tracing::debug!("shadow-tls: no client hash, relaying");
-                lock(&sums).mac = None;
                 let up = async {
                     tokio::io::copy(&mut from_client, &mut to_handshake).await?;
                     to_handshake.shutdown().await
@@ -407,22 +400,16 @@ where
 
 impl WriteSums {
     fn wrote(&mut self, data: &[u8]) {
-        let Some(mac) = self.mac.as_mut() else {
-            return;
-        };
         if self.wrote {
-            self.previous = Some(mac.prefix());
+            self.previous = Some(self.mac.prefix());
         }
-        mac.update(data);
+        self.mac.update(data);
         self.wrote = true;
     }
 
     fn matches(&self, hash: &[u8]) -> bool {
-        let Some(mac) = self.mac.as_ref().filter(|_| self.wrote) else {
-            return false;
-        };
         let same = |sum: &[u8; V2_HASH]| verify_slices_are_equal(sum, hash).is_ok();
-        same(&mac.prefix()) || self.previous.as_ref().is_some_and(same)
+        self.wrote && (same(&self.mac.prefix()) || self.previous.as_ref().is_some_and(same))
     }
 }
 

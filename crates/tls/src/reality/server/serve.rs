@@ -15,11 +15,11 @@ use super::fallback::{self, relay};
 use super::hello::ClientHello;
 use super::limit::FallbackLimit;
 use super::mirror::{MAX_USELESS, MirroredHello, mirror_client_hello};
+use crate::record::RecordStream;
 use crate::server::ServeOutcome;
 use crate::tls13::finish::{
     FINISHED_TIMEOUT, Finished, FinishedDue, Refusal, complete_finished, read_finished,
 };
-use crate::tls13::stream::Tls13Stream;
 
 type Half<T> = (ReadHalf<T>, WriteHalf<T>);
 
@@ -42,7 +42,7 @@ pub(super) async fn serve(
     dest: BoxStream,
     server: &RealityServer,
     decided: oneshot::Sender<()>,
-) -> io::Result<ServeOutcome<Tls13Stream>> {
+) -> io::Result<ServeOutcome<RecordStream>> {
     let (mut client_read, client_write) = split(client);
     let (mut dest_read, mut dest_write) = split(dest);
     let mut buf = vec![0; REALITY_SIZE];
@@ -99,7 +99,7 @@ async fn authenticate(
     mirrored: MirroredHello,
     server: &RealityServer,
     decided: oneshot::Sender<()>,
-) -> io::Result<ServeOutcome<Tls13Stream>> {
+) -> io::Result<ServeOutcome<RecordStream>> {
     let let_in = ClientHello::parse(&mirrored.message).and_then(|hello| {
         let auth_key = server.auth.authenticate(&hello, || unix(&server.clock))?;
         Some((hello, auth_key))
@@ -150,7 +150,7 @@ async fn fall_back(
     mut dest: Half<BoxStream>,
     saved: Vec<u8>,
     server: &RealityServer,
-) -> io::Result<ServeOutcome<Tls13Stream>> {
+) -> io::Result<ServeOutcome<RecordStream>> {
     relay(
         (&mut client.0, &mut client.1),
         (&mut dest.0, &mut dest.1),
@@ -235,7 +235,7 @@ mod tests {
     const SHORT_ID: [u8; 8] = [0x5e, 0x77, 0, 0, 0, 0, 0, 0];
 
     struct Served {
-        serve: JoinHandle<io::Result<ServeOutcome<Tls13Stream>>>,
+        serve: JoinHandle<io::Result<ServeOutcome<RecordStream>>>,
         client: DuplexStream,
         dest: DuplexStream,
         hello: Vec<u8>,
@@ -331,8 +331,8 @@ mod tests {
     }
 
     async fn ended(
-        serve: JoinHandle<io::Result<ServeOutcome<Tls13Stream>>>,
-    ) -> io::Result<ServeOutcome<Tls13Stream>> {
+        serve: JoinHandle<io::Result<ServeOutcome<RecordStream>>>,
+    ) -> io::Result<ServeOutcome<RecordStream>> {
         let ended = tokio::time::timeout(Duration::from_secs(60), serve).await;
         ended.expect("serve went on").unwrap()
     }

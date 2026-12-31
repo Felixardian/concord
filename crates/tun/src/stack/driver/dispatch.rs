@@ -3,6 +3,7 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
 use concord_common::{Network, PacketBuf, RoundPayload, UdpPayload};
+use concord_netstack::icmp::build_port_unreachable;
 use concord_netstack::wire::{
     DropReason, IpView, L4Checksum, L4Kind, Parsed, UDP_HEADER, UdpView, build_echo_reply,
     parse_packet, parse_udp, parse_udp_unverified,
@@ -49,7 +50,7 @@ impl QueueRole {
             return if syn { Route::Reserved } else { Route::Local };
         }
         if !queues.forward(owner, packet) {
-            stats.rx_handoff.fetch_add(1, Ordering::Relaxed);
+            stats.count_drop();
         }
         Route::Forwarded
     }
@@ -98,8 +99,8 @@ impl<D: Device> Driver<D> {
     ) -> bool {
         let parsed = match parse_packet(packet) {
             Ok(parsed) => parsed,
-            Err(reason) => {
-                self.pool.stats.count_drop(reason);
+            Err(_) => {
+                self.pool.stats.count_drop();
                 return false;
             }
         };
@@ -108,7 +109,10 @@ impl<D: Device> Driver<D> {
             Parsed::Fragment(view) => view.dst,
         };
         if self.options.broadcast == Some(dst) {
-            self.pool.stats.count_drop(DropReason::Martian);
+            self.pool.stats.count_drop();
+            return false;
+        }
+        if self.options.refuse_ipv6 && dst.is_ipv6() && self.refuse(&parsed) {
             return false;
         }
         match parsed {
@@ -122,6 +126,30 @@ impl<D: Device> Driver<D> {
                 whole.is_some_and(|whole| self.on_reassembled(whole))
             }
         }
+    }
+
+    /// False for TCP, whose connections `on_tcp` does not admit.
+    fn refuse(&mut self, parsed: &Parsed<'_>) -> bool {
+        let udp = match parsed {
+            Parsed::Packet(view) if view.kind == L4Kind::Tcp => return false,
+            Parsed::Packet(view) if view.kind == L4Kind::Udp => view,
+            _ => {
+                self.pool.stats.count_drop();
+                return true;
+            }
+        };
+        if self.tcp.may_refuse()
+            && let Some(mut slot) = self.pool.take_free()
+        {
+            match build_port_unreachable(&mut slot.buf, udp.packet) {
+                Some(len) => {
+                    slot.len = len;
+                    self.pool.push_filled(slot);
+                }
+                None => self.pool.release(slot),
+            }
+        }
+        true
     }
 
     fn on_reassembled(&mut self, mut whole: PacketBuf) -> bool {
@@ -148,8 +176,8 @@ impl<D: Device> Driver<D> {
                 self.on_udp(src, dst, UdpPayload::Owned(whole));
                 true
             }
-            Err(reason) => {
-                self.pool.stats.count_drop(reason);
+            Err(_) => {
+                self.pool.stats.count_drop();
                 false
             }
         }
@@ -182,7 +210,7 @@ impl<D: Device> Driver<D> {
                     };
                     self.on_udp(src, dst, payload);
                 }
-                Err(reason) => self.pool.stats.count_drop(reason),
+                Err(_) => self.pool.stats.count_drop(),
             },
             L4Kind::Tcp => self.on_tcp(view, gather),
         }
@@ -259,7 +287,7 @@ impl<D: Device> Driver<D> {
         let tx_empty = self.tx_empty();
         let arrival = match self.tcp.arrival(view.src, view.dst, view.l4) {
             Ok(arrival) => arrival,
-            Err(reason) => return self.pool.stats.count_drop(reason),
+            Err(_) => return self.pool.stats.count_drop(),
         };
         let reserved = if let Some((local, remote, syn)) = arrival.unbound() {
             match self
@@ -274,15 +302,14 @@ impl<D: Device> Driver<D> {
             None
         };
         let dns = self.options.dns.as_deref();
+        let refuses = self.options.refuse_ipv6 && view.dst.is_ipv6();
         let mut egress = PoolEgress::new(&self.pool, &self.dev, tx_empty);
         let result = arrival.deliver(
             &mut egress,
-            |_, local| {
-                Admit::Accept(if Self::hijacks(dns, local) {
-                    TAG_DNS
-                } else {
-                    TAG_FLOW
-                })
+            |_, local| match Self::hijacks(dns, local) {
+                _ if refuses => Admit::Reject,
+                true => Admit::Accept(TAG_DNS),
+                false => Admit::Accept(TAG_FLOW),
             },
             gather,
         );
@@ -292,12 +319,8 @@ impl<D: Device> Driver<D> {
         {
             queues.release_unopened(&key, *index);
         }
-        match result {
-            TcpInput::Refused => {
-                self.pool.stats.tcp_refused.fetch_add(1, Ordering::Relaxed);
-            }
-            TcpInput::Dropped(reason) => self.pool.stats.count_drop(reason),
-            TcpInput::Handled | TcpInput::Opened | TcpInput::Reset => {}
+        if result == TcpInput::Refused {
+            self.pool.stats.tcp_refused.fetch_add(1, Ordering::Relaxed);
         }
     }
 

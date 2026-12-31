@@ -702,9 +702,9 @@ async fn reuse_connection_closes_after_idle_timeout() {
     closes_after(
         client,
         tracked,
-        concord_transport::server::IDLE,
+        REUSE_IDLE,
         "idle reuse conn closed too early",
-        "idle reuse conn did not close promptly after IDLE",
+        "idle reuse conn did not close promptly after REUSE_IDLE",
     )
     .await;
 }

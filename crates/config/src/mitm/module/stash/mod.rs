@@ -9,7 +9,7 @@ use std::collections::HashSet;
 use serde_json::{Map, Value};
 
 use super::arguments::{ArgumentDef, ArgumentKind, Arguments};
-use super::network::dns_server;
+use super::network::{bootstrap_server, dns_server};
 use super::rule::{Refusal, RuleReader};
 use super::source::{ListMark, numbered, section_name};
 use super::surge::Reader;
@@ -463,20 +463,23 @@ fn read_dns(
             };
             ListEdit::of(mark, false, values)
         };
-        let servers = |items: &[String]| -> Result<Vec<String>, Unreadable> {
+        let servers = |items: &[String],
+                       read: fn(&str) -> Option<String>|
+         -> Result<Vec<String>, Unreadable> {
             if items.is_empty() {
                 return Err(Unreadable(format!("{key} lists no server")));
             }
             items
                 .iter()
-                .map(|item| dns_server(item.trim()).ok_or_else(|| Unreadable(item.clone())))
+                .map(|item| read(item).ok_or_else(|| Unreadable(item.clone())))
                 .collect()
         };
         let read = match (key.as_str(), value) {
-            ("nameserver", _) => servers(&items).map(|list| out.nameserver = Some(edit(list))),
-            ("default-nameserver", _) => {
-                servers(&items).map(|list| out.default_nameserver = Some(edit(list)))
+            ("nameserver", _) => {
+                servers(&items, dns_server).map(|list| out.nameserver = Some(edit(list)))
             }
+            ("default-nameserver", _) => servers(&items, bootstrap_server)
+                .map(|list| out.default_nameserver = Some(edit(list))),
             ("fake-ip-filter", Value::Null | Value::Object(_)) => {
                 Err(Unreadable("fake-ip-filter is not a list".to_string()))
             }
@@ -484,21 +487,21 @@ fn read_dns(
                 out.fake_ip_filter = Some(edit(items));
                 Ok(())
             }
-            ("nameserver-policy", Value::Object(policy)) => {
-                policy.iter().try_for_each(|(domain, value)| {
+            ("nameserver-policy", Value::Object(policy)) => policy
+                .iter()
+                .map(|(domain, value)| {
                     let listed = match value {
                         Value::Array(items) => items.iter().map(text_of).collect(),
                         other => vec![text_of(other)],
                     };
-                    let values = servers(&listed)?;
-                    out.policy.push(DomainEntry {
+                    Ok(DomainEntry {
                         domain: domain.clone(),
-                        values,
+                        values: servers(&listed, dns_server)?,
                         line,
-                    });
-                    Ok(())
+                    })
                 })
-            }
+                .collect::<Result<_, _>>()
+                .map(|entries| out.policy = entries),
             _ => {
                 reader.ignore(line, IgnoreReason::Setting, Some(format!("dns.{key}")));
                 continue;

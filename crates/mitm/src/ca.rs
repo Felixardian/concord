@@ -82,14 +82,28 @@ struct Leaf {
     configs: Mutex<Vec<Arc<ServerConfig>>>,
 }
 
-#[derive(Default)]
 struct LeafCache {
+    size: usize,
     der_bytes: usize,
     leaves: HashMap<String, (Arc<Leaf>, u64)>,
     tick: u64,
 }
 
 impl LeafCache {
+    fn new(size: usize) -> LeafCache {
+        LeafCache {
+            size,
+            der_bytes: 0,
+            leaves: HashMap::new(),
+            tick: 0,
+        }
+    }
+
+    fn resize(&mut self, size: usize) {
+        self.size = size;
+        self.evict();
+    }
+
     fn get(&mut self, host: &str, now: OffsetDateTime) -> Option<Arc<Leaf>> {
         self.tick += 1;
         let tick = self.tick;
@@ -102,14 +116,18 @@ impl LeafCache {
         Some(leaf.clone())
     }
 
-    fn insert(&mut self, host: String, leaf: Arc<Leaf>, size: usize) {
+    fn insert(&mut self, host: String, leaf: Arc<Leaf>) {
         self.tick += 1;
         let bytes = leaf.der.len();
         if let Some((old, _)) = self.leaves.insert(host, (leaf, self.tick)) {
             self.der_bytes -= old.der.len();
         }
         self.der_bytes += bytes;
-        while self.leaves.len() > size.max(1) {
+        self.evict();
+    }
+
+    fn evict(&mut self) {
+        while self.leaves.len() > self.size.max(1) {
             let oldest = self
                 .leaves
                 .iter()
@@ -163,7 +181,6 @@ pub struct Ca {
     leaf_key: LeafKey,
     leaves: Mutex<LeafCache>,
     inflight: Mutex<HashMap<String, watch::Receiver<Option<LeafOutcome>>>>,
-    cache_size: AtomicUsize,
     retired: CancellationToken,
     sessions: Sessions,
     next_leaf: AtomicUsize,
@@ -194,7 +211,7 @@ impl Ca {
     }
 
     pub fn set_cache_size(&self, size: usize) {
-        self.cache_size.store(size, Ordering::Relaxed);
+        lock(&self.leaves).resize(size);
     }
 
     #[cfg(test)]
@@ -272,8 +289,7 @@ impl Ca {
     }
 
     fn cache_leaf(&self, host: String, leaf: Arc<Leaf>) {
-        let size = self.cache_size.load(Ordering::Relaxed);
-        lock(&self.leaves).insert(host, leaf, size);
+        lock(&self.leaves).insert(host, leaf);
     }
 
     fn leaf(&self, host: &str) -> Result<Arc<Leaf>, CaError> {
@@ -459,9 +475,10 @@ fn parse_ca(cert_pem: &str, key_pem: &str) -> Result<Ca, CaError> {
             pair: leaf_pair,
             signing,
         },
-        leaves: Mutex::default(),
+        leaves: Mutex::new(LeafCache::new(
+            crate::limits::DEFAULT_CERTIFICATE_CACHE as usize,
+        )),
         inflight: Mutex::default(),
-        cache_size: AtomicUsize::new(crate::limits::DEFAULT_CERTIFICATE_CACHE as usize),
         retired: CancellationToken::new(),
         sessions: Sessions::new(),
         next_leaf: AtomicUsize::new(0),
@@ -972,6 +989,20 @@ mod tests {
     }
 
     #[test]
+    fn a_smaller_leaf_cache_drops_what_no_longer_fits_at_once() {
+        let (_dir, home) = home();
+        let authority = Authority::new(home);
+        let ca = authority.renew().unwrap();
+        for host in ["a.test", "b.test", "c.test"] {
+            ca.leaf(host).unwrap();
+        }
+        let a = ca.leaf("a.test").unwrap();
+        authority.set_cache_size(1);
+        assert_eq!(authority.leaf_memory(), Some((1, a.der.len())));
+        assert!(Arc::ptr_eq(&a, &ca.leaf("a.test").unwrap()));
+    }
+
+    #[test]
     fn a_panicked_holder_leaves_the_leaf_cache_and_the_ca_load_working() {
         let (_dir, home) = home();
         let ca = generate_ca(&home).unwrap();
@@ -1263,8 +1294,8 @@ mod tests {
         let ca = generate_ca(&home).unwrap();
         let base = OffsetDateTime::now_utc();
         let issued = Arc::new(ca.issue("renew-boundary.test", base).unwrap());
-        let mut cache = LeafCache::default();
-        cache.insert("renew-boundary.test".into(), issued.clone(), 4);
+        let mut cache = LeafCache::new(4);
+        cache.insert("renew-boundary.test".into(), issued.clone());
 
         let almost = base + Duration::days(15) - Duration::seconds(1);
         assert!(cache.get("renew-boundary.test", almost).is_some());

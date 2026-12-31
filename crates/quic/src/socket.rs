@@ -611,7 +611,11 @@ mod tests {
     use tokio::sync::oneshot::{self, error::TryRecvError};
 
     use super::*;
-    use crate::obfs::{Salamander, WeChat, XPlus};
+    use crate::obfs::{GeckoOptions, Salamander, WeChat, XPlus};
+
+    fn gecko() -> Gecko {
+        Gecko::new(&GeckoOptions::new(b"pw".to_vec(), 0, 0).unwrap())
+    }
 
     const PAUSED_RECV_LIMIT: Duration = Duration::from_secs(1);
     const REAL_RECV_LIMIT: Duration = Duration::from_secs(5);
@@ -1344,7 +1348,7 @@ mod tests {
         let send = |kind| {
             let socket = WrappedSocket::new(
                 Arc::new(OneThenFails(kind, AtomicUsize::new(0))),
-                Obfs::Gecko(Mutex::new(Gecko::new(b"pw", 0, 0).unwrap())),
+                Obfs::Gecko(Mutex::new(gecko())),
                 None,
                 &concord_common::Tasks::current(Default::default(), Default::default()),
             );
@@ -1364,7 +1368,6 @@ mod tests {
     #[tokio::test]
     async fn coalesced_datagrams_open_side_by_side_with_a_short_last_one() {
         let data: Vec<u8> = (0..4300).map(|i| (i % 251) as u8 & 0x7f).collect();
-        let gecko = || Gecko::new(b"pw", 0, 0).unwrap();
         let seal = |index| -> Option<Box<dyn Seal>> {
             match index {
                 0 => Some(Box::new(Salamander::new(b"pw"))),

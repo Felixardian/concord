@@ -2,6 +2,7 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 
 use concord_common::{FlowHandler, Tasks};
+use concord_config::general::Credential;
 use concord_inbound::{ListenSpec, Listeners, NamedListener, PlatformTransparent, TlsDialer};
 use concord_platform::Platform;
 use concord_tunnel::Runtime;
@@ -33,7 +34,7 @@ impl ListenerSet {
 
     /// Taken at the next hand-over, as is the system proxy's address.
     pub(super) fn set_credential(&mut self, line: &str) {
-        self.credential = concord_inbound::parse_credential(line);
+        self.credential = Credential::parse(line).map(|c| (c.user, c.pass));
     }
 
     pub(super) fn system_proxy(&self) -> Option<SocketAddr> {

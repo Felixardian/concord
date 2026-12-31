@@ -247,7 +247,7 @@ mod tests {
         CertificateParams, DistinguishedName, KeyPair, PKCS_ECDSA_P256_SHA256, SerialNumber,
     };
 
-    use super::super::server::SIG_ECDSA_P256_SHA256;
+    use super::super::cert::SCHEME_ECDSA_P256_SHA256;
     use super::*;
     use crate::fingerprints::{GROUP_X25519, GROUP_X25519_MLKEM768};
     use crate::tls13::schedule::{finished_verify_data, handshake_secrets};
@@ -320,7 +320,7 @@ mod tests {
                 sni: "sq.test",
                 suites: &[0x1301],
                 groups: &[GROUP_X25519],
-                sig_algs: &[SIG_ECDSA_P256_SHA256],
+                sig_algs: &[SCHEME_ECDSA_P256_SHA256],
                 shares: &[],
                 quic_tp: Some(VALID_QUIC_TP),
                 versions: &[TLS13],

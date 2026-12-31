@@ -220,6 +220,7 @@ pub(crate) fn vpn_options(
         device: Some(concord_common::PRODUCT_NAME.to_owned()),
         mtu: tun.mtu.filter(|mtu| *mtu != 0).unwrap_or(DEFAULT_MTU),
         auto_route: false,
+        refuse_ipv6: tun.refuse_ipv6,
         ..TunOptions::default()
     };
     for address in tun.address.iter().map(|address| address.trim()) {
@@ -289,11 +290,7 @@ pub(crate) fn start_runner(
         options,
         source,
         TunDeps {
-            sink: Arc::new(HandlerSink::new(
-                handler,
-                &options.inbound_name,
-                tasks.clone(),
-            )),
+            sink: Arc::new(HandlerSink::new(handler, tasks.clone())),
             dns: Some(tunnel.live_dns()),
             congestion,
             exclusion: hooks.exclusion,
@@ -341,6 +338,7 @@ pub struct InheritedTun {
     pub mtu: Option<u32>,
     pub address: Vec<String>,
     pub dns: Vec<String>,
+    pub refuse_ipv6: bool,
     pub congestion_controller: Option<String>,
 }
 
@@ -494,6 +492,7 @@ mod tests {
             mtu: Some(1480),
             address: vec!["172.19.0.1/30".into(), " fdfe:dcba:9876::1/126".into()],
             dns: vec!["172.19.0.2".into()],
+            refuse_ipv6: true,
             congestion_controller: Some("bbr".into()),
         };
         let (options, _) = vpn_options(&tun, &ResourceProfile::default()).unwrap();
@@ -507,6 +506,7 @@ mod tests {
         assert_eq!(options.inet6_address.len(), 1);
         assert_eq!(options.dns_hijack, vec!["172.19.0.2:53".to_string()]);
         assert!(!options.auto_route);
+        assert!(options.refuse_ipv6);
     }
 
     #[test]
@@ -536,6 +536,7 @@ mod tests {
                 mtu: None,
                 address: Vec::new(),
                 dns: Vec::new(),
+                refuse_ipv6: false,
                 congestion_controller: None,
             };
             let (handed, _) = vpn_options(&tun, &resources).unwrap();
@@ -551,6 +552,7 @@ mod tests {
                 mtu: None,
                 address: vec![address.into()],
                 dns: vec![dns.into()],
+                refuse_ipv6: false,
                 congestion_controller: None,
             };
             vpn_options(&tun, &ResourceProfile::default()).is_err()
@@ -568,6 +570,7 @@ mod tests {
                 mtu,
                 address: Vec::new(),
                 dns: Vec::new(),
+                refuse_ipv6: false,
                 congestion_controller: None,
             };
             assert_eq!(

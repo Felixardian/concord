@@ -1,11 +1,10 @@
-use concord_config::proxy::{Capabilities, ProxyKind, ProxyParse, parse_proxy};
+use concord_config::proxy::{Capabilities, ProxyKind, parse_proxy};
 use serde_json::{Value, json};
 
 use super::config::{DEFAULT_MTU, mtu, render, static_ipv4};
 
 fn opts(node: Value) -> concord_config::proxy::EasyTierOpts {
-    let Ok(ProxyParse::Ok(def)) = parse_proxy(node.as_object().unwrap(), &Capabilities::full())
-    else {
+    let Ok(def) = parse_proxy(node.as_object().unwrap(), &Capabilities::full()) else {
         panic!("the node does not parse");
     };
     let ProxyKind::EasyTier(opts) = def.kind else {
@@ -157,8 +156,7 @@ async fn two_nodes_exchange_routes_and_packets() {
             "hostname": name, "ipv4": ipv4, "disable-p2p": true,
         });
         map[extra.0] = extra.1;
-        let Ok(ProxyParse::Ok(def)) = parse_proxy(map.as_object().unwrap(), &Capabilities::full())
-        else {
+        let Ok(def) = parse_proxy(map.as_object().unwrap(), &Capabilities::full()) else {
             panic!("{name} does not parse");
         };
         crate::build_outbound(&def, &ctx).unwrap()
@@ -226,11 +224,10 @@ fn node_def(extra: Value) -> concord_config::proxy::ProxyDef {
     for (key, value) in extra.as_object().unwrap() {
         map[key] = value.clone();
     }
-    let Ok(ProxyParse::Ok(def)) = parse_proxy(map.as_object().unwrap(), &Capabilities::full())
-    else {
+    let Ok(def) = parse_proxy(map.as_object().unwrap(), &Capabilities::full()) else {
         panic!("the node does not parse");
     };
-    *def
+    def
 }
 
 struct Holds(std::net::IpAddr);
@@ -544,6 +541,10 @@ async fn a_udp_session_resolves_names_with_the_session_resolver() {
         .await
         .expect("the node never came up");
     assert!(session.is_ok(), "{:?}", session.err());
+    let unknown = Address::new("nowhere.invalid", 53);
+    let failed = node.associate(&cx, &unknown).await.err().unwrap();
+    let failed = failed.to_string();
+    assert_eq!(failed.matches("can't resolve ip").count(), 1, "{failed}");
     drop((session, node));
     assert!(tracked.ended_within(Duration::from_secs(20)).await);
 }

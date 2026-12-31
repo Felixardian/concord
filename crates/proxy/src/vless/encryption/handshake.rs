@@ -82,7 +82,7 @@ impl Client {
             return Ok(Encrypted::new(io, session));
         }
         let nfs_aead = Aead::new(&iv, &nfs, aes)?;
-        self.full_handshake(&mut io, hello, nfs_aead, nfs, iv, aes)
+        self.full_handshake(&mut io, hello, nfs_aead, nfs, iv)
             .await
             .map(|session| Encrypted::new(io, session))
     }
@@ -120,7 +120,6 @@ impl Client {
         mut nfs_aead: Aead,
         nfs: Vec<u8>,
         iv: [u8; IV_LEN],
-        aes: bool,
     ) -> io::Result<Session> {
         let mlkem = DecapsulationKey::generate(&ML_KEM_768).map_err(invalid)?;
         let xsecret = x25519_from_raw(&rand::rng().random::<[u8; X25519_KEY_LEN]>())?;
@@ -142,8 +141,8 @@ impl Client {
         let xshared = x25519_agree(&xsecret, &xpublic, "invalid server X25519 key")?;
         let pfs = make_pfs_secret(shared.as_ref(), &xshared)?;
         let united = unite_secrets(&pfs, &nfs);
-        let send = Aead::new(&public, &united, aes)?;
-        let mut recv = Aead::new(&reply, &united, aes)?;
+        let send = Aead::new(&public, &united, nfs_aead.uses_aes())?;
+        let mut recv = Aead::new(&reply, &united, nfs_aead.uses_aes())?;
         let mut ticket = vec![0; SEALED_TICKET_SIZE];
         io.read_exact(&mut ticket).await?;
         recv.open(&mut ticket, &[])?;

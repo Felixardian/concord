@@ -176,16 +176,8 @@ impl BufferedTls {
             Backend::Boring { mut stream, slot } => {
                 match boring_backend::handoff(stream.ssl(), &slot) {
                     Ok(Some((keys, alpn))) => {
-                        let placeholder: BoxStream = Box::new(tokio::io::duplex(1).0);
-                        let io = std::mem::replace(stream.get_mut(), RecordIo::new(placeholder));
                         split_event("boring", "native", "quiescent");
-                        Ok(Ok(RecordStream::new(
-                            io,
-                            keys,
-                            alpn,
-                            Vec::new(),
-                            Vec::new(),
-                        )))
+                        Ok(Ok(boring_backend::take_record(&mut stream, keys, alpn)))
                     }
                     Ok(None) => {
                         split_event("boring", "fallback", "buffered-or-ineligible");

@@ -111,6 +111,10 @@ impl Encoder for Frames {
         2
     }
 
+    fn has_one_destination(&self) -> bool {
+        true
+    }
+
     fn encode(&self, packet: &mut PacketBuf, target: &Address) -> io::Result<()> {
         if target != &self.0 {
             return Err(io::Error::new(

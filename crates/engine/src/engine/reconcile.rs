@@ -92,8 +92,8 @@ impl Engine {
     }
 
     pub(super) fn note_mesh(committed: concord_mesh::Committed) {
-        if let concord_mesh::Committed::AppliedWithFault(reason) = committed {
-            tracing::error!("[Tailscale] the node did not take the change: {reason}");
+        if committed == concord_mesh::Committed::AppliedWithFault {
+            tracing::error!("[Tailscale] the node did not take the change: start refused");
         }
     }
 

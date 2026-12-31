@@ -49,7 +49,7 @@ fn key(text: &str, what: &str) -> Result<[u8; 32], BuildError> {
         .decode(text.trim())
         .map_err(|err| BuildError::invalid(format!("decode {what}: {err}")))?;
     <[u8; 32]>::try_from(bytes.as_slice())
-        .map_err(|_| BuildError::invalid(format!("decode {what}: key must be 32 bytes")))
+        .map_err(|_| BuildError::unavailable(format!("decode {what}: key must be 32 bytes")))
 }
 
 fn network(text: &str, default_prefix: u8) -> Result<IpNetwork, BuildError> {
@@ -59,7 +59,7 @@ fn network(text: &str, default_prefix: u8) -> Result<IpNetwork, BuildError> {
         format!("{text}/{default_prefix}")
     };
     IpNetwork::from_str(&with_prefix)
-        .map_err(|err| BuildError::invalid(format!("parse {text:?}: {err}")))
+        .map_err(|err| BuildError::unavailable(format!("parse {text:?}: {err}")))
 }
 
 fn host_prefix(text: &str) -> u8 {

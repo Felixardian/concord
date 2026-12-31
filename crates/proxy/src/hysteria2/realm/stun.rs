@@ -3,9 +3,12 @@ use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::time::Duration;
 
+use concord_common::{Address, HostResolver, Initiator, IpVersion};
 use rand::RngExt;
 use tokio::net::UdpSocket;
 use tokio::time::{Instant, timeout_at};
+
+use super::DEFAULT_STUN_PORT;
 
 const COOKIE: u32 = 0x2112_A442;
 const HEADER: usize = 20;
@@ -128,6 +131,29 @@ async fn collect(
     Ok(found)
 }
 
+/// The addresses of one configured server; without a resolver a name has none.
+pub(crate) async fn resolve(
+    server: &str,
+    resolver: Option<&dyn HostResolver>,
+) -> io::Result<Vec<SocketAddr>> {
+    let (host, port) = match Address::parse(server) {
+        Some(Address::Socket(addr)) => return Ok(vec![addr]),
+        Some(Address::Domain(host, port)) => (host.to_string(), port),
+        None => (server.to_owned(), DEFAULT_STUN_PORT),
+    };
+    if let Ok(ip) = host.trim_matches(['[', ']']).parse::<IpAddr>() {
+        return Ok(vec![SocketAddr::new(ip.to_canonical(), port)]);
+    }
+    let Some(resolver) = resolver else {
+        return Ok(Vec::new());
+    };
+    let found = resolver
+        .lookup(&host, IpVersion::Dual, Initiator::Proxy)
+        .await?;
+    let ips = found.v4.into_iter().chain(found.v6);
+    Ok(ips.map(|ip| SocketAddr::new(ip, port)).collect())
+}
+
 /// Binding requests to every server from `socket`, retried up to three times
 /// with growing waits, and every distinct address any server saw it at.
 pub(super) async fn discover(
@@ -242,6 +268,44 @@ mod tests {
             mapped_address(&response, &id),
             Some("192.0.2.5:4000".parse().unwrap())
         );
+    }
+
+    struct OneName;
+
+    #[async_trait::async_trait]
+    impl HostResolver for OneName {
+        async fn lookup(
+            &self,
+            host: &str,
+            _version: IpVersion,
+            _initiator: Initiator,
+        ) -> io::Result<concord_common::LookupIps> {
+            if host != "stun.test" {
+                return Err(io::ErrorKind::NotFound.into());
+            }
+            Ok(concord_common::LookupIps {
+                v4: vec!["192.0.2.1".parse().unwrap()],
+                v6: vec!["2001:db8::1".parse().unwrap()],
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn a_server_resolves_with_or_without_a_port() {
+        for (server, wanted) in [
+            ("192.0.2.9:99", vec!["192.0.2.9:99"]),
+            ("192.0.2.9", vec!["192.0.2.9:3478"]),
+            ("[2001:db8::9]", vec!["[2001:db8::9]:3478"]),
+            ("[::ffff:192.0.2.9]", vec!["192.0.2.9:3478"]),
+            ("stun.test:99", vec!["192.0.2.1:99", "[2001:db8::1]:99"]),
+            ("stun.test", vec!["192.0.2.1:3478", "[2001:db8::1]:3478"]),
+        ] {
+            let found = resolve(server, Some(&OneName)).await.unwrap();
+            let found: Vec<_> = found.iter().map(ToString::to_string).collect();
+            assert_eq!(found, wanted, "{server}");
+        }
+        assert!(resolve("gone.test", Some(&OneName)).await.is_err());
+        assert!(resolve("stun.test", None).await.unwrap().is_empty());
     }
 
     #[test]

@@ -39,11 +39,10 @@ use std::sync::Arc;
 
 use concord_common::serve::{HANDSHAKE_TIMEOUT, OnUdp, Protocol, StreamService};
 use concord_common::{BoxStream, ClockOffset, HostResolver, InboundKind, Tasks};
-use concord_config::listener::{ListenerKind, SimpleObfsMode};
+use concord_config::listener::ListenerKind;
 use concord_platform::HomeDir;
 use concord_tls::TrustStore;
 use concord_tls::server::{JlsReplays, RealityReplays, ServerTlsError};
-use concord_transport::ObfsMode;
 use tokio::io::BufReader;
 
 use self::certs::TlsSetup;
@@ -175,16 +174,14 @@ pub fn build(
         ListenerKind::Trojan(server) => {
             let front = Front::build(&server.security, &server.carriers, env)?;
             let kept = env.kept();
-            let conn = trojan::Trojan::new(&server.users)
-                .with_ss(server.ss.as_ref(), &kept.trojan_salts)?
-                .with_mux(MuxServe::new(&server.mux));
+            let conn = trojan::Trojan::new(&server.users, MuxServe::new(&server.mux))
+                .with_ss(server.ss.as_ref(), &kept.trojan_salts)?;
             (InboundKind::Trojan, Fronted::service(front, conn))
         }
         ListenerKind::Vless(server) => {
             let front = Front::build(&server.security, &server.carriers, env)?;
-            let conn = vless::Vless::new(&server.users)
-                .with_decryption(server.decryption.as_deref())?
-                .with_mux(MuxServe::new(&server.mux));
+            let conn = vless::Vless::new(&server.users, MuxServe::new(&server.mux))
+                .with_decryption(server.decryption.as_deref())?;
             (InboundKind::Vless, Fronted::service(front, conn))
         }
         ListenerKind::AnyTls(server) => {
@@ -196,9 +193,12 @@ pub fn build(
         }
         ListenerKind::Vmess(server) => {
             let front = Front::build(&server.security, &server.carriers, env)?;
-            let conn =
-                vmess::Vmess::new(&server.users, env.kept().vmess.clone(), env.clock.clone())
-                    .with_mux(MuxServe::new(&server.mux));
+            let conn = vmess::Vmess::new(
+                &server.users,
+                env.kept().vmess.clone(),
+                env.clock.clone(),
+                MuxServe::new(&server.mux),
+            );
             (InboundKind::Vmess, Fronted::service(front, conn))
         }
         ListenerKind::Shadowsocks(server) => {
@@ -300,13 +300,6 @@ fn unread(buffered: BufReader<BoxStream>) -> BoxStream {
 /// A request's user as `IN-USER` matches it; a nameless one matches none.
 fn user(name: &str) -> Option<Arc<str>> {
     (!name.is_empty()).then(|| Arc::from(name))
-}
-
-fn obfs_mode(mode: SimpleObfsMode) -> ObfsMode {
-    match mode {
-        SimpleObfsMode::Http => ObfsMode::Http,
-        SimpleObfsMode::Tls => ObfsMode::Tls,
-    }
 }
 
 /// Bounds reading a request header, as the listener bounds the front.

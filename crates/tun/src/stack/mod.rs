@@ -57,9 +57,9 @@ pub struct HandlerSink {
 
 impl HandlerSink {
     /// The handler runs in the runtime of `tasks`, whichever thread the stack calls from.
-    pub fn new(handler: Arc<dyn FlowHandler>, inbound_name: &str, tasks: Tasks) -> Self {
+    pub fn new(handler: Arc<dyn FlowHandler>, tasks: Tasks) -> Self {
         let mut inbound = InboundInfo::new(InboundKind::Tun);
-        inbound.name = Arc::from(inbound_name);
+        inbound.name = Arc::from("DEFAULT-TUN");
         HandlerSink {
             handler,
             inbound,
@@ -129,6 +129,8 @@ pub struct StackOptions {
     pub broadcast: Option<IpAddr>,
     pub udp_timeout: Duration,
     pub disable_icmp_forwarding: bool,
+    /// Answers IPv6 as sing-tun answers what it rejects (`flow_reject.go:10-23`).
+    pub refuse_ipv6: bool,
     pub congestion: Congestion,
     pub dns: Option<Arc<DnsConfig>>,
     pub stats: Arc<StackStats>,
@@ -144,6 +146,7 @@ impl StackOptions {
             broadcast: None,
             udp_timeout: crate::options::UDP_TIMEOUT,
             disable_icmp_forwarding: false,
+            refuse_ipv6: false,
             congestion: Congestion::Cubic,
             dns: None,
             stats: Arc::default(),
@@ -234,14 +237,13 @@ mod tests {
         let seen = Arc::new(Seen(std::sync::Mutex::new(None)));
         let sink = HandlerSink::new(
             seen.clone(),
-            "tun",
             Tasks::current(Default::default(), Default::default()),
         );
         let (stream, _peer) = tokio::io::duplex(16);
         sink.redirected(key(Network::Tcp), Box::new(stream));
         let meta = concord_common::sync::lock(&seen.0).take().unwrap();
         assert_eq!(meta.inbound.kind, InboundKind::Redir);
-        assert_eq!(&*meta.inbound.name, "tun");
+        assert_eq!(&*meta.inbound.name, "DEFAULT-TUN");
         assert_eq!(meta.dst, Address::Socket("1.1.1.1:443".parse().unwrap()));
     }
 
@@ -249,7 +251,6 @@ mod tests {
     async fn tcp_reports_the_destination_as_the_inbound_address_and_udp_none() {
         let sink = HandlerSink::new(
             Arc::new(Idle),
-            "tun",
             Tasks::current(Default::default(), Default::default()),
         );
         let tcp = sink.meta(&key(Network::Tcp));
@@ -280,11 +281,7 @@ mod tests {
         }
         let (sent, received) = tokio::sync::oneshot::channel();
         let tasks = Tasks::current(Default::default(), Default::default());
-        let sink = HandlerSink::new(
-            Arc::new(Probe(std::sync::Mutex::new(Some(sent)))),
-            "tun",
-            tasks,
-        );
+        let sink = HandlerSink::new(Arc::new(Probe(std::sync::Mutex::new(Some(sent)))), tasks);
         std::thread::spawn(move || {
             tokio::runtime::Builder::new_current_thread()
                 .enable_all()

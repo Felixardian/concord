@@ -6,6 +6,7 @@ use concord_config::ConfigError;
 use concord_config::provider::RuleProviderDef;
 use concord_dns::QueryError;
 use concord_download::FetchError;
+use concord_group::Fault;
 use concord_rules::geo::GeoError;
 use concord_rules::{CompileSetError, RuleSetError};
 
@@ -181,7 +182,6 @@ pub(crate) enum ResourceError {
     Fetch(FetchError),
     Status(u16),
     Load(Box<RuleLoadError>),
-    Other(String),
 }
 
 impl std::fmt::Display for ResourceError {
@@ -196,7 +196,6 @@ impl std::fmt::Display for ResourceError {
                 write!(f, "{}", format!("{code} {reason}").trim_end())
             }
             ResourceError::Load(err) => write!(f, "{err}"),
-            ResourceError::Other(message) => f.write_str(message),
         }
     }
 }
@@ -206,7 +205,7 @@ impl std::error::Error for ResourceError {
         match self {
             ResourceError::Fetch(err) => Some(err),
             ResourceError::Load(err) => Some(err.as_ref()),
-            ResourceError::Status(_) | ResourceError::Other(_) => None,
+            ResourceError::Status(_) => None,
         }
     }
 }
@@ -258,6 +257,16 @@ impl RuleLoadError {
             provider,
             path,
             source,
+        }
+    }
+}
+
+impl From<Fault> for RuleLoadError {
+    fn from(fault: Fault) -> Self {
+        match fault {
+            Fault::Io(err) => RuleLoadError::from_io(err),
+            Fault::Fetch(err) => ResourceError::Fetch(err).into(),
+            Fault::Status(code) => ResourceError::Status(code).into(),
         }
     }
 }

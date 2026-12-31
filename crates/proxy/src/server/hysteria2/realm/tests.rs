@@ -78,7 +78,8 @@ use std::fmt;
 
 struct MockSocket {
     local: SocketAddr,
-    incoming: Mutex<VecDeque<(Vec<u8>, SocketAddr)>>,
+    /// Each read, with the size of the datagrams it holds.
+    incoming: Mutex<VecDeque<(Vec<u8>, SocketAddr, usize)>>,
     sent: Mutex<Vec<(Vec<u8>, SocketAddr)>>,
 }
 
@@ -90,9 +91,17 @@ impl fmt::Debug for MockSocket {
 
 impl MockSocket {
     fn new(packets: Vec<(Vec<u8>, SocketAddr)>) -> Arc<Self> {
+        let whole = |(data, from): (Vec<u8>, SocketAddr)| {
+            let stride = data.len();
+            (data, from, stride)
+        };
+        Self::coalescing(packets.into_iter().map(whole).collect())
+    }
+
+    fn coalescing(packets: VecDeque<(Vec<u8>, SocketAddr, usize)>) -> Arc<Self> {
         Arc::new(MockSocket {
             local: "127.0.0.1:9000".parse().unwrap(),
-            incoming: Mutex::new(packets.into()),
+            incoming: Mutex::new(packets),
             sent: Mutex::new(Vec::new()),
         })
     }
@@ -120,14 +129,14 @@ impl AsyncUdpSocket for MockSocket {
         }
         let mut count = 0;
         while count < bufs.len() && count < meta.len() {
-            let Some((pkt, from)) = queue.pop_front() else {
+            let Some((pkt, from, stride)) = queue.pop_front() else {
                 break;
             };
             bufs[count][..pkt.len()].copy_from_slice(&pkt);
             meta[count] = RecvMeta {
                 addr: from,
                 len: pkt.len(),
-                stride: pkt.len(),
+                stride,
                 ecn: None,
                 dst_ip: None,
             };
@@ -142,7 +151,7 @@ impl AsyncUdpSocket for MockSocket {
 }
 
 #[tokio::test]
-async fn punch_socket_filters_stun_and_punch_compacts_rest_and_holds_weak_raw() {
+async fn punch_socket_filters_stun_and_punch_and_holds_weak_raw() {
     let peer: SocketAddr = "198.51.100.5:4444".parse().unwrap();
     let stun_server: SocketAddr = "198.51.100.1:3478".parse().unwrap();
     let probe = stun::probe(stun_server);
@@ -182,9 +191,14 @@ async fn punch_socket_filters_stun_and_punch_compacts_rest_and_holds_weak_raw() 
     let Poll::Ready(Ok(kept)) = socket.poll_recv(&mut cx, &mut bufs, &mut meta) else {
         panic!("expected Ready(Ok(_))");
     };
-    assert_eq!(kept, 2, "STUN and punch packets must be filtered out");
-    assert_eq!(&bufs[0][..meta[0].len], quic_a.as_slice());
-    assert_eq!(&bufs[1][..meta[1].len], quic_b.as_slice());
+    assert_eq!(kept, 4);
+    assert_eq!(
+        [meta[0].len, meta[2].len],
+        [0, 0],
+        "STUN and punch packets must be filtered out"
+    );
+    assert_eq!(&bufs[1][..meta[1].len], quic_a.as_slice());
+    assert_eq!(&bufs[3][..meta[3].len], quic_b.as_slice());
     assert_eq!(stun_rx.try_recv().unwrap(), probe.raw);
     assert_eq!(punch_rx.try_recv().unwrap(), (peer, punch::Kind::Hello));
 
@@ -200,6 +214,34 @@ async fn punch_socket_filters_stun_and_punch_compacts_rest_and_holds_weak_raw() 
     );
     let err = shared.send_raw(peer, b"after-drop").await.unwrap_err();
     assert_eq!(err.kind(), io::ErrorKind::BrokenPipe);
+}
+
+#[tokio::test]
+async fn punch_socket_looks_at_each_datagram_of_a_coalesced_read() {
+    let server: SocketAddr = "198.51.100.1:3478".parse().unwrap();
+    let probes = [stun::probe(server), stun::probe(server)];
+    let stride = probes[0].raw.len();
+    let quic = vec![0x40; stride];
+    let tail = b"short";
+    let read = [&probes[0].raw[..], &quic, &probes[1].raw, tail].concat();
+    let mock = MockSocket::coalescing([(read, server, stride)].into());
+    let raw: Arc<dyn AsyncUdpSocket> = mock.clone();
+    let (stun_tx, mut stun_rx) = mpsc::channel(EVENT_BUFFER);
+    let shared = Arc::new(PunchShared::new(&raw, stun_tx));
+    let socket = PunchSocket::new(raw, shared);
+
+    let mut buf = [0u8; 2048];
+    let mut bufs = [IoSliceMut::new(&mut buf)];
+    let mut meta = [RecvMeta::default()];
+    let mut cx = Context::from_waker(std::task::Waker::noop());
+    let Poll::Ready(Ok(1)) = socket.poll_recv(&mut cx, &mut bufs, &mut meta) else {
+        panic!("expected one read");
+    };
+    assert_eq!(meta[0].stride, stride);
+    assert_eq!(bufs[0][..meta[0].len], [&quic[..], tail].concat());
+    for probe in probes {
+        assert_eq!(stun_rx.try_recv().unwrap(), probe.raw);
+    }
 }
 
 #[test]
@@ -295,6 +337,31 @@ async fn start_stun_responder() -> (SocketAddr, tokio::task::JoinHandle<()>) {
 }
 
 fn make_realm_config(realm_addr: SocketAddr, stun_addr: SocketAddr) -> Arc<RealmConfig> {
+    let mut cfg = realm_config(Hysteria2Realm {
+        enable: true,
+        server_url: format!("http://{realm_addr}"),
+        token: "tok".into(),
+        realm_id: "r1".into(),
+        stun_servers: vec!["gone.test:3478".into(), stun_addr.to_string()],
+        ..Default::default()
+    })
+    .unwrap();
+    Arc::get_mut(&mut cfg).unwrap().resolver = Some(Arc::new(crate::testing::IpOnly));
+    cfg
+}
+
+#[test]
+fn a_listener_with_half_a_client_identity_does_not_load() {
+    let opts = Hysteria2Realm {
+        server_url: "https://127.0.0.1:1".into(),
+        certificate: "cert.pem".into(),
+        ..Default::default()
+    };
+    let err = realm_config(opts).err().unwrap().to_string();
+    assert!(err.contains("without private-key"), "{err}");
+}
+
+fn realm_config(realm: Hysteria2Realm) -> Result<Arc<RealmConfig>, ServerError> {
     let dir = tempfile::tempdir().unwrap();
     let home = Arc::new(HomeDir::new(dir.path().to_path_buf()));
     let tasks = crate::testing::test_tasks();
@@ -313,23 +380,10 @@ fn make_realm_config(realm_addr: SocketAddr, stun_addr: SocketAddr) -> Arc<Realm
         resolver: None,
     };
     let cfg = Hysteria2ServerRealm {
-        realm: Hysteria2Realm {
-            enable: true,
-            server_url: format!("http://{realm_addr}"),
-            token: "tok".into(),
-            realm_id: "r1".into(),
-            stun_servers: vec![stun_addr.to_string()],
-            sni: String::new(),
-            alpn: Vec::new(),
-            skip_cert_verify: false,
-            fingerprint: String::new(),
-            certificate: String::new(),
-            private_key: String::new(),
-            name_cert_verify: String::new(),
-        },
+        realm,
         proxy: String::new(),
     };
-    RealmConfig::new(&cfg, &env).unwrap()
+    RealmConfig::new(&cfg, &env)
 }
 
 struct MockRealmState {

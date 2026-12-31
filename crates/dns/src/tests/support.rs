@@ -319,6 +319,14 @@ impl concord_platform::Platform for Pressured {
     fn fd_pressure(&self) -> bool {
         true
     }
+
+    fn is_local_ip(&self, _ip: std::net::IpAddr) -> bool {
+        false
+    }
+
+    fn local_prefixes(&self) -> Vec<(std::net::IpAddr, u8)> {
+        Vec::new()
+    }
 }
 
 pub struct NoDialerImpl;

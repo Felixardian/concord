@@ -20,14 +20,16 @@ use crate::node::Link;
 struct GostRelay {
     info: OutboundInfo,
     link: Link,
-    opts: GostRelayOpts,
+    forward: bool,
+    username: String,
+    password: String,
 }
 
 impl GostRelay {
     async fn open(&self, cx: &DialCx<'_>, target: &Address, udp: bool) -> io::Result<BoxStream> {
         let mut stream = self.link.open(cx).await?;
-        let target = (!self.opts.forward).then_some(target);
-        let request = wire::request(target, udp, &self.opts.username, &self.opts.password)?;
+        let target = (!self.forward).then_some(target);
+        let request = wire::request(target, udp, &self.username, &self.password)?;
         stream.write_all(&request).await?;
         stream.flush().await?;
         Ok(wire::response_first(stream))
@@ -85,7 +87,7 @@ pub(crate) fn build(
     ctx: &BuildCtx,
 ) -> Result<Arc<dyn Outbound>, BuildError> {
     if opts.username.len() > 255 || opts.password.len() > 255 {
-        return Err(BuildError::invalid(
+        return Err(BuildError::unavailable(
             "gost relay username or password too long",
         ));
     }
@@ -109,13 +111,10 @@ pub(crate) fn build(
         link.stack = TransportStack::new(layers, ctx.tasks.clone());
     }
     Ok(Arc::new(GostRelay {
-        info: link.egress.info(
-            def.kind.outbound_kind(),
-            &opts.server,
-            opts.port,
-            def.common.udp,
-        ),
+        info: link.egress.info(def, &opts.server, opts.port),
         link,
-        opts: opts.clone(),
+        forward: opts.forward,
+        username: opts.username.clone(),
+        password: opts.password.clone(),
     }))
 }

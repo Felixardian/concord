@@ -16,7 +16,7 @@ use crate::Behavior;
 use crate::eval::{Node, PortKind, ProcessMode, inbound_bit};
 use crate::geo::{GeoError, GeoFile, GeoStore};
 use crate::payload::cond_payload;
-use crate::program::{CompileEnv, CompileError, Demands, RouteProgram};
+use crate::program::{CompileEnv, CompileError, RouteProgram};
 use crate::ruleset::RuleSetHandle;
 use crate::runs::{CompiledUrl, UrlNode, UrlSlots};
 
@@ -76,11 +76,9 @@ impl Loc<'_> {
     }
 }
 
-type RuleSetUse = (Arc<RuleSetHandle>, bool, bool);
-
 enum CompileMode<'s> {
-    /// The URL slots and the rule sets the program depends on.
-    Program(&'s mut UrlSlots, &'s mut Vec<RuleSetUse>),
+    /// The URL slots, and the rule sets that are or may turn out classical, once each.
+    Program(&'s mut UrlSlots, &'s mut Vec<Arc<RuleSetHandle>>),
     Classical,
 }
 
@@ -90,7 +88,10 @@ struct Cx<'e> {
     target_ids: HashMap<String, u32>,
     sub_ids: HashMap<&'e str, u32>,
     empty_sub: u32,
-    demands: Demands,
+    /// A rule reads the HTTP request.
+    http: bool,
+    /// A rule reads the current network.
+    network: bool,
     /// Geo files or other rule sets were asked for, found or not.
     looked_outside: bool,
     mode: CompileMode<'e>,
@@ -107,7 +108,8 @@ impl<'e> Cx<'e> {
             target_ids: HashMap::new(),
             sub_ids: HashMap::new(),
             empty_sub: 0,
-            demands: Demands::default(),
+            http: false,
+            network: false,
             looked_outside: false,
             mode,
             scope: ProgramScope::Main,
@@ -146,9 +148,12 @@ impl<'e> Cx<'e> {
         &self.env.geo
     }
 
-    fn use_rule_set(&mut self, used: RuleSetUse) {
-        if let CompileMode::Program(_, uses) = &mut self.mode {
-            uses.push(used);
+    fn use_rule_set(&mut self, used: &Arc<RuleSetHandle>) {
+        if let CompileMode::Program(_, classical) = &mut self.mode
+            && matches!(used.declared(), None | Some(Behavior::Classical))
+            && !classical.iter().any(|known| Arc::ptr_eq(known, used))
+        {
+            classical.push(used.clone());
         }
     }
 
@@ -257,8 +262,8 @@ fn compile_from<D: Borrow<RuleDef>>(
         .unknown_sub_rule(&rule.target),
     })?;
     let mut url_slots = UrlSlots::default();
-    let mut rule_sets = Vec::new();
-    let mode = CompileMode::Program(&mut url_slots, &mut rule_sets);
+    let mut classical = Vec::new();
+    let mode = CompileMode::Program(&mut url_slots, &mut classical);
     let mut cx = Cx::new(env, mode);
     for (id, name) in sub_rules.keys().enumerate() {
         cx.sub_ids.insert(name, id as u32);
@@ -274,19 +279,12 @@ fn compile_from<D: Borrow<RuleDef>>(
     progs.push(Default::default());
     let Cx {
         targets,
-        demands,
+        http,
+        network,
         deferred_geo,
         scripts,
         ..
     } = cx;
-    let mut classical: Vec<Arc<RuleSetHandle>> = Vec::new();
-    for (handle, _, _) in &rule_sets {
-        if matches!(handle.declared(), None | Some(Behavior::Classical))
-            && !classical.iter().any(|known| Arc::ptr_eq(known, handle))
-        {
-            classical.push(handle.clone());
-        }
-    }
     let pass_target = targets
         .iter()
         .position(|name| &**name == "PASS")
@@ -297,9 +295,9 @@ fn compile_from<D: Borrow<RuleDef>>(
         progs: progs.into_boxed_slice(),
         sub_rule_names: sub_rules.keys().map(|name| name.as_str().into()).collect(),
         targets: targets.into_boxed_slice(),
-        rule_sets: rule_sets.into_boxed_slice(),
         classical: classical.into_boxed_slice(),
-        demands,
+        http,
+        network,
         deferred_geo: deferred_geo.into_boxed_slice(),
         scripts: scripts.into_boxed_slice(),
         url_set: url_slots.build().map_err(|err| CompileError::Invalid {
@@ -357,13 +355,6 @@ fn node_for_def(cx: &mut Cx<'_>, def: &RuleDef, loc: &Loc<'_>) -> Result<Node, C
     node_for_cond(cx, &def.cond, def.src, !def.no_resolve, loc)
 }
 
-fn ip_view(cx: &mut Cx<'_>, src: bool, resolves: bool) {
-    if !src {
-        cx.demands.ip = true;
-        cx.demands.resolve_ip |= resolves;
-    }
-}
-
 fn wildcard(pattern: &str) -> ProcessMode {
     ProcessMode::Wildcard(lowercase(pattern).as_bytes().into())
 }
@@ -406,33 +397,16 @@ fn node_for_cond(
     let resolves = resolves && !src;
     Ok(match cond {
         Cond::Match => Node::Match,
-        Cond::Domain(_) => {
-            cx.demands.domain = true;
-            Node::Domain(cond_payload(cond).into())
-        }
-        Cond::DomainSuffix(_) => {
-            cx.demands.domain = true;
-            Node::Suffix(cond_payload(cond).into())
-        }
-        Cond::DomainKeyword(_) => {
-            cx.demands.domain = true;
-            Node::Keyword(cond_payload(cond).into())
-        }
-        Cond::DomainWildcard(_) => {
-            cx.demands.domain = true;
-            Node::Wildcard(cond_payload(cond).into_bytes().into())
-        }
-        Cond::DomainRegex(p) => {
-            cx.demands.domain = true;
-            Node::Regex(Box::new(regex(p, loc)?))
-        }
+        Cond::Domain(_) => Node::Domain(cond_payload(cond).into()),
+        Cond::DomainSuffix(_) => Node::Suffix(cond_payload(cond).into()),
+        Cond::DomainKeyword(_) => Node::Keyword(cond_payload(cond).into()),
+        Cond::DomainWildcard(_) => Node::Wildcard(cond_payload(cond).into_bytes().into()),
+        Cond::DomainRegex(p) => Node::Regex(Box::new(regex(p, loc)?)),
         Cond::GeoSite(code) => {
-            cx.demands.domain = true;
             let slot = cx.geo().site_slot(code).map_err(|err| loc.geo(err))?;
             Node::GeoSite(slot)
         }
         Cond::GeoIp(country) | Cond::SrcGeoIp(country) => {
-            ip_view(cx, src, resolves);
             let (negate, country) = match country.strip_prefix('!') {
                 Some(rest) => (true, rest),
                 None => (false, &**country),
@@ -445,7 +419,6 @@ fn node_for_cond(
             }
         }
         Cond::IpAsn(asn) | Cond::SrcIpAsn(asn) => {
-            ip_view(cx, src, resolves);
             match cx.geo().ensure(GeoFile::Asn) {
                 Err(GeoError::Missing { .. }) if cx.is_program() => {
                     if !cx.deferred_geo.contains(&GeoFile::Asn) {
@@ -460,43 +433,30 @@ fn node_for_cond(
                 resolves,
             }
         }
-        Cond::IpCidr(net) | Cond::IpCidr6(net) | Cond::SrcIpCidr(net) => {
-            ip_view(cx, src, resolves);
-            Node::Cidr {
-                net: *net,
-                src,
-                resolves,
-            }
-        }
-        Cond::IpSuffix(net) | Cond::SrcIpSuffix(net) => {
-            ip_view(cx, src, resolves);
-            Node::IpSuffix {
-                ip: net.addr,
-                bits: net.prefix,
-                src,
-                resolves,
-            }
-        }
+        Cond::IpCidr(net) | Cond::IpCidr6(net) | Cond::SrcIpCidr(net) => Node::Cidr {
+            net: *net,
+            src,
+            resolves,
+        },
+        Cond::IpSuffix(net) | Cond::SrcIpSuffix(net) => Node::IpSuffix {
+            ip: net.addr,
+            bits: net.prefix,
+            src,
+            resolves,
+        },
         Cond::SrcPort(ranges) => port(PortKind::Src, ranges),
         Cond::DstPort(ranges) => port(PortKind::Dst, ranges),
         Cond::InPort(ranges) => port(PortKind::In, ranges),
         Cond::Dscp(ranges) => Node::Dscp(ranges.ranges.as_slice().into()),
-        Cond::ProcessName(p) => process(cx, true, ProcessMode::Equal(p.as_str().into())),
-        Cond::ProcessPath(p) => process(cx, false, ProcessMode::Equal(p.as_str().into())),
-        Cond::ProcessNameRegex(p) => {
-            process(cx, true, ProcessMode::Regex(Box::new(regex(p, loc)?)))
-        }
-        Cond::ProcessPathRegex(p) => {
-            process(cx, false, ProcessMode::Regex(Box::new(regex(p, loc)?)))
-        }
-        Cond::ProcessNameWildcard(p) => process(cx, true, wildcard(p)),
-        Cond::ProcessPathWildcard(p) => process(cx, false, wildcard(p)),
+        Cond::ProcessName(p) => process(true, ProcessMode::Equal(p.as_str().into())),
+        Cond::ProcessPath(p) => process(false, ProcessMode::Equal(p.as_str().into())),
+        Cond::ProcessNameRegex(p) => process(true, ProcessMode::Regex(Box::new(regex(p, loc)?))),
+        Cond::ProcessPathRegex(p) => process(false, ProcessMode::Regex(Box::new(regex(p, loc)?))),
+        Cond::ProcessNameWildcard(p) => process(true, wildcard(p)),
+        Cond::ProcessPathWildcard(p) => process(false, wildcard(p)),
         Cond::Network(NetworkKind::Tcp) => Node::Network(Network::Tcp),
         Cond::Network(NetworkKind::Udp) => Node::Network(Network::Udp),
-        Cond::Uid(ranges) => {
-            cx.demands.process = true;
-            Node::Uid(ranges.as_slice().into())
-        }
+        Cond::Uid(ranges) => Node::Uid(ranges.as_slice().into()),
         Cond::InType(items) => Node::InType(in_type_mask(items)),
         Cond::InUser(items) => Node::InUser(items.iter().map(|i| i.as_str().into()).collect()),
         Cond::InName(items) => Node::InName(items.iter().map(|i| i.as_str().into()).collect()),
@@ -504,29 +464,27 @@ fn node_for_cond(
             Node::RematchName(items.iter().map(|i| i.as_str().into()).collect())
         }
         Cond::UrlRegex(pattern) => {
-            cx.demands.http = true;
+            cx.http = true;
             Node::Url(cx.add_url_leaf(url_regex(pattern, loc)?, loc)?)
         }
         Cond::UserAgent(pattern) => {
-            cx.demands.http = true;
+            cx.http = true;
             Node::UserAgent(pattern.as_bytes().into())
         }
         Cond::Subnet(cond) => {
-            cx.demands.network = true;
+            cx.network = true;
             Node::Subnet(cond.clone())
         }
         Cond::CellularRadio(radio) => {
-            cx.demands.network = true;
+            cx.network = true;
             Node::CellularRadio(radio.as_str().into())
         }
         Cond::And(children) => Node::And(children_of(cx, children, loc)?),
         Cond::Or(children) => Node::Or(children_of(cx, children, loc)?),
         Cond::Not(child) => Node::Not(Box::new(node_for_cond(cx, child, false, true, loc)?)),
         Cond::RuleSet(name) => {
-            cx.demands.domain = true;
-            ip_view(cx, src, resolves);
             let handle = cx.rule_set(name, loc)?;
-            cx.use_rule_set((handle.clone(), src, resolves));
+            cx.use_rule_set(&handle);
             Node::RuleSet {
                 handle,
                 src,
@@ -566,8 +524,7 @@ fn port(kind: PortKind, ranges: &[concord_config::net::PortRange]) -> Node {
     }
 }
 
-fn process(cx: &mut Cx<'_>, by_name: bool, mode: ProcessMode) -> Node {
-    cx.demands.process = true;
+fn process(by_name: bool, mode: ProcessMode) -> Node {
     Node::Process { by_name, mode }
 }
 

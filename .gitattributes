@@ -5,4 +5,6 @@ crates/config/tests/data/modules/* text eol=lf
 crates/group/data/public-suffix/* -text
 Cargo.lock text eol=lf
 schema/*.json text eol=lf
+# Bash on a Windows runner takes no CRLF.
+tool/fetch_ca_bundle.sh text eol=lf
 vendor/** -text

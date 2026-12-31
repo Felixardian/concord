@@ -268,7 +268,7 @@ pub(crate) fn build(
         ))
     })?;
     if !admitted {
-        return Err(BuildError::unsupported(
+        return Err(BuildError::unavailable(
             "shadowquic: QUIC version 2 is not supported by this QUIC stack",
         ));
     }
@@ -303,9 +303,7 @@ pub(crate) fn build(
         tasks: ctx.tasks.clone(),
     };
     Ok(Arc::new(ShadowQuic {
-        info: link
-            .egress
-            .info(def.kind.outbound_kind(), &opts.server, opts.port, true),
+        info: link.egress.info(def, &opts.server, opts.port),
         link,
         settings: Settings {
             over_stream: opts.udp_over_stream,

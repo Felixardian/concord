@@ -199,7 +199,6 @@ fn naive(def: &ProxyDef, opts: &NaiveOpts, ctx: &BuildCtx) -> Result<Naive, Buil
             uot::version(opts.udp_over_tcp_version, 2, &node, "tcp")
         })
         .transpose()?;
-    let udp = def.common.udp && uot.is_some();
     let dialer = if opts.quic {
         Dialer::H3(Box::new(h3::link(
             opts,
@@ -223,7 +222,7 @@ fn naive(def: &ProxyDef, opts: &NaiveOpts, ctx: &BuildCtx) -> Result<Naive, Buil
         Dialer::H3(link) => &link.egress,
     };
     Ok(Naive {
-        info: egress.info(def.kind.outbound_kind(), &opts.server, opts.port, udp),
+        info: egress.info(def, &opts.server, opts.port),
         dialer,
         template,
         negotiated: Arc::new(Negotiated::default()),

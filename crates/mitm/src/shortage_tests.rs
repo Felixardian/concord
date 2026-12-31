@@ -1,6 +1,6 @@
 //! What a host with little memory leaves undone, and what it does all the same.
 
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -8,18 +8,20 @@ use bytes::Bytes;
 use concord_common::H2WindowLimit;
 use concord_common::intercept::Offer;
 use concord_common::sync::lock;
+use concord_test_support::eventually;
 use http_body_util::{BodyExt, StreamBody};
 use hyper::body::Frame;
 use serde_json::json;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 use crate::capture::BodyPart;
-use crate::limits::{HostCeilings, PRESSURE_NO_BODIES};
+use crate::limits::{HostCeilings, PRESSURE_RELAY};
 use crate::script::testkit::{Behavior, FakeProgram, FakeRuntime, granted_program, sync_program};
 use crate::script::{ScriptResponse, ScriptResult};
+use crate::shortage::MemoryLine;
 use crate::testing::{
-    Rig, Service, TestServer, Wire, capture_warnings, decrypting, echo, rig_within, start_server,
-    start_service, with_ca,
+    Client, Rig, Service, TestServer, Wire, capture_warnings, decrypting, echo, rig_within,
+    start_server, start_service, with_ca,
 };
 
 struct Small {
@@ -75,7 +77,7 @@ fn small_before(server: TestServer, ceilings: HostCeilings, memory: u64) -> Smal
         server.addr,
         Some(Arc::new(runtime)),
         Some(ceilings),
-        Some(memory),
+        Some(line(memory)),
     ));
     std::fs::create_dir_all(rig.resources()).unwrap();
     for script in ["ads", "endless", "grows", "answers"] {
@@ -85,6 +87,13 @@ fn small_before(server: TestServer, ceilings: HostCeilings, memory: u64) -> Smal
         rig,
         heaps,
         _server: server,
+    }
+}
+
+fn line(below: u64) -> MemoryLine {
+    MemoryLine {
+        below,
+        is_short: Box::new(|| false),
     }
 }
 
@@ -169,7 +178,7 @@ async fn rules_and_scripts_that_read_no_body_run_with_no_memory_left() {
 #[tokio::test]
 async fn a_memory_limit_without_ceilings_holds_a_jq_rewrite_too() {
     let server = start_server(true, &["http/1.1"], echo()).await;
-    let rig = with_ca(rig_within(server.addr, None, None, Some(FULL)));
+    let rig = with_ca(rig_within(server.addr, None, None, Some(line(FULL))));
     let section = decrypting(json!({
         "body-rewrite": [r"http-response-jq ^https://example\.test/r '.a = 1'"],
     }));
@@ -190,8 +199,8 @@ async fn a_memory_limit_without_ceilings_holds_a_jq_rewrite_too() {
 async fn pressure_that_pauses_the_work_names_it_too() {
     let small = small(ROOMY).await;
     assert!(small.rig.config(on_bodies()).await.is_empty());
-    small.rig.mitm.set_pressure(PRESSURE_NO_BODIES);
     let mut client = small.rig.client().await;
+    small.rig.mitm.set_pressure(PRESSURE_RELAY);
     let (warnings, guard) = capture_warnings();
     client.get("/s").await;
     client.get("/r").await;
@@ -252,6 +261,59 @@ async fn a_rewrite_that_grows_past_the_limit_is_named_with_the_script_it_holds_u
 }
 
 #[tokio::test]
+async fn while_memory_is_short_new_connections_pass_and_open_ones_go_on() {
+    let secure = start_server(true, &["http/1.1"], echo()).await;
+    let plain = start_server(false, &[], echo()).await;
+    let short = Arc::new(AtomicBool::new(false));
+    let memory = MemoryLine {
+        below: ROOMY,
+        is_short: Box::new({
+            let short = short.clone();
+            move || short.load(Ordering::SeqCst)
+        }),
+    };
+    let rig = with_ca(rig_within(secure.addr, None, None, Some(memory)));
+    rig.dialer.route("plain.test", plain.addr);
+    let section = decrypting(json!({"hostname": ["example.test", "plain.test"]}));
+    assert!(rig.config(section).await.is_empty());
+    let hello = crate::engine_tests::hello("example.test", &["http/1.1"]);
+    let request = b"GET / HTTP/1.1\r\nHost: plain.test\r\n\r\n".to_vec();
+    let mut open = [
+        rig.client().await,
+        Client::plain(&rig, "plain.test", 80).await,
+    ];
+    for client in &mut open {
+        client.get("/").await;
+    }
+    let engine = rig.mitm.engine().unwrap();
+    for is_short in [true, false] {
+        short.store(is_short, Ordering::SeqCst);
+        for (host, port, wire) in [("example.test", 443, &hello), ("plain.test", 80, &request)] {
+            let (warnings, guard) = capture_warnings();
+            let to = crate::testing::flow(host, port);
+            let (mut client, offer) = crate::testing::offer_on(rig.mitm.interceptor(), to);
+            client.write_all(wire).await.unwrap();
+            if is_short {
+                let offer = offer.await.unwrap();
+                assert!(matches!(offer, Offer::Declined { .. }), "{host}");
+                let said = format!("{host} is not decrypted: memory is short");
+                assert!(lock(&warnings)[0].contains(&said), "{warnings:?}");
+            } else {
+                let decrypted = || engine.core.open_sessions() == 3;
+                assert!(eventually(decrypted).await, "{host}");
+                drop(client);
+                assert!(eventually(|| engine.core.open_sessions() == 2).await);
+            }
+            drop(guard);
+        }
+        for client in &mut open {
+            assert_eq!(client.get("/").await.status, 200);
+        }
+        assert_eq!(engine.core.open_sessions(), 2);
+    }
+}
+
+#[tokio::test]
 async fn a_connection_past_the_session_limit_is_named() {
     let small = small(ROOMY).await;
     let section = decrypting(json!({"limits": {"max-sessions": 1}}));
@@ -260,7 +322,7 @@ async fn a_connection_past_the_session_limit_is_named() {
     first.get("/").await;
     let engine = small.rig.mitm.engine().unwrap();
     let (warnings, guard) = capture_warnings();
-    assert!(engine.core.enter_session("second.test").is_none());
+    assert!(engine.core.enter_session("second.test").is_err());
     drop(guard);
     let warnings = lock(&warnings);
     assert_eq!(warnings.len(), 1, "{warnings:?}");
@@ -271,38 +333,49 @@ async fn a_connection_past_the_session_limit_is_named() {
 }
 
 #[tokio::test]
-async fn a_connection_that_finds_the_body_buffer_full_is_named() {
+async fn memory_is_asked_about_at_the_session_limit_too() {
+    let server = start_server(true, &["http/1.1"], echo()).await;
+    let (asked, short) = (
+        Arc::new(AtomicUsize::new(0)),
+        Arc::new(AtomicBool::new(false)),
+    );
+    let memory = MemoryLine {
+        below: ROOMY,
+        is_short: Box::new({
+            let (asked, short) = (asked.clone(), short.clone());
+            move || {
+                asked.fetch_add(1, Ordering::SeqCst);
+                short.load(Ordering::SeqCst)
+            }
+        }),
+    };
+    let rig = with_ca(rig_within(server.addr, None, None, Some(memory)));
+    let section = decrypting(json!({"limits": {"max-sessions": 1}}));
+    assert!(rig.config(section).await.is_empty());
+    let mut first = rig.client().await;
+    first.get("/").await;
+    let engine = rig.mitm.engine().unwrap();
+    for (is_short, why) in [(false, "as many connections"), (true, "memory is short")] {
+        short.store(is_short, Ordering::SeqCst);
+        let before = asked.load(Ordering::SeqCst);
+        let (warnings, guard) = capture_warnings();
+        assert!(engine.core.enter_session("second.test").is_err());
+        drop(guard);
+        assert_eq!(asked.load(Ordering::SeqCst), before + 1);
+        let warnings = lock(&warnings);
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert!(warnings[0].contains(why), "{warnings:?}");
+    }
+    assert_eq!(engine.core.open_sessions(), 1);
+}
+
+#[tokio::test]
+async fn a_connection_is_decrypted_while_bodies_fill_the_buffer() {
     let small = small(ROOMY).await;
     assert!(small.rig.config(decrypting(json!({}))).await.is_empty());
-    let hello = crate::engine_tests::hello("example.test", &["http/1.1"]);
-    let malformed = [0x16, 9, 9, 0, 1, 0];
     let bodies = small.rig.mitm.engine().unwrap().core.shared.bodies.clone();
-    for (wire, full, named) in [(&malformed[..], false, 0), (&hello[..], true, 1)] {
-        let _full = full.then(|| bodies.try_acquire(bodies.available_permits()).unwrap());
-        let (warnings, guard) = capture_warnings();
-        for _ in 0..2 {
-            let to = crate::testing::flow("example.test", 443);
-            let (mut client, offer) = crate::testing::offer_on(small.rig.mitm.interceptor(), to);
-            client.write_all(wire).await.unwrap();
-            let Offer::Declined { mut stream, head } = offer.await.unwrap() else {
-                panic!("the connection was not passed on");
-            };
-            let mut passed = head.to_vec();
-            drop(client);
-            stream.read_to_end(&mut passed).await.unwrap();
-            assert_eq!(passed, wire);
-        }
-        drop(guard);
-        let warnings = lock(&warnings);
-        assert_eq!(warnings.len(), named, "{warnings:?}");
-        assert!(
-            warnings
-                .iter()
-                .all(|it| it.contains("example.test is not decrypted")
-                    && it.contains("fill the buffer")),
-            "{warnings:?}"
-        );
-    }
+    let _full = bodies.try_acquire(bodies.available_permits()).unwrap();
+    assert_eq!(small.rig.client().await.get("/").await.status, 200);
 }
 
 #[tokio::test]
@@ -321,10 +394,8 @@ async fn an_unread_answer_holds_no_more_than_the_hosts_window() {
         })
     });
     let server = start_service(&["h2"], service).await;
-    let ceilings = HostCeilings {
-        upstream_windows: H2WindowLimit::new(64 << 10, 64 << 10).unwrap(),
-        ..crate::limits::tests::ceilings()
-    };
+    let mut ceilings = crate::limits::tests::ceilings();
+    ceilings.http.upstream_windows = H2WindowLimit::new(64 << 10, 64 << 10).unwrap();
     let small = small_before(server, ceilings, ROOMY);
     let section = decrypting(json!({"h2": true}));
     assert!(small.rig.config(section).await.is_empty());
@@ -338,6 +409,69 @@ async fn an_unread_answer_holds_no_more_than_the_hosts_window() {
     let sent = sent.load(Ordering::Relaxed);
     // Hyper's own window alone lets 2 MiB through.
     assert!((PIECE..2 << 20).contains(&sent), "{sent}");
+}
+
+#[tokio::test]
+async fn a_head_over_the_hosts_buffer_is_refused() {
+    // Past any slack of the buffer, and within what hyper takes when nothing limits it.
+    let long = "x".repeat(200 << 10);
+    let answered = long.clone();
+    let service: Service = Arc::new(move |request| {
+        let mut response = http::Response::new(crate::testing::full_body("ok"));
+        if request.uri().path() == "/long" {
+            let value = answered.parse().unwrap();
+            response.headers_mut().insert("x-long", value);
+        }
+        Box::pin(async move { response })
+    });
+    let server = start_service(&["http/1.1"], service).await;
+    let small = small_before(server, crate::limits::tests::ceilings(), ROOMY);
+    assert!(small.rig.config(decrypting(json!({}))).await.is_empty());
+    let mut client = small.rig.client().await;
+    assert_eq!(client.get("/").await.status, 200);
+    let answered = client.request("GET", "/long", &[], "");
+    let asked = client.request("GET", "/", &[("x-long", long.as_str())], "");
+    for request in [answered, asked] {
+        let mut client = small.rig.client().await;
+        let answer = client.send(request).await;
+        assert!(answer.is_err() || answer.is_ok_and(|answer| answer.status != 200));
+    }
+}
+
+#[tokio::test]
+async fn an_h2_client_is_held_to_the_hosts_windows_and_streams() {
+    let small = small(ROOMY).await;
+    let section = decrypting(json!({"h2": true}));
+    assert!(small.rig.config(section).await.is_empty());
+    let to = crate::testing::flow("example.test", 443);
+    let (near, _offer) = crate::testing::offer_on(small.rig.mitm.interceptor(), to);
+    let config = crate::testing::client_config(&small.rig.root, &["h2"]);
+    let mut tls = tokio_rustls::TlsConnector::from(config)
+        .connect("example.test".try_into().unwrap(), near)
+        .await
+        .unwrap();
+    let no_settings = [0, 0, 0, 4, 0, 0, 0, 0, 0];
+    tls.write_all(b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n")
+        .await
+        .unwrap();
+    tls.write_all(&no_settings).await.unwrap();
+    let (mut settings, mut connection) = (std::collections::HashMap::new(), 65_535);
+    while settings.is_empty() || connection == 65_535 {
+        let mut head = [0u8; 9];
+        tls.read_exact(&mut head).await.unwrap();
+        let mut body = vec![0u8; usize::from(u16::from_be_bytes([head[1], head[2]]))];
+        tls.read_exact(&mut body).await.unwrap();
+        match head[3] {
+            4 => settings.extend(body.chunks(6).map(|it| {
+                let value = u32::from_be_bytes([it[2], it[3], it[4], it[5]]);
+                (it[1], value)
+            })),
+            8 => connection += u32::from_be_bytes([body[0], body[1], body[2], body[3]]),
+            _ => {}
+        }
+    }
+    assert_eq!((settings[&3], settings[&4]), (32, 128 << 10));
+    assert_eq!(connection, 512 << 10);
 }
 
 #[tokio::test]
@@ -451,7 +585,7 @@ async fn a_script_that_runs_out_of_a_shrunk_heap_is_named() {
     ] {
         let server = start_server(true, &["http/1.1"], echo()).await;
         let ceilings = Some(crate::limits::tests::ceilings());
-        let rig = with_ca(rig_within(server.addr, None, ceilings, Some(memory)));
+        let rig = with_ca(rig_within(server.addr, None, ceilings, Some(line(memory))));
         std::fs::create_dir_all(rig.resources()).unwrap();
         for (name, item) in hungry {
             let source = format!("const all = []; for (;;) all.push({item});");

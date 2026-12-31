@@ -44,11 +44,7 @@ pub(super) async fn start_peer(binary: &Path, listen: &str, port: u16, dir: &Pat
 }
 
 pub(super) fn outbound(value: Value) -> Arc<dyn concord_common::Outbound> {
-    let ProxyParse::Ok(def) =
-        parse_proxy(value.as_object().unwrap(), &Capabilities::full()).unwrap()
-    else {
-        panic!("quarantined")
-    };
+    let def = parse_proxy(value.as_object().unwrap(), &Capabilities::full()).unwrap();
     build_outbound(
         &def,
         &BuildCtx::new(

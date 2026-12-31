@@ -388,6 +388,7 @@ fn lookup(id: u64) -> DnsEntry {
         answers: vec!["192.0.2.10".into(), "192.0.2.11".into()],
         rcode: "NOERROR".into(),
         error: String::new(),
+        timed_out: false,
         delay: 20,
         time: 1_700_000_000_000,
     }

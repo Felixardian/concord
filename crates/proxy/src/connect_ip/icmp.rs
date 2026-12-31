@@ -38,9 +38,8 @@ pub(crate) struct Head {
 struct Whole<'a> {
     head: Head,
     packet: &'a [u8],
-    /// What follows the IP header, and the protocol the header names for it.
-    body: &'a [u8],
-    next: u8,
+    /// The transport's header and what follows it; `None` where the packet does not hold it.
+    upper: Option<&'a [u8]>,
     later_fragment: bool,
 }
 
@@ -62,8 +61,7 @@ fn whole(packet: &[u8]) -> Option<Whole<'_>> {
                     protocol: Some(header[9]),
                 },
                 packet,
-                body: packet.get(start..)?,
-                next: header[9],
+                upper: packet.get(start..),
                 later_fragment: u16::from_be_bytes([header[6] & 0x1f, header[7]]) != 0,
             })
         }
@@ -72,16 +70,15 @@ fn whole(packet: &[u8]) -> Option<Whole<'_>> {
             let total = IPV6_HEADER + usize::from(u16::from_be_bytes([header[4], header[5]]));
             let packet = packet.get(..total)?;
             let v6 = |at: usize| Some(Ipv6Addr::from(*packet.get(at..)?.first_chunk::<16>()?));
-            let body = packet.get(IPV6_HEADER..)?;
+            let (protocol, upper) = transport(header[6], packet.get(IPV6_HEADER..)?).unzip();
             Some(Whole {
                 head: Head {
                     src: v6(8)?.into(),
                     dst: v6(24)?.into(),
-                    protocol: transport(header[6], body),
+                    protocol,
                 },
                 packet,
-                body,
-                next: header[6],
+                upper: upper.flatten(),
                 later_fragment: false,
             })
         }
@@ -93,12 +90,12 @@ fn is_extension(next: u8) -> bool {
     matches!(next, HOP_BY_HOP | ROUTING | DESTINATION | PROTO_IPV6_FRAG)
 }
 
-fn transport(mut next: u8, mut body: &[u8]) -> Option<u8> {
+fn transport(mut next: u8, mut body: &[u8]) -> Option<(u8, Option<&[u8]>)> {
     while is_extension(next) {
         let head = body.first_chunk::<8>()?;
         let len = if next == PROTO_IPV6_FRAG {
             if u16::from_be_bytes([head[2], head[3]]) >> 3 != 0 {
-                return Some(head[0]).filter(|&next| !is_extension(next));
+                return (!is_extension(head[0])).then_some((head[0], None));
             }
             head.len()
         } else {
@@ -107,7 +104,7 @@ fn transport(mut next: u8, mut body: &[u8]) -> Option<u8> {
         next = head[0];
         body = body.get(len..)?;
     }
-    Some(next)
+    Some((next, Some(body)))
 }
 
 /// `None` for what is no whole IP packet.
@@ -133,8 +130,10 @@ pub(crate) fn error(packet: &[u8], reason: Reason, own: &[IpAddr]) -> Option<Pac
     } else {
         (PROTO_ICMPV6, IPV6_HEADER, V6_ERROR_MAX)
     };
-    if whole.next == protocol {
-        let kind = *whole.body.get(..ERROR_HEADER)?.first()?;
+    if whole.head.protocol == Some(protocol)
+        && let Some(upper) = whole.upper
+    {
+        let kind = *upper.get(..ERROR_HEADER)?.first()?;
         let is_error = match v4 {
             true => matches!(kind, 3 | 4 | 5 | 11 | 12),
             false => kind < 128 || kind == 137,
@@ -182,5 +181,31 @@ fn kind(reason: Reason, v4: bool) -> (u8, u8) {
         (Reason::SourcePolicy, false) => (1, 5),
         (Reason::TooBig(_), false) => (2, 0),
         (Reason::HopLimit, false) => (3, 0),
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::indexing_slicing, reason = "unit tests")]
+mod tests {
+    use super::*;
+
+    fn behind_an_extension(kind: u8) -> Vec<u8> {
+        let mut packet = vec![0u8; IPV6_HEADER];
+        packet[0] = 0x60;
+        packet[5] = 16;
+        packet[6] = DESTINATION;
+        packet[7] = 64;
+        packet[8] = 0xfd;
+        packet[24] = 0xfd;
+        packet[39] = 1;
+        packet.extend([PROTO_ICMPV6, 0, 1, 4, 0, 0, 0, 0]);
+        packet.extend([kind, 0, 0, 0, 0, 0, 0, 0]);
+        packet
+    }
+
+    #[test]
+    fn an_error_behind_an_extension_header_gets_no_error_back() {
+        assert!(error(&behind_an_extension(1), Reason::NoRoute, &[]).is_none());
+        assert!(error(&behind_an_extension(128), Reason::NoRoute, &[]).is_some());
     }
 }

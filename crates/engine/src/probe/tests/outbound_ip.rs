@@ -6,7 +6,6 @@ use concord_common::sync::lock;
 use tokio::io::AsyncReadExt;
 use tokio::net::TcpListener;
 
-use crate::probe::outbound_ip::mentions_ip;
 use crate::probe::testing::{FakeEnv, Resp, Server, handler, serve, serve_fn};
 use crate::probe::{OutboundIpResult, Prober};
 
@@ -172,41 +171,6 @@ async fn an_answer_from_before_a_long_sleep_is_asked_again() {
         .outbound_ip("node-a", &urls, Some(Duration::from_secs(4)), Some(&token))
         .await;
     assert!(!aged.reused, "{aged:?}");
-}
-
-#[test]
-fn an_address_has_to_be_whole() {
-    let cases = [
-        ("fl=12f\nip=203.0.113.7\nts=1700000000.1", true),
-        (r#"{"ip":"2001:db8::7","country":"JP"}"#, true),
-        (r#"{"ip":"::ffff:203.0.113.7"}"#, true),
-        (r#"a::after{content:""}"#, false),
-        ("div::before,li::marker{color:#fff}", false),
-        ("::-webkit-scrollbar{width:0}", false),
-        (r#"<a href="http://127.0.0.1/login">"#, false),
-    ];
-    for (body, want) in cases {
-        assert_eq!(mentions_ip(body), want, "mentions_ip({body:?})");
-    }
-}
-
-#[test]
-fn local_addresses_do_not_count() {
-    for body in [
-        "ip=192.168.1.1",
-        r#"{"ip":"10.20.30.40"}"#,
-        "ip=172.16.0.9",
-        "ip=100.64.12.34",
-        "ip=100.127.255.254",
-        r#"{"ip":"fd00::1"}"#,
-        r#"{"ip":"::ffff:192.168.1.1"}"#,
-        "ip=169.254.1.1",
-        "ip=0.0.0.0",
-        "ip=255.255.255.255",
-    ] {
-        assert!(!mentions_ip(body), "mentions_ip({body:?})");
-    }
-    assert!(mentions_ip("ip=100.128.0.1"));
 }
 
 #[tokio::test]

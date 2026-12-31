@@ -8,7 +8,7 @@ use rand::RngExt;
 use tokio::task::JoinHandle;
 
 use super::net::{Node, Topology, site_ip};
-use crate::isolate::{run, words};
+use crate::isolate::{capture, run, words};
 
 #[derive(Clone, Debug)]
 pub enum Fault {
@@ -228,7 +228,7 @@ pub fn read_counters(topo: &Topology) -> Vec<(u64, u64)> {
     topo.nodes
         .iter()
         .map(|node| {
-            let listed = super::net::capture(
+            let listed = capture(
                 "ip",
                 &words(&format!(
                     "netns exec {} iptables -t mangle -nvxL PREROUTING",

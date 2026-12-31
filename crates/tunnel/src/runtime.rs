@@ -445,8 +445,7 @@ impl Tunnel {
     pub async fn dial_inner(&self, target: &Address, proxy: Option<&str>) -> io::Result<BoxStream> {
         let (runtime, closing) = self.inner.enter_own()?;
         let own = Self::own(&runtime, &closing, target, proxy);
-        let (stream, _) = inner::dial_inner(&self.inner, &runtime, own).await?;
-        Ok(stream)
+        inner::dial_inner(&self.inner, &runtime, own).await
     }
 
     /// As `dial_inner`, with the chains the connection took (exit first, then the groups

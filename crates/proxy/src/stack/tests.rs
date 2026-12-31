@@ -219,6 +219,26 @@ async fn a_stopped_stack_delivers_no_queued_datagram() {
 }
 
 #[tokio::test]
+async fn a_closed_udp_socket_leaves_the_next_one_on_its_port_alone() {
+    let wired = unwired();
+    let closed = wired.stack.bind_udp().unwrap();
+    closed.close();
+    lock(&wired.stack.inner).next_port = closed.port;
+    let next = wired.stack.bind_udp().unwrap();
+    assert_eq!(next.port, closed.port);
+    let cx = &mut Context::from_waker(Waker::noop());
+    closed.put_back(peer_at(53), b"late".to_vec());
+    let Poll::Ready(Err(err)) = closed.poll_recv(cx) else {
+        panic!("a closed socket received");
+    };
+    assert_eq!(err.kind(), io::ErrorKind::NotConnected);
+    closed.close();
+    drop(closed);
+    assert!(next.poll_recv(cx).is_pending());
+    stop(&wired.driver).await;
+}
+
+#[tokio::test]
 async fn a_stopped_stack_opens_no_tcp_connection() {
     let wired = unwired();
     stop(&wired.driver).await;

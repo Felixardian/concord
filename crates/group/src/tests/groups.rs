@@ -322,6 +322,27 @@ async fn routing_before_the_probe_of_a_dead_pick_leaves_the_pick_to_the_probe() 
 }
 
 #[tokio::test(start_paused = true)]
+async fn the_probe_of_an_earlier_pick_leaves_the_later_one_alone() {
+    let rig = Rig::new(&config(&format!(
+        "  - {{name: f, type: fallback, proxies: [c, a, b], url: '{TEST_URL}'}}\n"
+    )));
+    for name in ["a", "b"] {
+        let node = rig.out.node(name).unwrap();
+        node.health()
+            .record(History::Configured, &key(TEST_URL), ProbeResult::Failed);
+    }
+    let earlier = rig.out.stage_selection("f", "a").unwrap();
+    let later = rig.out.stage_selection("f", "b").unwrap();
+    rig.out.probe_selection(&earlier).await;
+    rig.out.settle_selection(earlier);
+    assert_eq!(rig.leaf("f"), "c");
+    assert_eq!(rig.store.get("f").as_deref(), Some("b"));
+    rig.out.probe_selection(&later).await;
+    assert!(rig.out.settle_selection(later));
+    assert_eq!(rig.leaf("f"), "b");
+}
+
+#[tokio::test(start_paused = true)]
 async fn a_url_test_group_picks_the_fastest_and_keeps_it_within_tolerance() {
     let rig = Rig::new(&config(&format!(
         "  - {{name: wide, type: url-test, proxies: [a, b], url: '{TEST_URL}', tolerance: 100}}\n  - {{name: tight, type: url-test, proxies: [a, b], url: '{TEST_URL}', tolerance: 10}}\n"
@@ -472,70 +493,125 @@ async fn use_position_orders_provider_nodes_among_the_group_proxies() {
     assert_eq!(members(&rig, "g"), ["a", "HK-01", "HK-02", "b"]);
 }
 
-#[tokio::test]
-async fn a_quarantined_provider_node_is_rejected_when_selected() {
-    let rig = Rig::new(
-        "proxy-providers:
+/// `a` works and `ts` does not, each on its own and from the provider `p`.
+const HALF: &str = "proxies:
+  - {name: a, type: direct}
+  - {name: ts, type: zerotier}
+  - {name: via, type: socks5, server: 127.0.0.1, port: 1, dialer-proxy: ts}
+proxy-providers:
   p:
     type: inline
     payload:
-      - {name: good, type: direct}
-      - {name: ts, type: zerotier}
-proxy-groups:
-  - {name: g, type: select, use: [p]}
-",
-    );
-    assert_eq!(members(&rig, "g"), ["good"]);
-    assert_eq!(rig.leaf("ts"), "<rejected>");
-    rig.store.set("g", "ts");
-    assert_eq!(rig.leaf("g"), "<rejected>");
-}
-
-#[tokio::test]
-async fn a_selector_pinned_on_a_node_the_config_dropped_is_rejected() {
-    let rig = Rig::new(
-        "proxies:
-  - {name: a, type: direct}
-  - {name: ts, type: zerotier}
-proxy-groups:
-  - {name: g, type: select, proxies: [a, ts]}
-",
-    );
-    assert_eq!(rig.leaf("g"), "a");
-    rig.store.set("g", "ts");
-    assert_eq!(rig.leaf("g"), "<rejected>");
-}
-
-#[tokio::test]
-async fn a_saved_pick_of_a_dropped_node_is_restored_and_refused() {
-    let rig = Rig::new(
-        "proxies:
-  - {name: a, type: direct}
-  - {name: ts, type: zerotier}
-proxy-groups:
-  - {name: g, type: select, proxies: [a, ts]}
-",
-    );
-    rig.out.restore_selections([("g".into(), "ts".into())]);
-    assert_eq!(rig.leaf("g"), "<rejected>");
-    assert_eq!(rig.out.select("g", "ts").await, Err(SelectError::NoProxy));
-    rig.out.select("g", "a").await.unwrap();
-    assert_eq!(rig.leaf("g"), "a");
-}
-
-#[tokio::test]
-async fn a_group_whose_only_members_are_quarantined_is_rejected_unless_it_says_otherwise() {
-    let payload = "proxy-providers:
-  p:
-    type: inline
-    payload:
-      - {name: ts, type: zerotier}
+      - {name: pts, type: sudoku}
+      - {name: pa, type: direct}
 ";
+
+/// The error of a connection and of a UDP session through `name`, which must take UDP.
+async fn refusals(rig: &Rig, name: &str) -> [String; 2] {
+    let Resolved::Route(route) = rig.resolve(name) else {
+        panic!("{name} leads nowhere");
+    };
+    assert!(route.udp, "the next rule would take the UDP flow of {name}");
+    let env = rig.out.env();
+    let cx = DialCx::new(&env, Initiator::Other, None);
+    let dst = Address::new("a.test", 80);
+    let tcp = env.nodes.dial_via(name, &cx, &dst).await.err();
+    let udp = env.nodes.associate_via(name, &cx, &dst).await.err();
+    [tcp, udp].map(|err| err.expect("the dial must fail").to_string())
+}
+
+#[tokio::test]
+async fn an_unavailable_node_refuses_both_networks_wherever_it_is_named() {
     let rig = Rig::new(&format!(
-        "{payload}proxy-groups:\n  - {{name: g, type: select, use: [p]}}\n  - {{name: kept, type: select, use: [p], empty-fallback: DIRECT}}\n"
+        "{HALF}proxy-groups:
+  - {{name: picked, type: select, proxies: [ts, a]}}
+  - {{name: only, type: url-test, proxies: [ts]}}
+  - {{name: emptied, type: select, use: [p], filter: none, empty-fallback: ts}}
+  - {{name: nested, type: fallback, proxies: [only]}}
+"
     ));
-    assert_eq!(rig.leaf("g"), "<rejected>");
-    assert_eq!(rig.leaf("kept"), "DIRECT");
+    let direct = |rig: &Rig| rig.book.get("DIRECT").connects.load(Ordering::SeqCst);
+    for name in ["ts", "picked", "only", "emptied", "nested"] {
+        for refusal in refusals(&rig, name).await {
+            assert_eq!(
+                refusal,
+                "proxy ts is unavailable: proxy type 'zerotier' is not supported by this core",
+                "{name}"
+            );
+        }
+    }
+    assert!(refusals(&rig, "pts").await[0].contains("'sudoku'"));
+    assert_eq!(direct(&rig), 0);
+}
+
+#[tokio::test]
+async fn a_node_whose_dialer_is_unavailable_fails_without_being_marked() {
+    let rig = Rig::new(HALF);
+    let env = rig.out.env();
+    let cx = DialCx::new(&env, Initiator::Other, None);
+    let target = Address::new("a.test", 80);
+    let dialed = env.nodes.dial_via("via", &cx, &target).await;
+    let err = dialed.err().expect("the dialer cannot be used");
+    assert!(err.to_string().contains("proxy ts is unavailable"), "{err}");
+    assert_eq!(rig.book.get("DIRECT").connects.load(Ordering::SeqCst), 0);
+    assert!(!rig.out.node("via").unwrap().is_unavailable());
+}
+
+#[tokio::test]
+async fn a_select_group_takes_an_unavailable_node_first_picked_or_restored() {
+    let rig = Rig::new(&format!(
+        "{HALF}proxy-groups:
+  - {{name: first, type: select, proxies: [ts, a]}}
+  - {{name: g, type: select, proxies: [a, ts], use: [p]}}
+"
+    ));
+    assert_eq!(rig.leaf("first"), "ts");
+    assert_eq!(members(&rig, "g"), ["a", "ts", "pts", "pa"]);
+    assert_eq!(rig.leaf("g"), "a");
+    rig.out.select("g", "ts").await.unwrap();
+    assert_eq!(rig.leaf("g"), "ts");
+    rig.out.restore_selections([("g".into(), "pts".into())]);
+    assert_eq!(rig.leaf("g"), "pts");
+}
+
+#[tokio::test]
+async fn groups_that_choose_by_tests_avoid_an_unavailable_node_from_the_start() {
+    let kinds = ["url-test", "fallback", "smart", "load-balance"];
+    let mut yaml = format!("{HALF}proxy-groups:\n");
+    for kind in kinds {
+        yaml.push_str(&format!(
+            "  - {{name: {kind}, type: {kind}, proxies: [ts, a], url: '{TEST_URL}'}}\n"
+        ));
+    }
+    let rig = Rig::new(&yaml);
+    for tested in [false, true] {
+        if tested {
+            assert_eq!(rig.test("ts").await, -2);
+            rig.test("a").await;
+        }
+        for kind in kinds {
+            for host in ["a.test", "b.test", "c.test", "d.test"] {
+                assert_eq!(rig.leaf_at(kind, host), "a", "{kind}, tested: {tested}");
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn filters_read_the_type_an_unavailable_node_was_given() {
+    let rig = Rig::new(&format!(
+        "{HALF}  odd:
+    type: inline
+    payload:
+      - {{name: x, type: abc}}
+      - {{name: k, type: vmess, server: x, port: 1, uuid: u, cipher: auto, network: mkcp}}
+proxy-groups:
+  - {{name: typed, type: select, include-all: true, exclude-type: 'ZeroTier|abc|vmess'}}
+  - {{name: named, type: select, include-all: true, filter: '^ts$|^x$'}}
+"
+    ));
+    assert_eq!(members(&rig, "typed"), ["a", "via", "pts", "pa"]);
+    assert_eq!(members(&rig, "named"), ["ts", "x"]);
 }
 
 #[tokio::test]

@@ -1,14 +1,14 @@
 use std::io;
-use std::pin::Pin;
 use std::task::{Context, Poll, ready};
 
 pub(super) use concord_common::tls_wire::{
     MAX_TLS_PLAINTEXT as MAX_PLAINTEXT, RECORD_HEADER_LEN as HEADER,
     RECORD_TYPE_HANDSHAKE as HANDSHAKE,
 };
-use tokio::io::{AsyncRead, ReadBuf};
+use tokio::io::AsyncRead;
 
 use crate::http1::invalid;
+use crate::read_byte::poll_fill;
 
 pub(super) const CHANGE_CIPHER_SPEC: u8 = 20;
 pub(super) const ALERT: u8 = 21;
@@ -36,34 +36,21 @@ impl FrameReader {
         cx: &mut Context<'_>,
     ) -> Poll<io::Result<Option<Vec<u8>>>> {
         loop {
-            if self.have == self.buf.len() {
-                if !self.sized {
-                    let len = match (self.buf.get(3), self.buf.get(4)) {
-                        (Some(hi), Some(lo)) => usize::from(u16::from_be_bytes([*hi, *lo])),
-                        _ => return Poll::Ready(Err(invalid("short TLS record header"))),
-                    };
-                    self.sized = true;
-                    self.buf.resize(HEADER + len, 0);
-                    continue;
-                }
+            if !ready!(poll_fill(inner, cx, &mut self.buf, &mut self.have))? {
+                return Poll::Ready(Ok(None));
+            }
+            if self.sized {
                 let frame = std::mem::replace(&mut self.buf, vec![0; HEADER]);
                 self.have = 0;
                 self.sized = false;
                 return Poll::Ready(Ok(Some(frame)));
             }
-            let Some(window) = self.buf.get_mut(self.have..) else {
-                return Poll::Ready(Err(invalid("TLS record window")));
+            let len = match (self.buf.get(3), self.buf.get(4)) {
+                (Some(hi), Some(lo)) => usize::from(u16::from_be_bytes([*hi, *lo])),
+                _ => return Poll::Ready(Err(invalid("short TLS record header"))),
             };
-            let mut window = ReadBuf::new(window);
-            ready!(Pin::new(&mut *inner).poll_read(cx, &mut window))?;
-            let got = window.filled().len();
-            if got == 0 {
-                if self.have == 0 && !self.sized {
-                    return Poll::Ready(Ok(None));
-                }
-                return Poll::Ready(Err(io::ErrorKind::UnexpectedEof.into()));
-            }
-            self.have += got;
+            self.sized = true;
+            self.buf.resize(HEADER + len, 0);
         }
     }
 }

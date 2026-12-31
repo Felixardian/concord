@@ -8,11 +8,10 @@ use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
 use super::crypto::Aead;
 use super::mask::{HeaderMask, MaskedRead, MaskedWrite};
-use super::wire::{IV_LEN, RECORD_HEADER_LEN, record_body_len};
+use super::wire::{IV_LEN, RECORD_HEADER_LEN, TAG_LEN, record_body_len};
 use super::{Client, invalid};
 
 const MAX_PLAINTEXT: usize = 8192;
-const TAG_LEN: usize = 16;
 
 pub(super) struct Session {
     pub(super) united: Arc<[u8]>,

@@ -426,6 +426,79 @@ fn a_module_leaves_a_dns_server_written_as_one_value() {
 }
 
 #[test]
+fn a_module_s_plain_servers_beside_encrypted_ones_bootstrap_only_as_addresses() {
+    let base = BASE.replace("[1.1.1.1]", "[1.1.1.1]\n  default-nameserver: [9.9.9.9]");
+    for (servers, want) in [
+        ("1.0.0.1, system", vec!["1.0.0.1", "system://"]),
+        ("UDP://1.0.0.1", vec!["UDP://1.0.0.1"]),
+        ("tls://dns.test, udp://1.0.0.1", vec!["udp://1.0.0.1"]),
+        ("tls://dns.test", vec!["9.9.9.9"]),
+        ("%INSERT% udp://1.0.0.1", vec!["udp://1.0.0.1", "9.9.9.9"]),
+        ("%INSERT% tls://dns.test", vec!["9.9.9.9"]),
+        ("%APPEND% udp://1.0.0.1", vec!["9.9.9.9", "udp://1.0.0.1"]),
+        ("%APPEND% tls://dns.test", vec!["9.9.9.9"]),
+    ] {
+        let module = format!(
+            "[General]\ndns-server = {servers}\nencrypted-dns-server = https://dns.test/q\n"
+        );
+        let text = format!(
+            "{base}mitm:\n  enable: true\n  modules:\n{}",
+            inline("dns", &module)
+        );
+        let dns = load_str(&text, &LoadOptions::default())
+            .unwrap_or_else(|err| panic!("{servers}: {err}"))
+            .dns;
+        let written = |list: &[crate::dns::Upstream]| -> Vec<String> {
+            list.iter().map(|server| server.text.clone()).collect()
+        };
+        assert_eq!(written(&dns.default_nameserver), want, "{servers}");
+        assert_eq!(written(&dns.nameserver), ["https://dns.test/q"]);
+    }
+}
+
+#[test]
+fn a_module_s_unreadable_dns_server_leaves_the_profile_loading() {
+    let surge = |server: &str| format!("[General]\ndns-server = {server}\n");
+    let stash = |key: &str, server: &str| format!("dns:\n  {key}: #!replace\n    - {server}\n");
+    for (module, nameserver, bootstrap) in [
+        (surge("1.1.1.1:99999"), "1.1.1.1", None),
+        (surge("rcode://bogus"), "1.1.1.1", None),
+        (surge("h3://dns.test:99999/q"), "1.1.1.1", None),
+        (surge("easytier://node"), "1.1.1.1", None),
+        (surge("8.8.8.8:5353"), "8.8.8.8:5353", None),
+        (stash("nameserver", "tls://dns.test:99999"), "1.1.1.1", None),
+        (
+            stash("nameserver", "tls://dns.test"),
+            "tls://dns.test",
+            None,
+        ),
+        (
+            stash("default-nameserver", "tls://dns.test"),
+            "1.1.1.1",
+            None,
+        ),
+        (
+            stash("default-nameserver", "tls://9.9.9.9"),
+            "1.1.1.1",
+            Some("tls://9.9.9.9"),
+        ),
+    ] {
+        let text = format!(
+            "{BASE}mitm:\n  enable: true\n  modules:\n{}",
+            inline("dns", &module)
+        );
+        let dns = load_str(&text, &LoadOptions::default())
+            .unwrap_or_else(|err| panic!("{module}: {err}"))
+            .dns;
+        assert_eq!(dns.nameserver.len(), 1, "{module}");
+        assert_eq!(dns.nameserver[0].text, nameserver, "{module}");
+        let written = |server: &str| dns.default_nameserver.iter().any(|up| up.text == server);
+        assert!(!written("tls://dns.test"), "{module}");
+        assert!(bootstrap.is_none_or(written), "{module}");
+    }
+}
+
+#[test]
 fn a_module_can_replace_the_system_resolver() {
     let servers = |text: &str| -> Vec<String> {
         let loaded = load_str(text, &LoadOptions::default()).unwrap();
@@ -586,4 +659,17 @@ fn only_the_rule_sets_a_module_brought_are_marked_as_its_own() {
     );
     let kept = profile(&own, BTreeMap::new()).rule_providers.remove(0);
     assert!(!kept.from_module, "{kept:?}");
+}
+
+#[test]
+fn only_the_first_module_of_a_name_is_read_from_its_path() {
+    let section = |modules: &str| -> Map {
+        let text = format!("enable: true\nmodules:\n{modules}");
+        crate::yaml::parse_document(&text).unwrap().root
+    };
+    let twice = section("  - {name: m, path: a.sgmodule}\n  - {name: m, path: b.sgmodule}\n");
+    let named = [("m".to_owned(), "a.sgmodule".to_owned())];
+    assert_eq!(module_paths(&twice), named);
+    let inline = section("  - {name: m, text: '#!name=m'}\n  - {name: m, path: b.sgmodule}\n");
+    assert_eq!(module_paths(&inline), []);
 }

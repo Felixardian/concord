@@ -15,6 +15,7 @@ use std::time::Duration;
 use concord_api::{Control, ControlOptions, EventBus, LogBridge};
 use concord_engine::{Engine, EngineConfig};
 use concord_ipc::{FramedChannel, Token};
+use concord_platform::is_privileged;
 use concord_rpc::Server;
 use tokio::runtime::Builder;
 use tokio_util::sync::CancellationToken;
@@ -209,18 +210,6 @@ fn read_token(stdin: impl BufRead) -> Result<Token, &'static str> {
         return Err("missing");
     }
     Token::parse(line.trim_end_matches(['\r', '\n'])).map_err(|_| "malformed")
-}
-
-#[cfg(unix)]
-#[allow(unsafe_code, reason = "geteuid takes no arguments and cannot fail")]
-fn is_privileged() -> bool {
-    // SAFETY: see the allow above.
-    unsafe { libc::geteuid() == 0 }
-}
-
-#[cfg(windows)]
-fn is_privileged() -> bool {
-    concord_platform::HomeDir::process_is_elevated()
 }
 
 #[cfg(unix)]

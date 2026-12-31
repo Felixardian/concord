@@ -301,13 +301,13 @@ impl Server {
         iv: &[u8; IV_LEN],
         nfs_key: &[u8; 32],
         sealed: &[u8; SEALED_LEN_SIZE],
-    ) -> io::Result<(Aead, bool, usize)> {
+    ) -> io::Result<(Aead, usize)> {
         for use_aes in [true, false] {
             let mut aead = Aead::new(iv, nfs_key, use_aes)?;
             let mut buf = sealed.to_vec();
             if aead.open(&mut buf, &[]).is_ok() {
                 let raw: [u8; 2] = buf.as_slice().try_into().map_err(invalid)?;
-                return Ok((aead, use_aes, usize::from(u16::from_be_bytes(raw))));
+                return Ok((aead, usize::from(u16::from_be_bytes(raw))));
             }
         }
         Err(invalid("failed to authenticate handshake length"))
@@ -319,12 +319,11 @@ impl Server {
         let (iv, nfs_key) = self.open_relays(&mut iv_and_relays)?;
         let mut sealed_len = [0u8; SEALED_LEN_SIZE];
         io.read_exact(&mut sealed_len).await?;
-        let (mut nfs_aead, use_aes, length) = Self::open_length(&iv, &nfs_key, &sealed_len)?;
+        let (mut nfs_aead, length) = Self::open_length(&iv, &nfs_key, &sealed_len)?;
         if length == SEALED_TICKET_SIZE {
-            self.handshake_0rtt(io, iv, nfs_key, &mut nfs_aead, use_aes)
-                .await
+            self.handshake_0rtt(io, iv, nfs_key, &mut nfs_aead).await
         } else {
-            self.handshake_1rtt(io, iv, nfs_key, &mut nfs_aead, use_aes, length)
+            self.handshake_1rtt(io, iv, nfs_key, &mut nfs_aead, length)
                 .await
         }
     }
@@ -335,7 +334,6 @@ impl Server {
         iv: [u8; IV_LEN],
         nfs_key: [u8; 32],
         nfs_aead: &mut Aead,
-        use_aes: bool,
     ) -> io::Result<Encrypted> {
         if !self.allows_0rtt() {
             return Err(invalid("0-RTT is not allowed"));
@@ -362,8 +360,8 @@ impl Server {
         };
         let united = unite_secrets(&pfs_key, &nfs_key);
         let server_random: [u8; IV_LEN] = rand::rng().random();
-        let send = Aead::new(&server_random, &united, use_aes)?;
-        let recv = Aead::new(&sealed_ticket, &united, use_aes)?;
+        let send = Aead::new(&server_random, &united, nfs_aead.uses_aes())?;
+        let recv = Aead::new(&sealed_ticket, &united, nfs_aead.uses_aes())?;
         Ok(Encrypted::new(
             io,
             Session {
@@ -387,7 +385,6 @@ impl Server {
         iv: [u8; IV_LEN],
         nfs_key: [u8; 32],
         nfs_aead: &mut Aead,
-        use_aes: bool,
         length: usize,
     ) -> io::Result<Encrypted> {
         if length < MIN_PFS_LEN {
@@ -409,11 +406,11 @@ impl Server {
         let pfs_key: [u8; PFS_SECRET_LEN] = make_pfs_secret(mlkem_shared.as_ref(), &x_shared)?;
         let server_pfs_pub = PfsReply::encode(ct.as_ref(), &x25519_public(&server_x)?);
         let united = unite_secrets(&pfs_key, &nfs_key);
-        let mut send = Aead::new(&server_pfs_pub, &united, use_aes)?;
+        let mut send = Aead::new(&server_pfs_pub, &united, nfs_aead.uses_aes())?;
         let client_pfs_ctx = pfs_pub
             .get(..PFS_OFFER_LEN)
             .ok_or_else(|| invalid("short PFS public key"))?;
-        let recv = Aead::new(client_pfs_ctx, &united, use_aes)?;
+        let recv = Aead::new(client_pfs_ctx, &united, nfs_aead.uses_aes())?;
 
         let raw_ticket: [u8; TICKET_LEN] = rand::rng().random();
         let seconds = self.draw_ticket_seconds();

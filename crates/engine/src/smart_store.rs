@@ -49,6 +49,7 @@ impl SmartStore {
         lock(&self.servers).dns = servers;
     }
 
+    #[cfg(any(unix, test))]
     pub fn set_vpn_dns(&self, servers: Vec<IpAddr>) {
         lock(&self.servers).vpn_dns = servers;
     }

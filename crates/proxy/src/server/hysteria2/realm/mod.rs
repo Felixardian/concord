@@ -17,15 +17,17 @@ use std::time::Duration;
 use concord_common::HostResolver;
 use concord_common::serve::InboundCx;
 use concord_config::listener::Hysteria2ServerRealm;
-use concord_tls::TlsConnector;
+use concord_tls::{TlsConnector, TrustStore};
 use quinn::AsyncUdpSocket;
 use tokio::sync::{Mutex as AsyncMutex, mpsc, watch};
 use tokio_util::sync::CancellationToken;
 
-use self::control::{ControlClient, build_tls};
+use self::control::ControlClient;
 use self::lifecycle::StunState;
 use self::punch_socket::{PunchShared, PunchSocket};
+use crate::ctx::BuildCtx;
 use crate::hysteria2::realm::control::{Target, target as parse_target};
+use crate::hysteria2::realm::control_tls;
 use crate::server::{ServerEnv, ServerError};
 
 const EVENT_BUFFER: usize = 16;
@@ -58,7 +60,12 @@ impl RealmConfig {
         let r = &cfg.realm;
         let target = parse_target(&r.server_url)
             .map_err(|err| ServerError::Invalid(format!("realm-opts: {err}")))?;
-        let tls = build_tls(r, env.home, env.trust)?;
+        let trust = env
+            .trust
+            .cloned()
+            .unwrap_or_else(|| TrustStore::new(&[], Vec::new()));
+        let ctx = BuildCtx::new(trust, env.tasks.clone()).with_home(env.home.clone());
+        let tls = control_tls(r, &ctx)?;
         Ok(Arc::new(RealmConfig {
             target,
             token: r.token.clone(),

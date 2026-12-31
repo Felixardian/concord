@@ -74,6 +74,8 @@ pub struct StackConfig {
     pub tcp: TcpConfig,
     pub max_connections: usize,
     pub pool_limit: usize,
+    /// The most resets of no connection, and refusals of a host's own, between two polls.
+    pub reset_burst: u32,
     /// For packets a remote peer built. A TUN's come from the local kernel.
     pub verify_tcp_checksum: bool,
 }
@@ -84,6 +86,7 @@ impl Default for StackConfig {
             tcp: TcpConfig::default(),
             max_connections: MAX_CONNECTIONS,
             pool_limit: POOL_LIMIT,
+            reset_burst: RESET_BURST,
             verify_tcp_checksum: false,
         }
     }
@@ -126,8 +129,7 @@ pub struct TcpStack {
     by_addr: HashMap<(SocketAddr, SocketAddr), u32>,
     notifier: Arc<Notifier>,
     pool: Arc<ChunkPool>,
-    /// A set: a deadline scheduled again, as a keepalive is after every busy spell, is one
-    /// entry.
+    /// At most one entry a connection, at its `sched_at`.
     timers: BTreeSet<(u64, u32, u32)>,
     touched: Vec<ConnId>,
     blocked: Vec<ConnId>,
@@ -163,7 +165,7 @@ impl TcpStack {
             live: 0,
             evict_cursor: 0,
             batch_now: None,
-            resets_left: RESET_BURST,
+            resets_left: config.reset_burst,
             flow_owner: None,
         }
     }
@@ -323,6 +325,9 @@ impl TcpStack {
     fn remove(&mut self, id: ConnId, conn: Box<Conn>) {
         if self.by_addr.get(&(conn.tcb.local, conn.tcb.remote)) == Some(&id.index) {
             self.by_addr.remove(&(conn.tcb.local, conn.tcb.remote));
+        }
+        if let Some(at) = conn.sched_at {
+            self.timers.remove(&(at, id.index, id.generation));
         }
         self.live -= 1;
         {
@@ -504,7 +509,7 @@ impl TcpStack {
     /// Runs application notifications and due timers and sends what is pending. Returns
     /// when to call again at the latest, in the stack's clock.
     pub fn poll(&mut self, egress: &mut dyn Egress) -> Option<u64> {
-        self.resets_left = RESET_BURST;
+        self.resets_left = self.config.reset_burst;
         let now = self.now();
         self.run_dirty(now, egress);
         self.run_timers(now, egress);
@@ -567,10 +572,6 @@ impl TcpStack {
             let Some(mut conn) = self.take(id) else {
                 continue;
             };
-            if conn.sched_at != Some(at) {
-                self.put_back(id, conn);
-                continue;
-            }
             conn.sched_at = None;
             if conn.tcb.next_deadline().is_some_and(|due| due <= now) {
                 conn.tcb
@@ -632,7 +633,9 @@ impl TcpStack {
             if let Some(due) = conn.tcb.next_deadline()
                 && conn.sched_at.is_none_or(|at| due < at)
             {
-                conn.sched_at = Some(due);
+                if let Some(at) = conn.sched_at.replace(due) {
+                    self.timers.remove(&(at, id.index, id.generation));
+                }
                 self.timers.insert((due, id.index, id.generation));
             }
             self.put_back(id, conn);

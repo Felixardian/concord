@@ -8,7 +8,7 @@ use concord_common::Address;
 use concord_common::serve::{HANDSHAKE_TIMEOUT, InboundCx, ServeFuture};
 use concord_config::listener::JlsServer as JlsDef;
 use concord_tls::server::{JlsReplays, JlsServer, JlsServerOptions};
-use concord_tls::{JlsAuth, Tls13Stream};
+use concord_tls::{JlsAuth, RecordStream};
 use tokio::net::TcpStream;
 
 use super::front::authenticated;
@@ -60,7 +60,7 @@ impl JlsFront {
         then: F,
     ) -> ServeFuture
     where
-        F: FnOnce(Tls13Stream, Arc<str>, Arc<InboundCx>) -> Fut + Send + 'static,
+        F: FnOnce(RecordStream, Arc<str>, Arc<InboundCx>) -> Fut + Send + 'static,
         Fut: Future<Output = ()> + Send + 'static,
     {
         Box::pin(async move {

@@ -259,8 +259,8 @@ fn v6_fixed_salt_wire_matches_upstream_alpha() {
 }
 
 #[test]
-fn v6_options_warn_for_older_versions_and_quarantine_oversized_id() {
-    use concord_config::{Capabilities, ProxyParse, parse_proxy};
+fn v6_options_are_ignored_on_older_versions_and_an_oversized_id_is_rejected() {
+    use concord_config::{Capabilities, parse_proxy};
     use serde_json::json;
     for version in [0, 1, 2, 3, 4, 5] {
         for extra in [json!({"mode":"default"}), json!({"userkey":"alice-key"})] {
@@ -269,10 +269,7 @@ fn v6_options_warn_for_older_versions_and_quarantine_oversized_id() {
             node.as_object_mut()
                 .unwrap()
                 .extend(extra.as_object().unwrap().clone());
-            let parsed = parse_proxy(node.as_object().unwrap(), &Capabilities::full()).unwrap();
-            let ProxyParse::Ok(def) = parsed else {
-                panic!("{node}");
-            };
+            let def = parse_proxy(node.as_object().unwrap(), &Capabilities::full()).unwrap();
             let concord_config::proxy::ProxyKind::Snell(opts) = &def.kind else {
                 unreachable!();
             };
@@ -287,8 +284,5 @@ fn v6_options_warn_for_older_versions_and_quarantine_oversized_id() {
     }
     let node = json!({"name":"s","type":"snell","server":"a.test","port":443,
         "psk":"snell-v6-test-psk-0123456789","version":6,"userkey":"a".repeat(256)});
-    assert!(matches!(
-        parse_proxy(node.as_object().unwrap(), &Capabilities::full()).unwrap(),
-        ProxyParse::Quarantined { .. }
-    ));
+    assert!(parse_proxy(node.as_object().unwrap(), &Capabilities::full()).is_err());
 }

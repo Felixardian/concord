@@ -18,7 +18,8 @@ pub mod procnet;
 mod windows;
 
 #[cfg(not(any(windows, target_os = "macos", linux_host)))]
-use concord_common::{FlowKey, ProcessInfo};
+use concord_common::FlowKey;
+use concord_common::ProcessInfo;
 
 #[cfg(target_os = "macos")]
 pub(crate) use darwin::{Owners, list_fds};
@@ -26,6 +27,15 @@ pub(crate) use darwin::{Owners, list_fds};
 pub(crate) use linux::Owners;
 #[cfg(windows)]
 pub(crate) use windows::Owners;
+
+#[cfg(any(windows, target_os = "macos", linux_host))]
+fn process_at(uid: Option<u32>, path: String) -> ProcessInfo {
+    let name = std::path::Path::new(&path)
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    ProcessInfo { uid, name, path }
+}
 
 #[derive(Clone, Copy)]
 enum Bound {

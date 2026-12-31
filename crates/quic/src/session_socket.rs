@@ -21,7 +21,7 @@ const SESSION_QUEUE: usize = 256;
 /// `PacketConn`; received ones wait in a queue that drops when full, as quic-go's does.
 pub struct SessionSocket {
     local: SocketAddr,
-    target: Address,
+    remote: SocketAddr,
     send: Arc<SendSlot>,
     incoming: Mutex<mpsc::Receiver<(Vec<u8>, SocketAddr)>>,
     session: Arc<dyn PacketSession>,
@@ -44,14 +44,14 @@ struct Slot {
 enum SendState {
     #[default]
     Idle,
-    Pending(PacketBuf),
+    Pending(PacketBuf, Address),
     Failed,
 }
 
 impl fmt::Debug for SessionSocket {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("SessionSocket")
-            .field("remote", &self.target)
+            .field("remote", &self.remote)
             .finish_non_exhaustive()
     }
 }
@@ -68,9 +68,8 @@ impl Drop for SessionSocket {
 impl SessionSocket {
     pub fn new(session: Arc<dyn PacketSession>, remote: SocketAddr, tasks: &Tasks) -> Arc<Self> {
         let (deliver, incoming) = mpsc::channel::<(Vec<u8>, SocketAddr)>(SESSION_QUEUE);
-        let target = Address::Socket(remote);
         let send = Arc::new(SendSlot::default());
-        let send_pump = tasks.spawn(finish_sends(session.clone(), target.clone(), send.clone()));
+        let send_pump = tasks.spawn(finish_sends(session.clone(), send.clone()));
         let receiver = session.clone();
         let recv_pump = tasks.spawn(async move {
             while let Ok((pkt, from)) = recv_packet(&*receiver).await {
@@ -87,7 +86,7 @@ impl SessionSocket {
         };
         Arc::new(SessionSocket {
             local,
-            target,
+            remote,
             send,
             incoming: Mutex::new(incoming),
             session,
@@ -96,16 +95,16 @@ impl SessionSocket {
     }
 }
 
-async fn finish_sends(session: Arc<dyn PacketSession>, target: Address, send: Arc<SendSlot>) {
+async fn finish_sends(session: Arc<dyn PacketSession>, send: Arc<SendSlot>) {
     let mut ticket = Ticket::default();
     poll_fn(|cx| {
         loop {
             let mut slot = lock(&send.0);
-            let SendState::Pending(packet) = &mut slot.send else {
+            let SendState::Pending(packet, target) = &mut slot.send else {
                 slot.task = Some(cx.waker().clone());
                 return Poll::Pending;
             };
-            let sent = ready!(session.poll_send_with(cx, Some(&mut ticket), packet, &target));
+            let sent = ready!(session.poll_send_with(cx, Some(&mut ticket), packet, target));
             slot.send = if sent.is_ok() {
                 SendState::Idle
             } else {
@@ -138,7 +137,7 @@ impl UdpPoller for SessionPoller {
         match slot.send {
             SendState::Idle => return Poll::Ready(Ok(())),
             SendState::Failed => return Poll::Ready(Err(io::ErrorKind::BrokenPipe.into())),
-            SendState::Pending(_) => {}
+            SendState::Pending(..) => {}
         }
         slot.writable.register(Some(&mut this.ticket), cx.waker());
         Poll::Pending
@@ -160,19 +159,24 @@ impl AsyncUdpSocket for SessionSocket {
         let mut slot = lock(&self.send.0);
         match slot.send {
             SendState::Idle => {}
-            SendState::Pending(_) => return Err(io::ErrorKind::WouldBlock.into()),
+            SendState::Pending(..) => return Err(io::ErrorKind::WouldBlock.into()),
             SendState::Failed => return Err(io::ErrorKind::BrokenPipe.into()),
         }
         let mut packet = PacketBuf::with_headroom(self.session.headroom());
         packet.extend_from_slice(transmit.contents);
+        let mut target = self.remote;
+        if !self.session.has_one_destination() {
+            target.set_port(transmit.destination.port());
+        }
+        let target = Address::Socket(target);
         let mut cx = Context::from_waker(Waker::noop());
         match self
             .session
-            .poll_send_with(&mut cx, None, &mut packet, &self.target)
+            .poll_send_with(&mut cx, None, &mut packet, &target)
         {
             Poll::Ready(sent) => sent,
             Poll::Pending => {
-                slot.send = SendState::Pending(packet);
+                slot.send = SendState::Pending(packet, target);
                 if let Some(task) = slot.task.take() {
                     task.wake();
                 }
@@ -223,9 +227,11 @@ mod tests {
     #[derive(Default)]
     struct Gate {
         sent: Vec<Vec<u8>>,
+        ports: Vec<u16>,
         hold_after: Option<usize>,
         held: bool,
         fail: bool,
+        one_destination: bool,
         waker: Option<Waker>,
     }
 
@@ -259,7 +265,7 @@ mod tests {
             cx: &mut Context<'_>,
             _ticket: Option<&mut concord_common::waiters::Ticket>,
             pkt: &mut PacketBuf,
-            _dst: &Address,
+            dst: &Address,
         ) -> Poll<io::Result<()>> {
             let mut gate = lock(&self.0);
             if gate.held {
@@ -270,6 +276,7 @@ mod tests {
                 return Poll::Ready(Err(io::ErrorKind::ConnectionReset.into()));
             }
             gate.sent.push(pkt.as_slice().to_vec());
+            gate.ports.push(dst.port());
             if let Some(every) = gate.hold_after
                 && gate.sent.len().is_multiple_of(every)
             {
@@ -284,6 +291,10 @@ mod tests {
             _buf: &mut PacketBuf,
         ) -> Poll<io::Result<Address>> {
             Poll::Pending
+        }
+
+        fn has_one_destination(&self) -> bool {
+            lock(&self.0).one_destination
         }
     }
 
@@ -470,6 +481,40 @@ mod tests {
             .map(|d| u32::from_be_bytes(d[..].try_into().unwrap()))
             .collect();
         assert_eq!(sent, (0..COUNT).collect::<Vec<_>>());
+    }
+
+    #[tokio::test]
+    async fn a_datagram_leaves_for_the_port_it_was_sent_to_even_when_finished_later() {
+        let session = Arc::new(GateSession::default());
+        lock(&session.0).hold_after = Some(2);
+        let socket = SessionSocket::new(
+            session.clone(),
+            remote(),
+            &concord_common::Tasks::current(Default::default(), Default::default()),
+        );
+        let to = |port| Transmit {
+            destination: SocketAddr::new(remote().ip(), port),
+            ..transmit(b"x")
+        };
+        for port in [443, 5001, 5002] {
+            socket.try_send(&to(port)).unwrap();
+        }
+        assert_eq!(session.count(), 2);
+        let refused = socket.try_send(&to(5003)).unwrap_err();
+        assert_eq!(refused.kind(), io::ErrorKind::WouldBlock);
+        session.release();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while session.count() < 3 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the held datagram never left");
+        assert_eq!(lock(&session.0).ports, [443, 5001, 5002]);
+
+        lock(&session.0).one_destination = true;
+        socket.try_send(&to(5003)).unwrap();
+        assert_eq!(lock(&session.0).ports.last(), Some(&443));
     }
 
     #[tokio::test]

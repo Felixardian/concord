@@ -8,7 +8,7 @@ use concord_common::sync::lock;
 use concord_config::mitm::regex_source;
 use fancy_regex::Regex;
 
-use crate::limits::{PRESSURE_NO_BODIES, Pressure};
+use crate::limits::{PRESSURE_RELAY, Pressure};
 
 #[derive(Default)]
 pub(crate) struct RegexPool {
@@ -61,7 +61,7 @@ impl Regexes {
             .map(Arc::new);
         let mut built = lock(&self.built);
         // Read under the lock that `shed` takes after the level rises, so none slips in behind it.
-        if regex.is_none() || self.pressure.level() < PRESSURE_NO_BODIES {
+        if regex.is_none() || self.pressure.level() < PRESSURE_RELAY {
             built.insert(source.clone(), regex.clone());
         }
         regex

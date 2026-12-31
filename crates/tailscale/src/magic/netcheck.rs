@@ -32,7 +32,6 @@ const FASTEST_REGIONS: usize = 2; // net/netcheck/netcheck.go:509
 const FASTEST_TRIES: u32 = 2; // net/netcheck/netcheck.go:512
 const HOME_TRIES: u32 = 4; // net/netcheck/netcheck.go:529
 const INITIAL_TRIES: u32 = 3; // net/netcheck/netcheck.go:576
-const STUN_PORT: u16 = 3478; // net/netcheck/netcheck.go:1690
 
 /// How long after a report to run again. None once no packet has crossed the node for a while:
 /// its mappings may then lapse.
@@ -374,7 +373,6 @@ impl Run {
         };
         let tx = rand::random();
         self.sent.insert(tx, (set, probe.region, now));
-        let port = if port == 0 { STUN_PORT } else { port };
         out.push(Output::Send(tx, SocketAddr::new(ip, port)));
     }
 
@@ -567,6 +565,7 @@ mod tests {
     use super::*;
 
     const MAPPED: &str = "1.2.3.4:5";
+    const STUN_PORT: u16 = 3478;
 
     fn node(id: RegionId) -> RelayNode {
         RelayNode {
@@ -830,7 +829,6 @@ mod tests {
     fn a_name_is_resolved_once_and_a_family_turned_off_is_not_probed() {
         let mut unaddressed = node(1);
         unaddressed.v4 = None;
-        unaddressed.stun_port = Some(0);
         let mut net = Net::new();
         let out = net.on(start(&map_of(vec![(1, unaddressed, 0.0)])));
         assert_eq!(out, [Output::Resolve("relay.test".into())]);

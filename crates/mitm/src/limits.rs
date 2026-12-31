@@ -62,8 +62,19 @@ pub struct HostCeilings {
     pub store: usize,
     /// On each module's text, and on what reading it adds.
     pub module: concord_config::mitm::module::ModuleLimit,
-    /// On the HTTP/2 connections a session opens to its servers.
+    pub http: HttpCeilings,
+}
+
+/// What one decrypted connection may keep of the messages passing through it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct HttpCeilings {
+    /// An HTTP/1.1 connection's read and its write buffer, and so the head of a message.
+    pub http1_buffer: usize,
     pub upstream_windows: H2WindowLimit,
+    pub client_windows: H2WindowLimit,
+    pub client_streams: u32,
+    /// What waits on one HTTP/2 stream for the client to take it.
+    pub client_send_buffer: usize,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -230,10 +241,9 @@ fn resolve_written(raw: RawLimits) -> Result<Limits, LimitError> {
 
 pub const PRESSURE_NONE: u8 = 0;
 pub const PRESSURE_NO_SCRIPTS: u8 = 1;
-pub const PRESSURE_NO_BODIES: u8 = 2;
-pub const PRESSURE_RELAY: u8 = 3;
+pub const PRESSURE_RELAY: u8 = 2;
 
-/// Effective MITM memory pressure level (`0..=3`), computed and pushed by the engine arbiter.
+/// Effective MITM memory pressure level (`0..=2`), computed and pushed by the engine arbiter.
 #[derive(Default)]
 pub struct Pressure {
     level: AtomicU8,
@@ -248,7 +258,7 @@ impl Pressure {
         } else if after == PRESSURE_NONE && before != PRESSURE_NONE {
             tracing::info!("[MITM] memory pressure eased");
         }
-        after >= PRESSURE_NO_BODIES && before < PRESSURE_NO_BODIES
+        after >= PRESSURE_RELAY && before < PRESSURE_RELAY
     }
 
     pub fn level(&self) -> u8 {

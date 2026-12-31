@@ -14,7 +14,7 @@ use concord_common::{
     Address, BoxStream, DialCx, Initiator, Outbound, PacketBuf, recv_packet, send_packet,
 };
 use concord_config::proxy::ProxyKind;
-use concord_config::{Capabilities, ProxyParse, parse_proxy};
+use concord_config::{Capabilities, parse_proxy};
 use concord_tls::TrustStore;
 use concord_transport::session_pool::Pooled;
 use http::{HeaderMap, Request, Response, StatusCode};
@@ -281,9 +281,7 @@ impl Server {
         let fields = raw.as_object_mut().unwrap();
         fields.extend(verify.as_object().unwrap().clone());
         fields.extend(extra.as_object().unwrap().clone());
-        let ProxyParse::Ok(def) = parse_proxy(fields, &Capabilities::full()).unwrap() else {
-            panic!("trusttunnel was quarantined");
-        };
+        let def = parse_proxy(fields, &Capabilities::full()).unwrap();
         let ProxyKind::TrustTunnel(opts) = &def.kind else {
             unreachable!()
         };

@@ -1,7 +1,9 @@
 use serde_json::Value;
 
 use concord_config::yaml::ParsedDocument;
-use concord_config::{ConfigError, Map, Result, RuleLines};
+use concord_config::{ConfigError, Map, Result};
+
+use super::outbound::fold_rules;
 
 /// Containers a script may count on, each one that a load reads the same whether it is missing
 /// or empty. `mesh` is not among them: its presence alone joins a network.
@@ -49,11 +51,7 @@ pub fn script_input(document: &ParsedDocument) -> Result<String> {
         }
     }
     if let Some(lines) = &document.rules {
-        let items = lines
-            .iter()
-            .map(|line| Value::String(line.to_string()))
-            .collect();
-        entry(&mut out, "rules", &Value::Array(items))?;
+        entry(&mut out, "rules", &Value::Array(lines.to_values()))?;
     }
     for (key, list) in CONTAINERS {
         let given = document.root.get(key).is_some_and(|value| !value.is_null());
@@ -66,22 +64,15 @@ pub fn script_input(document: &ParsedDocument) -> Result<String> {
 }
 
 pub fn script_output(text: &str) -> Result<ParsedDocument> {
-    let Value::Object(mut root) = serde_json::from_str(text)? else {
+    let Value::Object(root) = serde_json::from_str(text)? else {
         return Err(ConfigError::new(
             "the script did not return a configuration object",
         ));
     };
-    let rules = match root.get("rules") {
-        Some(Value::Array(items)) if items.iter().all(Value::is_string) => {
-            let lines: RuleLines = items.iter().filter_map(Value::as_str).collect();
-            root.shift_remove("rules");
-            Some(lines)
-        }
-        _ => None,
-    };
-    Ok(ParsedDocument {
+    let mut document = ParsedDocument {
         root,
-        rules,
         ..ParsedDocument::default()
-    })
+    };
+    fold_rules(&mut document);
+    Ok(document)
 }

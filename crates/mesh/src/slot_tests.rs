@@ -5,7 +5,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::task::{Context, Waker};
 
-use concord_common::{SockOpts, Tasks};
+use concord_common::Tasks;
 use concord_proxy::stack::DirectRx;
 use tokio::sync::Notify;
 use tokio_util::sync::CancellationToken;
@@ -18,7 +18,7 @@ use crate::probe::Point;
 use crate::slot_view::{NameVerdict, canonical_dir_key};
 use crate::tailnet::{Sink as _, Snapshot};
 use crate::test_node::{ReleaseOnDrop, TestNode, TestState};
-use crate::testing::{digest, test_env, test_platform};
+use crate::testing::{TestPlatform, digest, test_env, test_platform};
 use crate::tunnel::{Bridge, Start};
 use concord_common::mesh::{MeshClaims, MeshLogin, NameClaim};
 
@@ -57,11 +57,22 @@ impl TailnetSlot {
         )
     }
 
+    pub(crate) fn new_on(platform: &Arc<TestPlatform>) -> Self {
+        Self::for_mesh(
+            platform.clone(),
+            Tailnet::ephemeral(),
+            PathBuf::new(),
+            DirReceipts::default(),
+            crate::testing::Tracked::new().tasks,
+            watch::Sender::new(0),
+        )
+    }
+
     pub(crate) fn start_for_unit(&self) -> u64 {
-        let (attempt, _node_tasks) = Attempt::new(1, &self.0.tasks);
+        let (attempt, _node_tasks) = Attempt::new(&self.0.tasks);
         match self.apply(SlotEvent::Start(StartRequest {
             attempt,
-            gen_env: GenerationEnv::new(test_env(), SockOpts::default()),
+            gen_env: GenerationEnv::new(test_env()),
             lease: StartLease::Current,
         })) {
             ApplyResult::Started { generation, .. } => generation,
@@ -232,7 +243,6 @@ enum EventKind {
     Start,
     RegisterMatch,
     RegisterWrongGen,
-    RegisterWrongId,
     TunnelReadyMatch,
     TunnelReadyWrongVer,
     TunnelLoginNewer,
@@ -250,7 +260,7 @@ enum EventKind {
 }
 
 impl EventKind {
-    const ALL: [Self; 22] = [
+    const ALL: [Self; 21] = [
         Self::AcquireNew,
         Self::AcquireHealthy,
         Self::PrepareKeep,
@@ -258,7 +268,6 @@ impl EventKind {
         Self::Start,
         Self::RegisterMatch,
         Self::RegisterWrongGen,
-        Self::RegisterWrongId,
         Self::TunnelReadyMatch,
         Self::TunnelReadyWrongVer,
         Self::TunnelLoginNewer,
@@ -284,7 +293,6 @@ impl EventKind {
             Self::Start => "Start",
             Self::RegisterMatch => "RegisterLaunch(match)",
             Self::RegisterWrongGen => "RegisterLaunch(wrong gen)",
-            Self::RegisterWrongId => "RegisterLaunch(wrong id)",
             Self::TunnelReadyMatch => "Tunnel(Ready, match ver)",
             Self::TunnelReadyWrongVer => "Tunnel(Ready, wrong ver)",
             Self::TunnelLoginNewer => "Tunnel(NeedsLogin, ver+1)",
@@ -393,7 +401,7 @@ impl Drop for HoldDrop {
     }
 }
 
-fn stub_launch(tasks: &Tasks) -> (Attempt, Arc<Launch>, std::sync::mpsc::Sender<()>) {
+fn stub_launch(tasks: &Tasks) -> (Attempt, Arc<Bridge>, std::sync::mpsc::Sender<()>) {
     let (tx, rx) = std::sync::mpsc::channel();
     let detached = TailnetSlot::for_test(
         Tailnet::ephemeral(),
@@ -401,18 +409,17 @@ fn stub_launch(tasks: &Tasks) -> (Attempt, Arc<Launch>, std::sync::mpsc::Sender<
         DirReceipts::default(),
         tasks.clone(),
     );
-    let (mut attempt, node_tasks) = Attempt::new(1, tasks);
+    let (mut attempt, node_tasks) = Attempt::new(tasks);
     attempt.generation = 1;
     let exit = AttemptExit::for_start(detached.clone(), attempt.clone());
     let start = Start {
-        name: Arc::from("TAILSCALE"),
-        gen_env: GenerationEnv::new(test_env(), SockOpts::default()),
+        gen_env: GenerationEnv::new(test_env()),
         slot: detached,
         attempt: attempt.clone(),
         exit,
         platform: test_platform(),
     };
-    let launch = Launch::spawn_with(start, &node_tasks, |_| {
+    let launch = Bridge::spawn_with(start, &node_tasks, |_| {
         TestNode::guarded(&node_tasks, HoldDrop::new(rx)).ready()
     })
     .unwrap();
@@ -431,11 +438,10 @@ async fn running_without_self_keeps_remembered_names_off_profile_dns() {
     let (attempt, launch, _release) = stub_launch(&slot.0.tasks);
     let _ = slot.apply(SlotEvent::Start(StartRequest {
         attempt,
-        gen_env: GenerationEnv::new(test_env(), SockOpts::default()),
+        gen_env: GenerationEnv::new(test_env()),
         lease: StartLease::Current,
     }));
     let _ = slot.apply(SlotEvent::RegisterLaunch {
-        id: 1,
         generation: 1,
         launch,
     });
@@ -483,13 +489,12 @@ pub(super) fn stub_tunnel(tasks: &Tasks, stop: &CancellationToken) -> Arc<Tunnel
         DirReceipts::default(),
         tasks.clone(),
     );
-    let (mut attempt, _) = Attempt::new(1, tasks);
+    let (mut attempt, _) = Attempt::new(tasks);
     attempt.generation = 1;
     attempt.stop = stop.clone();
     assert!(attempt.node.launch(|| TestNode::idle().ready()).is_some());
     let start = Start {
-        name: Arc::from("TAILSCALE"),
-        gen_env: GenerationEnv::new(test_env(), SockOpts::default()),
+        gen_env: GenerationEnv::new(test_env()),
         slot: detached,
         attempt,
         exit: AttemptExit::inert(),
@@ -552,7 +557,7 @@ fn make_slot(kind: PhaseKind, dir: PathBuf, tasks: &Tasks) -> SlotFixture {
             )
         }
         PhaseKind::StartingUnleased | PhaseKind::StartingLeased => {
-            let (mut attempt, _node_tasks) = Attempt::new(1, tasks);
+            let (mut attempt, _node_tasks) = Attempt::new(tasks);
             attempt.generation = 1;
             prev_rx = Some(attempt.receipt.clone());
             keep_node = Some(attempt.node.clone());
@@ -562,7 +567,7 @@ fn make_slot(kind: PhaseKind, dir: PathBuf, tasks: &Tasks) -> SlotFixture {
                     authority: Authority::Own,
                     attempt,
                     launch: None,
-                    gen_env: GenerationEnv::new(test_env(), SockOpts::default()),
+                    gen_env: GenerationEnv::new(test_env()),
                     tunnel_ver: 1,
                     tunnel: TunnelState::NeedsLogin(MeshLogin::Ready(
                         "https://starting.login".into(),
@@ -582,7 +587,7 @@ fn make_slot(kind: PhaseKind, dir: PathBuf, tasks: &Tasks) -> SlotFixture {
                     authority: Authority::Own,
                     attempt,
                     launch: Some(launch),
-                    gen_env: GenerationEnv::new(test_env(), SockOpts::default()),
+                    gen_env: GenerationEnv::new(test_env()),
                     tunnel_ver: 1,
                     tunnel: TunnelState::Starting,
                 },
@@ -763,7 +768,7 @@ fn expected_cell(phase: PhaseKind, event: EventKind) -> Expected {
                 noop(R::Rejected)
             }
         }
-        RegisterWrongGen | RegisterWrongId => noop(R::Rejected),
+        RegisterWrongGen => noop(R::Rejected),
         TunnelReadyMatch | TunnelLoginNewer | TunnelClearedNewer => {
             if phase.is_active() {
                 Expected {
@@ -806,7 +811,7 @@ fn expected_cell(phase: PhaseKind, event: EventKind) -> Expected {
             if phase.is_active() {
                 Expected {
                     res: R::Applied,
-                    publish_watch: true,
+                    publish_watch: phase.is_running(),
                     ..noop(R::Applied)
                 }
             } else {
@@ -1070,7 +1075,6 @@ async fn slot_phase_by_event_transition_matrix() {
     let dir = PathBuf::from("/tmp/slot-matrix");
     let canon_dir = canonical_dir_key(&dir);
     let env = test_env();
-    let opts = SockOpts::default();
     let links: [(IpAddr, u8); 1] = [("192.168.1.0".parse().unwrap(), 24)];
     let starting_json = r#"{"state":"Starting","self":{"id":"s"}}"#;
     let ready_stop = tracked.tasks.child_token();
@@ -1105,7 +1109,7 @@ async fn slot_phase_by_event_transition_matrix() {
             } else {
                 StartLease::Current
             };
-            let (start_attempt, _start_tasks) = Attempt::new(2, &tracked.tasks);
+            let (start_attempt, _start_tasks) = Attempt::new(&tracked.tasks);
             let start_rx = start_attempt.receipt.clone();
             let mut _ev_hold_drop = None;
             let mut ev_launch_rx = None;
@@ -1116,7 +1120,7 @@ async fn slot_phase_by_event_transition_matrix() {
             tunnel_wait.as_mut().enable();
 
             let res_kind = if event == EventKind::PrepareKeep {
-                if slot.keep_running(Some(&lease_flag), &env, &opts) {
+                if slot.keep_running(Some(&lease_flag), &env) {
                     ResKind::Kept
                 } else {
                     ResKind::Ready
@@ -1132,7 +1136,7 @@ async fn slot_phase_by_event_transition_matrix() {
                     EventKind::Release => SlotEvent::Release { lease: &lease_flag },
                     EventKind::Start => SlotEvent::Start(StartRequest {
                         attempt: start_attempt.clone(),
-                        gen_env: GenerationEnv::new(env.clone(), opts.clone()),
+                        gen_env: GenerationEnv::new(env.clone()),
                         lease: start_lease,
                     }),
                     EventKind::RegisterMatch => {
@@ -1140,7 +1144,6 @@ async fn slot_phase_by_event_transition_matrix() {
                         ev_launch_rx = Some(attempt.receipt);
                         _ev_hold_drop = Some(tx);
                         SlotEvent::RegisterLaunch {
-                            id: 1,
                             generation: before_gen,
                             launch,
                         }
@@ -1150,18 +1153,7 @@ async fn slot_phase_by_event_transition_matrix() {
                         ev_launch_rx = Some(attempt.receipt);
                         _ev_hold_drop = Some(tx);
                         SlotEvent::RegisterLaunch {
-                            id: 1,
                             generation: before_gen.wrapping_add(10),
-                            launch,
-                        }
-                    }
-                    EventKind::RegisterWrongId => {
-                        let (attempt, launch, tx) = stub_launch(&tracked.tasks);
-                        ev_launch_rx = Some(attempt.receipt);
-                        _ev_hold_drop = Some(tx);
-                        SlotEvent::RegisterLaunch {
-                            id: 99,
-                            generation: before_gen,
                             launch,
                         }
                     }
@@ -1216,12 +1208,10 @@ async fn slot_phase_by_event_transition_matrix() {
                     },
                     EventKind::RefreshLinks => SlotEvent::RefreshLinks { links: &links },
                     EventKind::FailMatch => SlotEvent::Fail {
-                        attempt_id: 1,
                         generation: before_gen,
                         reason: ExitReason::NodeFailed("err".into()),
                     },
                     EventKind::FailStaleGen => SlotEvent::Fail {
-                        attempt_id: 1,
                         generation: before_gen.wrapping_add(7),
                         reason: ExitReason::NodeFailed("err".into()),
                     },
@@ -1348,10 +1338,10 @@ async fn halt_and_restart_inherits_ephemeral_in_memory_suffixes() {
     slot.close(Close::Stopped).run();
     assert!(!slot.is_running());
 
-    let (next_attempt, _) = Attempt::new(2, &tracked.tasks);
+    let (next_attempt, _) = Attempt::new(&tracked.tasks);
     let res = slot.apply(SlotEvent::Start(StartRequest {
         attempt: next_attempt,
-        gen_env: GenerationEnv::new(test_env(), SockOpts::default()),
+        gen_env: GenerationEnv::new(test_env()),
         lease: StartLease::Current,
     }));
     assert_eq!(ResKind::of(&res), ResKind::Started);
@@ -1410,7 +1400,7 @@ async fn node_slot_launch_permit_blocks_after_revoke_and_drains_mid_start_revoke
 
     let tracked = crate::testing::Tracked::new();
 
-    let (attempt_a, _) = Attempt::new(10, &tracked.tasks);
+    let (attempt_a, _) = Attempt::new(&tracked.tasks);
     attempt_a.node.revoke();
     let calls = AtomicUsize::new(0);
     let started = attempt_a
@@ -1425,7 +1415,7 @@ async fn node_slot_launch_permit_blocks_after_revoke_and_drains_mid_start_revoke
     attempt_a.node.close();
     assert!(attempt_a.receipt.is_empty());
 
-    let (attempt_b, tasks_b) = Attempt::new(11, &tracked.tasks);
+    let (attempt_b, tasks_b) = Attempt::new(&tracked.tasks);
     let (entered_tx, entered_rx) = std::sync::mpsc::channel();
     let (release_start_tx, release_start_rx) = std::sync::mpsc::channel();
     let (drop_entered_tx, drop_entered_rx) = std::sync::mpsc::channel();
@@ -1476,7 +1466,7 @@ async fn node_slot_launch_permit_blocks_after_revoke_and_drains_mid_start_revoke
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn node_slot_gates_reject_after_revoke() {
     let tracked = crate::testing::Tracked::new();
-    let (attempt, _) = Attempt::new(20, &tracked.tasks);
+    let (attempt, _) = Attempt::new(&tracked.tasks);
     assert!(attempt.node.launch(|| TestNode::idle().ready()).is_some());
     assert!(attempt.node.while_open(|| ()).is_ok());
     assert_eq!(attempt.node.with(|_| 42).unwrap(), 42);
@@ -1503,13 +1493,11 @@ async fn an_ended_node_rejects_mutations_and_its_slot_closes_with_its_own_reason
     );
     let slot = fixture.slot;
     let env = test_env();
-    let opts = SockOpts::default();
     let lease_flag = AtomicBool::new(false);
     let ready_stop = tracked.tasks.child_token();
     let ready_tunnel = stub_tunnel(&tracked.tasks, &ready_stop);
 
     let res = slot.apply(SlotEvent::Fail {
-        attempt_id: 1,
         generation: 1,
         reason: ExitReason::NodeFailed("first-reason".into()),
     });
@@ -1550,11 +1538,10 @@ async fn an_ended_node_rejects_mutations_and_its_slot_closes_with_its_own_reason
         })),
         ResKind::Rejected
     );
-    assert!(!slot.keep_running(Some(&lease_flag), &env, &opts));
+    assert!(!slot.keep_running(Some(&lease_flag), &env));
     let (_a, launch, _tx) = stub_launch(&tracked.tasks);
     assert_eq!(
         ResKind::of(&slot.apply(SlotEvent::RegisterLaunch {
-            id: 1,
             generation: 1,
             launch,
         })),
@@ -1566,18 +1553,17 @@ async fn an_ended_node_rejects_mutations_and_its_slot_closes_with_its_own_reason
     );
     assert_eq!(
         ResKind::of(&slot.apply(SlotEvent::Fail {
-            attempt_id: 1,
             generation: 1,
             reason: ExitReason::SupervisorDropped,
         })),
         ResKind::Rejected
     );
 
-    let (early_start, _) = Attempt::new(99, &tracked.tasks);
+    let (early_start, _) = Attempt::new(&tracked.tasks);
     assert_eq!(
         ResKind::of(&slot.apply(SlotEvent::Start(StartRequest {
             attempt: early_start,
-            gen_env: GenerationEnv::new(env.clone(), opts.clone()),
+            gen_env: GenerationEnv::new(env.clone()),
             lease: StartLease::Current,
         }))),
         ResKind::Rejected,
@@ -1599,7 +1585,6 @@ async fn an_ended_node_rejects_mutations_and_its_slot_closes_with_its_own_reason
     )
     .slot;
     let _ = slot.apply(SlotEvent::Fail {
-        attempt_id: 1,
         generation: 1,
         reason: ExitReason::NodeFailed("ended".into()),
     });
@@ -1633,11 +1618,11 @@ async fn retirement_freezes_the_claims_of_a_running_and_of_an_ended_node_once() 
     let tracked = crate::testing::Tracked::new();
     for ended_first in [false, true] {
         let slot = TailnetSlot::new_for_unit(Tailnet::ephemeral());
-        let (mut attempt, _tasks) = Attempt::new(1, &tracked.tasks);
+        let (mut attempt, _tasks) = Attempt::new(&tracked.tasks);
         attempt.generation = 1;
         let _ = slot.apply(SlotEvent::Start(StartRequest {
             attempt: attempt.clone(),
-            gen_env: GenerationEnv::new(test_env(), SockOpts::default()),
+            gen_env: GenerationEnv::new(test_env()),
             lease: StartLease::Current,
         }));
         let json = r#"{"state":"Running","self":{"id":"s","addrs":["100.64.0.1"]},"dns":{"extra":[{"name":"old.mesh.test","type":"A","value":"100.64.0.2"}]}}"#;
@@ -1650,7 +1635,6 @@ async fn retirement_freezes_the_claims_of_a_running_and_of_an_ended_node_once() 
             ApplyResult::Applied
         ));
         let end = || SlotEvent::Fail {
-            attempt_id: 1,
             generation: 1,
             reason: ExitReason::NodeFailed("ended".into()),
         };
@@ -1685,11 +1669,11 @@ async fn a_stop_publishes_only_after_the_call_being_made_on_the_node() {
 
     let slot = TailnetSlot::new_for_unit(Tailnet::ephemeral());
     let tracked = crate::testing::Tracked::new();
-    let (attempt, _tasks) = Attempt::new(1, &tracked.tasks);
+    let (attempt, _tasks) = Attempt::new(&tracked.tasks);
     assert!(attempt.node.launch(|| TestNode::idle().ready()).is_some());
     let _ = slot.apply(SlotEvent::Start(StartRequest {
         attempt: attempt.clone(),
-        gen_env: GenerationEnv::new(test_env(), SockOpts::default()),
+        gen_env: GenerationEnv::new(test_env()),
         lease: StartLease::Current,
     }));
     let before = slot.0.view.load_full();
@@ -1743,11 +1727,11 @@ async fn authority_confirm_requires_digest_and_ready_tunnel_and_seals_unconfirme
         DirReceipts::default(),
         tracked.tasks.clone(),
     );
-    let (a1, _) = Attempt::new(1, &tracked.tasks);
+    let (a1, _) = Attempt::new(&tracked.tasks);
     assert!(matches!(
         slot_a.apply(SlotEvent::Start(StartRequest {
             attempt: a1,
-            gen_env: GenerationEnv::new(test_env(), SockOpts::default()),
+            gen_env: GenerationEnv::new(test_env()),
             lease: StartLease::Current,
         })),
         ApplyResult::Started { .. }
@@ -1771,10 +1755,10 @@ async fn authority_confirm_requires_digest_and_ready_tunnel_and_seals_unconfirme
         tracked.tasks.clone(),
     );
     let _ = slot_b1.apply(SlotEvent::Adopt(frozen_a.clone()));
-    let (b1, _) = Attempt::new(2, &tracked.tasks);
+    let (b1, _) = Attempt::new(&tracked.tasks);
     let _ = slot_b1.apply(SlotEvent::Start(StartRequest {
         attempt: b1,
-        gen_env: GenerationEnv::new(test_env(), SockOpts::default()),
+        gen_env: GenerationEnv::new(test_env()),
         lease: StartLease::Current,
     }));
     let _ = slot_b1.apply(SlotEvent::Digest {
@@ -1799,11 +1783,11 @@ async fn authority_confirm_requires_digest_and_ready_tunnel_and_seals_unconfirme
     assert!(slot_b1.addr("100.64.0.9".parse().unwrap()).is_some());
     assert!(slot_b1.addr("100.64.0.10".parse().unwrap()).is_some());
     assert_eq!(slot_b1.name("solo.a.test"), NameClaim::Yes);
-    let (b1_retry, _) = Attempt::new(3, &tracked.tasks);
+    let (b1_retry, _) = Attempt::new(&tracked.tasks);
     assert_eq!(
         ResKind::of(&slot_b1.apply(SlotEvent::Start(StartRequest {
             attempt: b1_retry,
-            gen_env: GenerationEnv::new(test_env(), SockOpts::default()),
+            gen_env: GenerationEnv::new(test_env()),
             lease: StartLease::Current,
         }))),
         ResKind::Started
@@ -1819,10 +1803,10 @@ async fn authority_confirm_requires_digest_and_ready_tunnel_and_seals_unconfirme
         tracked.tasks.clone(),
     );
     let _ = slot_b2.apply(SlotEvent::Adopt(frozen_a.clone()));
-    let (b2, _) = Attempt::new(4, &tracked.tasks);
+    let (b2, _) = Attempt::new(&tracked.tasks);
     let _ = slot_b2.apply(SlotEvent::Start(StartRequest {
         attempt: b2,
-        gen_env: GenerationEnv::new(test_env(), SockOpts::default()),
+        gen_env: GenerationEnv::new(test_env()),
         lease: StartLease::Current,
     }));
     let _ = slot_b2.apply(SlotEvent::Digest {
@@ -1846,11 +1830,11 @@ async fn authority_confirm_requires_digest_and_ready_tunnel_and_seals_unconfirme
 
     // 4. Restarting confirmed B2 (origin = Restart) and failing before confirm yields ordinary
     //    Failed (NOT Sealed), so start_current can retry.
-    let (b2_r1, _) = Attempt::new(5, &tracked.tasks);
+    let (b2_r1, _) = Attempt::new(&tracked.tasks);
     assert!(matches!(
         slot_b2.apply(SlotEvent::Start(StartRequest {
             attempt: b2_r1,
-            gen_env: GenerationEnv::new(test_env(), SockOpts::default()),
+            gen_env: GenerationEnv::new(test_env()),
             lease: StartLease::Current,
         })),
         ApplyResult::Started { .. }
@@ -1858,11 +1842,11 @@ async fn authority_confirm_requires_digest_and_ready_tunnel_and_seals_unconfirme
     slot_b2.fail_active_for_test(ExitReason::NodeFailed("restart fail".into()));
     assert!(!slot_b2.is_sealed_terminal());
     assert_eq!(slot_b2.failed_reason().as_deref(), Some("restart fail"));
-    let (b2_r2, _) = Attempt::new(6, &tracked.tasks);
+    let (b2_r2, _) = Attempt::new(&tracked.tasks);
     assert!(matches!(
         slot_b2.apply(SlotEvent::Start(StartRequest {
             attempt: b2_r2,
-            gen_env: GenerationEnv::new(test_env(), SockOpts::default()),
+            gen_env: GenerationEnv::new(test_env()),
             lease: StartLease::Current,
         })),
         ApplyResult::Started { .. }
@@ -1875,10 +1859,10 @@ async fn authority_confirm_requires_digest_and_ready_tunnel_and_seals_unconfirme
         tracked.tasks.clone(),
     );
     let _ = slot_b3.apply(SlotEvent::Adopt(frozen_a));
-    let (mut b3, _) = Attempt::new(7, &tracked.tasks);
+    let (mut b3, _) = Attempt::new(&tracked.tasks);
     let _ = slot_b3.apply(SlotEvent::Start(StartRequest {
         attempt: b3.clone(),
-        gen_env: GenerationEnv::new(test_env(), SockOpts::default()),
+        gen_env: GenerationEnv::new(test_env()),
         lease: StartLease::Current,
     }));
     let _ = slot_b3.apply(SlotEvent::Digest {
@@ -1888,7 +1872,6 @@ async fn authority_confirm_requires_digest_and_ready_tunnel_and_seals_unconfirme
     });
     assert_eq!(
         ResKind::of(&slot_b3.apply(SlotEvent::Fail {
-            attempt_id: 7,
             generation: 1,
             reason: ExitReason::NodeFailed("watcher failed".into()),
         })),
@@ -1936,8 +1919,7 @@ async fn dns_verdict_needs_login_rev_drift_and_drain_barrier() {
         dns_hits: Arc<AtomicUsize>,
     ) -> Arc<Tunnel> {
         let start = Start {
-            name: Arc::from("TAILSCALE"),
-            gen_env: GenerationEnv::new(test_env(), SockOpts::default()),
+            gen_env: GenerationEnv::new(test_env()),
             slot: slot.clone(),
             attempt: Attempt {
                 stop: stop.clone(),
@@ -1963,10 +1945,10 @@ async fn dns_verdict_needs_login_rev_drift_and_drain_barrier() {
         DirReceipts::default(),
         tasks.clone(),
     );
-    let (a_attempt, _) = Attempt::new(1, &tasks);
+    let (a_attempt, _) = Attempt::new(&tasks);
     let _ = slot_a.apply(SlotEvent::Start(StartRequest {
         attempt: a_attempt.clone(),
-        gen_env: GenerationEnv::new(test_env(), SockOpts::default()),
+        gen_env: GenerationEnv::new(test_env()),
         lease: StartLease::Current,
     }));
     let digest_a = r#"{"state":"Running","self":{"id":"a","addrs":["100.64.0.1"]},"dns":{"extra":[{"name":"only-a.corp","type":"A","value":"100.64.0.9"}]}}"#;
@@ -1986,11 +1968,11 @@ async fn dns_verdict_needs_login_rev_drift_and_drain_barrier() {
         tasks.clone(),
     );
     let _ = slot_b.apply(SlotEvent::Adopt(frozen_a.clone()));
-    let (b_attempt, b_tasks) = Attempt::new(2, &tasks);
+    let (b_attempt, b_tasks) = Attempt::new(&tasks);
     let dns_hits = Arc::new(AtomicUsize::new(0));
     let _ = slot_b.apply(SlotEvent::Start(StartRequest {
         attempt: b_attempt.clone(),
-        gen_env: GenerationEnv::new(test_env(), SockOpts::default()),
+        gen_env: GenerationEnv::new(test_env()),
         lease: StartLease::Current,
     }));
     let stop_b = CancellationToken::new();
@@ -2031,11 +2013,11 @@ async fn dns_verdict_needs_login_rev_drift_and_drain_barrier() {
         tasks.clone(),
     );
     let _ = slot_e.apply(SlotEvent::Adopt(frozen_a));
-    let (e_attempt, e_tasks) = Attempt::new(3, &tasks);
+    let (e_attempt, e_tasks) = Attempt::new(&tasks);
     let e_hits = Arc::new(AtomicUsize::new(0));
     let _ = slot_e.apply(SlotEvent::Start(StartRequest {
         attempt: e_attempt.clone(),
-        gen_env: GenerationEnv::new(test_env(), SockOpts::default()),
+        gen_env: GenerationEnv::new(test_env()),
         lease: StartLease::Current,
     }));
     let stop_e = CancellationToken::new();
@@ -2098,7 +2080,7 @@ async fn dns_verdict_needs_login_rev_drift_and_drain_barrier() {
 
     // (c) Generation change `g=1 -> g=2` (`Guarded { Restart }`): old gen-1 permit cannot enter
     //     gen-2 gate and `answer` re-judges against gen 2.
-    let (e2_attempt, e2_tasks) = Attempt::new(4, &tasks);
+    let (e2_attempt, e2_tasks) = Attempt::new(&tasks);
     let e2_hits = Arc::new(AtomicUsize::new(0));
     // Restore Running on gen 1 first so restart freezes `only-a.corp`.
     let _ = slot_e.apply(SlotEvent::Digest {
@@ -2110,7 +2092,7 @@ async fn dns_verdict_needs_login_rev_drift_and_drain_barrier() {
     slot_e.fail_active_for_test(ExitReason::NodeFailed("restart".into()));
     let _ = slot_e.apply(SlotEvent::Start(StartRequest {
         attempt: e2_attempt.clone(),
-        gen_env: GenerationEnv::new(test_env(), SockOpts::default()),
+        gen_env: GenerationEnv::new(test_env()),
         lease: StartLease::Current,
     }));
     let stop_e2 = CancellationToken::new();
@@ -2166,8 +2148,8 @@ async fn stop_drained_and_next_admit_wait_for_the_driver_after_the_node_stopped(
         receipts_b.clone(),
         tracked.tasks.clone(),
     );
-    let gen_env = GenerationEnv::new(test_env(), SockOpts::default());
-    let (mut attempt_b, node_tasks_b) = Attempt::new(20, &tracked.tasks);
+    let gen_env = GenerationEnv::new(test_env());
+    let (mut attempt_b, node_tasks_b) = Attempt::new(&tracked.tasks);
     let _ = slot_b.apply(SlotEvent::Start(StartRequest {
         attempt: attempt_b.clone(),
         gen_env: gen_env.clone(),
@@ -2176,7 +2158,6 @@ async fn stop_drained_and_next_admit_wait_for_the_driver_after_the_node_stopped(
     attempt_b.generation = 1;
     let exit_b = AttemptExit::for_start(slot_b.clone(), attempt_b.clone());
     let start_b = Start {
-        name: Arc::from("ts"),
         gen_env,
         slot: slot_b.clone(),
         attempt: attempt_b.clone(),
@@ -2184,13 +2165,12 @@ async fn stop_drained_and_next_admit_wait_for_the_driver_after_the_node_stopped(
         platform: test_platform(),
     };
     let mock_state = Arc::new(TestState::default());
-    let launch_b = Launch::spawn_with(start_b, &node_tasks_b, |_| {
+    let launch_b = Bridge::spawn_with(start_b, &node_tasks_b, |_| {
         TestNode::new(mock_state.clone()).ready()
     })
     .unwrap();
-    let bridge_b = launch_b.bridge.clone();
+    let bridge_b = launch_b.clone();
     let _ = slot_b.apply(SlotEvent::RegisterLaunch {
-        id: 20,
         generation: 1,
         launch: launch_b,
     });
@@ -2256,10 +2236,10 @@ async fn bridge_fail_before_ready_blocks_confirm_and_preserves_handover_sealed()
         DirReceipts::default(),
         tracked.tasks.clone(),
     );
-    let (a_attempt, _) = Attempt::new(1, &tracked.tasks);
+    let (a_attempt, _) = Attempt::new(&tracked.tasks);
     let _ = slot_a.apply(SlotEvent::Start(StartRequest {
         attempt: a_attempt.clone(),
-        gen_env: GenerationEnv::new(test_env(), SockOpts::default()),
+        gen_env: GenerationEnv::new(test_env()),
         lease: StartLease::Current,
     }));
     let _ = slot_a.apply(SlotEvent::Digest {
@@ -2276,8 +2256,8 @@ async fn bridge_fail_before_ready_blocks_confirm_and_preserves_handover_sealed()
         tracked.tasks.clone(),
     );
     let _ = slot_b.apply(SlotEvent::Adopt(frozen_a));
-    let gen_env = GenerationEnv::new(test_env(), SockOpts::default());
-    let (mut b_attempt, _) = Attempt::new(2, &tracked.tasks);
+    let gen_env = GenerationEnv::new(test_env());
+    let (mut b_attempt, _) = Attempt::new(&tracked.tasks);
     let _ = slot_b.apply(SlotEvent::Start(StartRequest {
         attempt: b_attempt.clone(),
         gen_env: gen_env.clone(),
@@ -2286,7 +2266,6 @@ async fn bridge_fail_before_ready_blocks_confirm_and_preserves_handover_sealed()
     b_attempt.generation = 1;
     let exit_b = AttemptExit::for_start(slot_b.clone(), b_attempt.clone());
     let (bridge_b, _desired, exit_b) = Bridge::new(Start {
-        name: Arc::from("ts"),
         gen_env,
         slot: slot_b.clone(),
         attempt: b_attempt.clone(),
@@ -2314,11 +2293,11 @@ async fn bridge_fail_before_ready_blocks_confirm_and_preserves_handover_sealed()
         slot_b.view().judge_addr("100.64.0.9".parse().unwrap()),
         AddrVerdict::Refuse
     );
-    let (retry, _) = Attempt::new(3, &tracked.tasks);
+    let (retry, _) = Attempt::new(&tracked.tasks);
     assert_eq!(
         ResKind::of(&slot_b.apply(SlotEvent::Start(StartRequest {
             attempt: retry,
-            gen_env: GenerationEnv::new(test_env(), SockOpts::default()),
+            gen_env: GenerationEnv::new(test_env()),
             lease: StartLease::Current,
         }))),
         ResKind::Rejected
@@ -2336,11 +2315,11 @@ async fn a_view_is_published_while_a_call_under_the_old_one_is_being_made() {
 
     let tracked = crate::testing::Tracked::new();
     let slot = TailnetSlot::new_for_unit(Tailnet::ephemeral());
-    let (attempt, _) = Attempt::new(1, &tracked.tasks);
+    let (attempt, _) = Attempt::new(&tracked.tasks);
     assert!(attempt.node.launch(|| TestNode::idle().ready()).is_some());
     let started = slot.apply(SlotEvent::Start(StartRequest {
         attempt: attempt.clone(),
-        gen_env: GenerationEnv::new(test_env(), SockOpts::default()),
+        gen_env: GenerationEnv::new(test_env()),
         lease: StartLease::Current,
     }));
     assert!(matches!(started, ApplyResult::Started { generation: 1 }));

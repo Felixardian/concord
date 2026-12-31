@@ -12,6 +12,9 @@ dto! {
         pub provider: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pub dialer_proxy: Option<String>,
+        /// Why the node cannot be used. Absent on one that can.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub unavailable: Option<String>,
     }
 
     pub struct GroupInfo {

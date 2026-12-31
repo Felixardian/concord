@@ -2,13 +2,15 @@ use std::error::Error;
 use std::io;
 use std::net::SocketAddr;
 use std::pin::Pin;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::{Arc, OnceLock};
 use std::task::{Context, Poll, ready};
 
 use concord_common::stream::split_with_lock;
 use concord_common::stream_buffer::{ReadBufferOptions, StreamBuffer};
-use concord_common::{Answer, BoxRead, BoxStream, BoxWrite, IoSide, Joined, OwnedTcp, Stream};
+use concord_common::{
+    Answer, AnswerGate, BoxRead, BoxStream, BoxWrite, IoSide, Joined, OwnedTcp, Stream,
+};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::TcpStream;
 
@@ -73,12 +75,22 @@ fn is_eperm(_: &io::Error) -> bool {
     false
 }
 
-/// The reply code an unanswered [`Answering`] sends when shut down; zero until refused.
-pub(crate) struct Refusal(Arc<AtomicU8>);
+#[derive(Default)]
+struct Verdict {
+    /// What an unanswered [`Answering`] sends when shut down; zero until refused.
+    refusal: AtomicU8,
+    gate: OnceLock<AnswerGate>,
+}
+
+pub(crate) struct Refusal(Arc<Verdict>);
 
 impl Answer for Refusal {
     fn refuse(&self, err: &io::Error) {
-        self.0.store(reply_code(err), Ordering::Relaxed);
+        self.0.refusal.store(reply_code(err), Ordering::Relaxed);
+    }
+
+    fn answer_through(&self, gate: AnswerGate) {
+        let _ = self.0.gate.set(gate);
     }
 }
 
@@ -89,11 +101,11 @@ impl Answer for Refusal {
 /// closes without a reply. The socket is exposed for splicing only once
 /// answered.
 pub(crate) struct Answering {
-    tcp: Option<TcpStream>,
+    tcp: TcpStream,
     reply: [u8; 3 + 1 + 16 + 2],
     len: usize,
     sent: usize,
-    refusal: Arc<AtomicU8>,
+    verdict: Arc<Verdict>,
 }
 
 impl Answering {
@@ -101,32 +113,33 @@ impl Answering {
     pub(crate) fn new(tcp: TcpStream, bound: SocketAddr) -> (Self, Refusal) {
         let mut reply = [0u8; 3 + 1 + 16 + 2];
         let len = write_head(&mut reply, [5, REP_SUCCEEDED, 0], &bound.into()).unwrap_or_default();
-        let refusal = Arc::new(AtomicU8::new(REP_SUCCEEDED));
+        let verdict = Arc::new(Verdict::default());
         let answering = Answering {
-            tcp: Some(tcp),
+            tcp,
             reply,
             len,
             sent: 0,
-            refusal: refusal.clone(),
+            verdict: verdict.clone(),
         };
-        (answering, Refusal(refusal))
+        (answering, Refusal(verdict))
     }
 
     fn answered(&self) -> bool {
         self.sent == self.len
     }
 
-    fn socket(&mut self) -> io::Result<&mut TcpStream> {
-        self.tcp
-            .as_mut()
-            .ok_or_else(|| io::ErrorKind::NotConnected.into())
-    }
-
     fn poll_answer(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         while !self.answered() {
             let reply = self.reply;
             let pending = reply.get(self.sent..self.len).unwrap_or_default();
-            let n = ready!(Pin::new(self.socket()?).poll_write(cx, pending))?;
+            let mut wrote = None;
+            let mut write = || wrote = Some(Pin::new(&mut self.tcp).poll_write(cx, pending));
+            match self.verdict.gate.get() {
+                Some(gate) => gate(&mut write),
+                None => write(),
+            }
+            let closed = || Poll::Ready(Err(io::ErrorKind::ConnectionAborted.into()));
+            let n = ready!(wrote.unwrap_or_else(closed))?;
             if n == 0 {
                 return Poll::Ready(Err(io::ErrorKind::WriteZero.into()));
             }
@@ -144,7 +157,7 @@ impl AsyncRead for Answering {
     ) -> Poll<io::Result<()>> {
         let this = self.get_mut();
         ready!(this.poll_answer(cx))?;
-        Pin::new(this.socket()?).poll_read(cx, buf)
+        Pin::new(&mut this.tcp).poll_read(cx, buf)
     }
 }
 
@@ -156,7 +169,7 @@ impl AsyncWrite for Answering {
     ) -> Poll<io::Result<usize>> {
         let this = self.get_mut();
         ready!(this.poll_answer(cx))?;
-        Pin::new(this.socket()?).poll_write(cx, data)
+        Pin::new(&mut this.tcp).poll_write(cx, data)
     }
 
     fn poll_write_vectored(
@@ -166,22 +179,22 @@ impl AsyncWrite for Answering {
     ) -> Poll<io::Result<usize>> {
         let this = self.get_mut();
         ready!(this.poll_answer(cx))?;
-        Pin::new(this.socket()?).poll_write_vectored(cx, bufs)
+        Pin::new(&mut this.tcp).poll_write_vectored(cx, bufs)
     }
 
     fn is_write_vectored(&self) -> bool {
-        self.tcp.as_ref().is_some_and(AsyncWrite::is_write_vectored)
+        self.tcp.is_write_vectored()
     }
 
     fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         let this = self.get_mut();
         ready!(this.poll_answer(cx))?;
-        Pin::new(this.socket()?).poll_flush(cx)
+        Pin::new(&mut this.tcp).poll_flush(cx)
     }
 
     fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         let this = self.get_mut();
-        let rep = this.refusal.load(Ordering::Relaxed);
+        let rep = this.verdict.refusal.load(Ordering::Relaxed);
         if this.sent == 0 && rep != REP_SUCCEEDED {
             let refused = [5, rep, 0, ATYP_IPV4, 0, 0, 0, 0, 0, 0];
             this.reply
@@ -191,7 +204,7 @@ impl AsyncWrite for Answering {
             this.len = refused.len();
         }
         ready!(this.poll_answer(cx))?;
-        Pin::new(this.socket()?).poll_shutdown(cx)
+        Pin::new(&mut this.tcp).poll_shutdown(cx)
     }
 }
 
@@ -207,30 +220,26 @@ impl Stream for Answering {
         options: ReadBufferOptions,
     ) -> Poll<io::Result<StreamBuffer>> {
         ready!(self.poll_answer(cx))?;
-        self.socket()?.poll_read_buffer(cx, options)
+        self.tcp.poll_read_buffer(cx, options)
     }
 
     fn tcp(&self, _: IoSide) -> Option<&TcpStream> {
-        self.tcp.as_ref().filter(|_| self.answered())
+        self.answered().then_some(&self.tcp)
     }
 
-    fn into_tcp(mut self: Box<Self>) -> Result<OwnedTcp, BoxStream> {
-        match self.tcp.take() {
-            Some(tcp) if self.answered() => Box::new(tcp).into_tcp(),
-            tcp => {
-                self.tcp = tcp;
-                Err(self)
-            }
+    fn into_tcp(self: Box<Self>) -> Result<OwnedTcp, BoxStream> {
+        if self.answered() {
+            Box::new(self.tcp).into_tcp()
+        } else {
+            Err(self)
         }
     }
 
-    fn into_split(mut self: Box<Self>) -> (BoxRead, BoxWrite) {
-        match self.tcp.take() {
-            Some(tcp) if self.answered() => Box::new(tcp).into_split(),
-            tcp => {
-                self.tcp = tcp;
-                split_with_lock(self)
-            }
+    fn into_split(self: Box<Self>) -> (BoxRead, BoxWrite) {
+        if self.answered() {
+            Stream::into_split(Box::new(self.tcp))
+        } else {
+            split_with_lock(self)
         }
     }
 }
@@ -260,6 +269,24 @@ mod tests {
         let mut got = Vec::new();
         client.read_to_end(&mut got).await.unwrap();
         got
+    }
+
+    #[tokio::test]
+    async fn a_client_whose_connection_is_closed_is_told_nothing() {
+        for ask in ["flush", "write", "shutdown", "read"] {
+            let (client, mut answering, refusal) = open().await;
+            refusal.answer_through(Box::new(|_| {}));
+            let refused = match ask {
+                "read" => answering.read(&mut [0]).await.map(drop),
+                "write" => answering.write(b"x").await.map(drop),
+                "flush" => answering.flush().await,
+                _ => answering.shutdown().await,
+            };
+            let kind = refused.unwrap_err().kind();
+            assert_eq!(kind, io::ErrorKind::ConnectionAborted, "{ask}");
+            drop(answering);
+            assert_eq!(received(client).await, b"", "{ask}");
+        }
     }
 
     fn os(errno: i32) -> io::Error {

@@ -272,7 +272,7 @@ fn the_trust_store_merges_bundle_system_and_custom() {
         super::support::pem_of(&b.der)
     );
     let store = TrustStore::from_parts(vec![a.der.clone()], bundle.as_bytes(), vec![c.der.clone()]);
-    assert_eq!(store.len(), 3);
+    assert_eq!(store.anchors().len(), 3);
     let options = TlsOptions::default();
     let policy = CertPolicy::new(&options, store).unwrap();
     for ca in [&a, &b, &c] {
@@ -284,7 +284,7 @@ fn the_trust_store_merges_bundle_system_and_custom() {
 #[test]
 fn the_default_store_reads_the_system_roots() {
     let store = TrustStore::new(b"", Vec::new());
-    assert!(!store.is_empty());
+    assert!(!store.anchors().is_empty());
 }
 
 #[test]

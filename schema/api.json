@@ -328,7 +328,7 @@
       "kind": "unary",
       "exec": "concurrent",
       "params": {
-        "$ref": "#/$defs/ListParams"
+        "$ref": "#/$defs/RuleListParams"
       },
       "result": {
         "$ref": "#/$defs/RuleList"
@@ -706,7 +706,7 @@
       "kind": "unary",
       "exec": "serial",
       "params": {
-        "$ref": "#/$defs/MeshParams"
+        "$ref": "#/$defs/MeshLoginParams"
       },
       "result": {
         "$ref": "#/$defs/Empty"
@@ -3164,6 +3164,13 @@
             "string",
             "null"
           ]
+        },
+        "unavailable": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "Why the node cannot be used. Absent on one that can."
         }
       },
       "required": [
@@ -3767,7 +3774,7 @@
         "data"
       ]
     },
-    "ListParams": {
+    "RuleListParams": {
       "type": "object",
       "properties": {
         "search": {
@@ -3783,9 +3790,17 @@
           ],
           "format": "uint32",
           "minimum": 0
+        },
+        "offset": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint32",
+          "minimum": 0
         }
       },
-      "description": "`search` keeps the rows with this text in any case and `limit` that many of them, with the\nrest counted in `more`. Without either the answer is whole."
+      "description": "`search` keeps the rows with this text in any case, `offset` passes over that many of them\nand `limit` keeps that many of the rest, with those after them counted in `more`. Without\nany of them the answer is whole."
     },
     "RuleList": {
       "type": "object",
@@ -4424,9 +4439,15 @@
           "type": "boolean",
           "default": false
         },
-        "mitmRefused": {
-          "type": "boolean",
-          "default": false
+        "decryption": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ConnectionDecryption"
+            },
+            {
+              "type": "null"
+            }
+          ]
         },
         "chains": {
           "type": "array",
@@ -4509,6 +4530,32 @@
         "rule",
         "upload",
         "download"
+      ]
+    },
+    "ConnectionDecryption": {
+      "type": "object",
+      "properties": {
+        "outcome": {
+          "$ref": "#/$defs/DecryptionOutcome"
+        },
+        "reason": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "One of the codes in `docs/usage.md`; more may be added."
+        }
+      },
+      "required": [
+        "outcome"
+      ]
+    },
+    "DecryptionOutcome": {
+      "type": "string",
+      "enum": [
+        "decrypted",
+        "relayed",
+        "failed"
       ]
     },
     "ConnectionFailure": {
@@ -4709,6 +4756,9 @@
         "message": {
           "type": "string",
           "description": "The error's text for `timeout`, `reset` and `error`, for display only."
+        },
+        "noRequest": {
+          "type": "boolean"
         }
       },
       "required": [
@@ -4871,6 +4921,10 @@
           "minimum": 0,
           "maximum": 65535
         },
+        "rcodeName": {
+          "type": "string",
+          "description": "`rcode` as `dns.watch` names it, such as `NXDOMAIN`; `RCODE<n>` where it has no name."
+        },
         "questions": {
           "type": "array",
           "items": {
@@ -4913,6 +4967,7 @@
       },
       "required": [
         "rcode",
+        "rcodeName",
         "questions",
         "truncated",
         "recursionDesired",
@@ -4961,6 +5016,10 @@
           "minimum": 0,
           "maximum": 65535
         },
+        "typeName": {
+          "type": "string",
+          "description": "`rtype` as `dns.watch` names it, such as `AAAA`; `TYPE<n>` where it has no name."
+        },
         "ttl": {
           "type": "integer",
           "format": "uint32",
@@ -4973,6 +5032,7 @@
       "required": [
         "name",
         "rtype",
+        "typeName",
         "ttl",
         "data"
       ],
@@ -5118,6 +5178,10 @@
         },
         "error": {
           "type": "string"
+        },
+        "timedOut": {
+          "type": "boolean",
+          "description": "Whether `error` is that no answer came in time."
         },
         "delay": {
           "type": "integer",
@@ -5580,6 +5644,11 @@
           },
           "default": []
         },
+        "refuseIpv6": {
+          "type": "boolean",
+          "description": "An inherited device takes IPv6 only for it to be refused at once, so that no app goes\naround the device over it. The core's own IPv6 connections are not affected.",
+          "default": false
+        },
         "congestionController": {
           "type": [
             "string",
@@ -5756,7 +5825,7 @@
           "required": [
             "state"
           ],
-          "description": "A link has been asked for and has not arrived."
+          "description": "Under way, with no link to open yet."
         },
         {
           "type": "object",
@@ -5790,10 +5859,10 @@
             "state",
             "error"
           ],
-          "description": "Why there is no link. `mesh.login` asks again; nothing else does."
+          "description": "Why. A bad key, a refusal or a browser login ends one by `authKey`; all else is retried."
         }
       ],
-      "description": "Where an interactive login stands."
+      "description": "Where a login stands."
     },
     "MeshPeer": {
       "type": "object",
@@ -5905,6 +5974,36 @@
         "network"
       ],
       "description": "Options every stream method accepts beside its own parameters."
+    },
+    "MeshLoginParams": {
+      "type": "object",
+      "properties": {
+        "network": {
+          "$ref": "#/$defs/MeshNetwork"
+        },
+        "by": {
+          "$ref": "#/$defs/MeshLoginBy",
+          "default": "link"
+        }
+      },
+      "required": [
+        "network"
+      ]
+    },
+    "MeshLoginBy": {
+      "oneOf": [
+        {
+          "type": "string",
+          "const": "link",
+          "description": "A link the user opens."
+        },
+        {
+          "type": "string",
+          "const": "authKey",
+          "description": "The configured auth key, even one a logout set aside. A refusal ends the login: it is\nnot sent again, and no link takes its place."
+        }
+      ],
+      "description": "What `mesh.login` signs in with."
     },
     "MeshPingParams": {
       "type": "object",
@@ -8228,73 +8327,19 @@
           "format": "uint64",
           "minimum": 0,
           "description": "Only exchanges added or changed after the `version` of an earlier answer, and\nevery exchange still in progress, whose sizes and duration move without\nchanging the version."
-        },
-        "facets": {
-          "type": "boolean",
-          "description": "Also count the held exchanges by status, method, kind and app.",
-          "default": false
-        },
-        "rateFrom": {
-          "type": [
-            "integer",
-            "null"
-          ],
-          "format": "int64",
-          "description": "Also count the matches by the second they started in, from this time on\n(Unix milliseconds)."
         }
       },
-      "description": "The capture across connections, newest first. Ids only grow and the oldest\nexchanges are dropped first, so a page taken with `before` never moves when\nnew exchanges arrive. To page through the capture, pass each answer's `next` as\n`before`. To follow it, pass the `version` of the first page of a pass as `since`\nwith no `before`; when that answer has a `next`, keep the same `since` and pass\n`next` as `before` until no `next` comes, then start the next pass from the first\npage's `version`. `matched`, `facets` and `rate` count every held match whatever\n`before` and `since` say. A value out of range, `from` after `to`, or a filter\nlist or `text` over its limit is refused as invalid params."
+      "description": "The capture across connections, newest first. Ids only grow and the oldest\nexchanges are dropped first, so a page taken with `before` never moves when\nnew exchanges arrive. To page through the capture, pass each answer's `next` as\n`before`. To follow it, pass the `version` of the first page of a pass as `since`\nwith no `before`; when that answer has a `next`, keep the same `since` and pass\n`next` as `before` until no `next` comes, then start the next pass from the first\npage's `version`. `matched` counts every held match whatever `before` and `since`\nsay. A value out of range, or a host or `text` over its limit, is refused as invalid\nparams."
     },
     "MitmFilter": {
       "type": "object",
       "properties": {
-        "statuses": {
-          "type": "array",
-          "items": {
-            "$ref": "#/$defs/MitmStatus"
-          }
-        },
-        "methods": {
-          "type": "array",
-          "items": {
-            "type": "string"
-          },
-          "description": "Compared without case."
-        },
-        "kinds": {
-          "type": "array",
-          "items": {
-            "$ref": "#/$defs/MitmKind"
-          }
-        },
         "hosts": {
           "type": "array",
           "items": {
             "type": "string"
           },
-          "description": "The URL's host, without its port, compared whole and without case."
-        },
-        "apps": {
-          "type": "array",
-          "items": {
-            "type": "string"
-          },
-          "description": "The `process` of the exchange's connection as `connection.watch` lists it,\ncompared without case; `\"\"` for none."
-        },
-        "rewritten": {
-          "type": [
-            "boolean",
-            "null"
-          ],
-          "description": "Whether a rewrite, a local map or a script acted on it."
-        },
-        "slowMs": {
-          "type": [
-            "integer",
-            "null"
-          ],
-          "format": "int64",
-          "description": "Took at least this long, in milliseconds; an exchange still in progress by how\nlong it had waited when the query ran, so a client counts its running time from\n`start` itself."
+          "description": "The URL's host, without its port, compared whole and without case; any of them."
         },
         "text": {
           "type": [
@@ -8302,25 +8347,9 @@
             "null"
           ],
           "description": "Found without case in the URL, method, content type, error or app."
-        },
-        "from": {
-          "type": [
-            "integer",
-            "null"
-          ],
-          "format": "int64",
-          "description": "Started at or after, in Unix milliseconds."
-        },
-        "to": {
-          "type": [
-            "integer",
-            "null"
-          ],
-          "format": "int64",
-          "description": "Started before, in Unix milliseconds."
         }
       },
-      "description": "An empty list or an absent field lets every exchange through; a list keeps the\nexchanges that match any of its items."
+      "description": "An empty `hosts` or an absent `text` only leaves its own part open: with both given,\nan exchange has to match both."
     },
     "MitmQueryAnswer": {
       "type": "object",
@@ -8378,33 +8407,6 @@
             "format": "int64"
           },
           "description": "Changed since `since` and no longer matching, so a client drops them."
-        },
-        "facets": {
-          "anyOf": [
-            {
-              "$ref": "#/$defs/MitmFacets"
-            },
-            {
-              "type": "null"
-            }
-          ]
-        },
-        "rate": {
-          "type": [
-            "array",
-            "null"
-          ],
-          "items": {
-            "$ref": "#/$defs/MitmRateBucket"
-          }
-        },
-        "median-duration": {
-          "type": [
-            "integer",
-            "null"
-          ],
-          "format": "int64",
-          "description": "Of the finished matches, in milliseconds."
         }
       },
       "required": [
@@ -8416,80 +8418,6 @@
         "exchanges"
       ],
       "description": "One page of `mitm.query`, newest first, with what a view of the capture needs besides."
-    },
-    "MitmFacets": {
-      "type": "object",
-      "properties": {
-        "status": {
-          "type": "object",
-          "additionalProperties": {
-            "type": "integer",
-            "format": "uint64",
-            "minimum": 0
-          },
-          "description": "Keyed as `MitmStatus` names them."
-        },
-        "method": {
-          "type": "object",
-          "additionalProperties": {
-            "type": "integer",
-            "format": "uint64",
-            "minimum": 0
-          },
-          "description": "Keyed in upper case."
-        },
-        "kind": {
-          "type": "object",
-          "additionalProperties": {
-            "type": "integer",
-            "format": "uint64",
-            "minimum": 0
-          },
-          "description": "Keyed as `MitmKind` names them."
-        },
-        "app": {
-          "type": "object",
-          "additionalProperties": {
-            "type": "integer",
-            "format": "uint64",
-            "minimum": 0
-          },
-          "description": "Keyed by process; `\"\"` holds the exchanges of no known app."
-        }
-      },
-      "required": [
-        "status",
-        "method",
-        "kind",
-        "app"
-      ],
-      "description": "Each dimension counts the matches of every other part of the filter, so a view can\noffer the other values of a dimension it already narrowed."
-    },
-    "MitmRateBucket": {
-      "type": "object",
-      "properties": {
-        "t": {
-          "type": "integer",
-          "format": "int64",
-          "description": "The second's start, in Unix milliseconds."
-        },
-        "requests": {
-          "type": "integer",
-          "format": "uint64",
-          "minimum": 0
-        },
-        "errors": {
-          "type": "integer",
-          "format": "uint64",
-          "minimum": 0,
-          "description": "Failed, or answered 4xx or 5xx."
-        }
-      },
-      "required": [
-        "t",
-        "requests",
-        "errors"
-      ]
     },
     "MitmExchangeParams": {
       "type": "object",

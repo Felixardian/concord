@@ -17,9 +17,10 @@ use std::io;
 use std::sync::Arc;
 
 use async_trait::async_trait;
+use concord_common::plugin::SimpleObfsMode;
 use concord_common::{Address, BoxStream, DialCx, Outbound, OutboundInfo, PacketSession};
 use concord_config::proxy::{ProxyDef, SnellOpts};
-use concord_transport::{Layer, ObfsMode, ObfsOptions, TransportStack};
+use concord_transport::{Layer, ObfsOptions, TransportStack};
 use tokio::io::AsyncWriteExt;
 
 #[cfg(feature = "server")]
@@ -149,7 +150,7 @@ fn validate(opts: &SnellOpts, udp: bool) -> Result<Version, BuildError> {
         6 => {
             let mode = v6_frame::Mode::new(&opts.psk, &opts.mode)
                 .map_err(|err| BuildError::invalid(err.to_string()))?;
-            if matches!(opts.obfs_mode.as_str(), "tls" | "http") {
+            if SimpleObfsMode::parse(&opts.obfs_mode).is_some() {
                 return Err(BuildError::invalid(format!(
                     "snell version 6 does not support obfs mode {}",
                     opts.obfs_mode
@@ -173,20 +174,6 @@ pub(crate) fn build(
     let mut transport_host = opts.server.clone();
     let layers = match opts.obfs_mode.as_str() {
         "" => Vec::new(),
-        mode @ ("tls" | "http") => vec![Layer::SimpleObfs(ObfsOptions {
-            mode: if mode == "tls" {
-                ObfsMode::Tls
-            } else {
-                ObfsMode::Http
-            },
-            host: if opts.obfs_host.is_empty() {
-                "bing.com".to_string()
-            } else {
-                opts.obfs_host.clone()
-            },
-            port: opts.port.to_string(),
-            clock: ctx.clock.clone(),
-        })],
         "shadow-tls" => {
             let plugin = opts
                 .shadow_tls
@@ -208,28 +195,29 @@ pub(crate) fn build(
             )?]
         }
         "restls" => {
-            return Err(BuildError::unsupported(format!(
+            return Err(BuildError::unavailable(format!(
                 "snell obfs mode {} is not implemented yet",
                 opts.obfs_mode
             )));
         }
-        other => {
-            return Err(BuildError::invalid(format!(
-                "snell obfs mode error: {other}"
-            )));
-        }
+        other => vec![Layer::SimpleObfs(ObfsOptions {
+            mode: SimpleObfsMode::parse(other)
+                .ok_or_else(|| BuildError::invalid(format!("snell obfs mode error: {other}")))?,
+            host: if opts.obfs_host.is_empty() {
+                "bing.com".to_string()
+            } else {
+                opts.obfs_host.clone()
+            },
+            port: opts.port.to_string(),
+            clock: ctx.clock.clone(),
+        })],
     };
     let link = Link {
         stack: TransportStack::new(layers, ctx.tasks.clone()),
         transport_host,
         ..Link::plain(def, &opts.server, opts.port, &ctx.tasks)
     };
-    let info = link.egress.info(
-        def.kind.outbound_kind(),
-        &opts.server,
-        opts.port,
-        def.common.udp,
-    );
+    let info = link.egress.info(def, &opts.server, opts.port);
     let psk = opts.psk.as_bytes().to_vec();
     Ok(match version {
         Version::V6(mode) => Arc::new(v6::SnellV6 {

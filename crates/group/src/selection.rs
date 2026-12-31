@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -8,7 +8,13 @@ use tokio::sync::Notify;
 
 type PickChange = (Arc<str>, Option<Arc<str>>);
 
-type Map = HashMap<Arc<str>, Arc<str>>;
+type Map = HashMap<Arc<str>, Held>;
+
+#[derive(Clone)]
+pub(crate) struct Held {
+    pub proxy: Arc<str>,
+    pub probing: bool,
+}
 
 /// Picks by group name, so a pick survives a provider swapping the nodes behind
 /// it. The engine owns one for every config it will ever run.
@@ -19,21 +25,26 @@ pub struct SelectionStore {
     /// The engine drains provider restorations and revocations to publish them in sequence with user choices.
     changes: Mutex<Vec<PickChange>>,
     changes_ready: Notify,
-    probing: Mutex<HashSet<Arc<str>>>,
 }
 
 /// Marks a group's new pick as under test until dropped.
 pub struct Probing {
     store: Arc<SelectionStore>,
     group: Arc<str>,
+    proxy: Arc<str>,
 }
 
 impl Drop for Probing {
     fn drop(&mut self) {
-        {
-            let mut probing = lock(&self.store.probing);
-            probing.remove(&self.group);
-        }
+        self.store.map.rcu(|map| {
+            let mut next = Map::clone(map);
+            if let Some(held) = next.get_mut(&self.group)
+                && Arc::ptr_eq(&held.proxy, &self.proxy)
+            {
+                held.probing = false;
+            }
+            next
+        });
         self.store.bump_version();
     }
 }
@@ -56,13 +67,26 @@ impl SelectionStore {
         let map: Map = picks
             .into_iter()
             .filter(|(_, proxy)| !proxy.is_empty())
-            .map(|(group, proxy)| (Arc::from(group), Arc::from(proxy)))
+            .map(|(group, proxy)| {
+                let proxy = Arc::from(proxy);
+                (
+                    Arc::from(group),
+                    Held {
+                        proxy,
+                        probing: false,
+                    },
+                )
+            })
             .collect();
         self.map.store(Arc::new(map));
         self.bump_version();
     }
 
     pub fn get(&self, group: &str) -> Option<Arc<str>> {
+        self.held(group).map(|held| held.proxy)
+    }
+
+    pub(crate) fn held(&self, group: &str) -> Option<Held> {
         self.map.load().get(group).cloned()
     }
 
@@ -72,27 +96,42 @@ impl SelectionStore {
             .map
             .load()
             .iter()
-            .filter(|(_, proxy)| !proxy.is_empty())
-            .map(|(group, proxy)| (group.to_string(), proxy.to_string()))
+            .filter(|(_, held)| !held.proxy.is_empty())
+            .map(|(group, held)| (group.to_string(), held.proxy.to_string()))
             .collect();
         entries.sort();
         entries
     }
 
     pub fn set(&self, group: &str, proxy: &str) {
+        let proxy = Arc::from(proxy);
+        self.hold(
+            &Arc::from(group),
+            Held {
+                proxy,
+                probing: false,
+            },
+        );
+    }
+
+    fn hold(&self, group: &Arc<str>, held: Held) {
         self.map.rcu(|map| {
             let mut next = Map::clone(map);
-            next.insert(Arc::from(group), Arc::from(proxy));
+            next.insert(group.clone(), held.clone());
             next
         });
         self.bump_version();
     }
 
     pub fn remove(&self, group: &str) -> bool {
+        self.remove_if(group, |_| true)
+    }
+
+    fn remove_if(&self, group: &str, goes: impl Fn(&Held) -> bool) -> bool {
         let mut removed = false;
         self.map.rcu(|map| {
             let mut next = Map::clone(map);
-            removed = next.remove(group).is_some();
+            removed = next.get(group).is_some_and(&goes) && next.remove(group).is_some();
             next
         });
         if removed {
@@ -103,20 +142,20 @@ impl SelectionStore {
 
     /// While the guard lives, routing steers around the group's pick if its node
     /// is dead but keeps it, so the test decides.
-    pub fn probing(self: &Arc<Self>, group: &Arc<str>) -> Probing {
-        {
-            let mut probing = lock(&self.probing);
-            probing.insert(group.clone());
-        }
-        self.bump_version();
+    pub fn set_probing(self: &Arc<Self>, group: &Arc<str>, proxy: &str) -> Probing {
+        let (group, proxy) = (group.clone(), Arc::<str>::from(proxy));
+        self.hold(
+            &group,
+            Held {
+                proxy: proxy.clone(),
+                probing: true,
+            },
+        );
         Probing {
             store: Arc::clone(self),
-            group: group.clone(),
+            group,
+            proxy,
         }
-    }
-
-    pub fn is_probing(&self, group: &str) -> bool {
-        lock(&self.probing).contains(group)
     }
 
     pub(crate) fn restore_provider_pick(&self, group: &Arc<str>, proxy: &str) {
@@ -124,8 +163,9 @@ impl SelectionStore {
         self.report(group, Some(Arc::from(proxy)));
     }
 
-    pub fn revoke(&self, group: &Arc<str>) -> bool {
-        let removed = self.remove(group);
+    /// Drops `pick`, as [`Self::get`] gave it, unless the group has another by now.
+    pub fn revoke(&self, group: &Arc<str>, pick: &Arc<str>) -> bool {
+        let removed = self.remove_if(group, |held| Arc::ptr_eq(&held.proxy, pick));
         if removed {
             self.report(group, None);
         }
@@ -162,14 +202,19 @@ mod tests {
     }
 
     #[test]
-    fn a_probe_ends_after_a_holder_poisoned_the_set() {
+    fn a_probe_ends_and_a_revocation_drops_only_the_pick_they_began_with() {
         let store = Arc::new(SelectionStore::new());
         let group: Arc<str> = Arc::from("g");
-        let probing = store.probing(&group);
-        concord_test_support::poison(&store.probing);
-        assert!(store.is_probing("g"));
-        drop(probing);
-        assert!(!store.is_probing("g"));
+        let earlier = store.set_probing(&group, "n");
+        let judged = store.get("g").unwrap();
+        let later = store.set_probing(&group, "n");
+        drop(earlier);
+        assert!(store.held("g").unwrap().probing);
+        assert!(!store.revoke(&group, &judged));
+        drop(later);
+        let held = store.held("g").unwrap();
+        assert!(!held.probing);
+        assert!(store.revoke(&group, &held.proxy));
     }
 
     #[test]

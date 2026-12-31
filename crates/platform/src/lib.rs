@@ -57,7 +57,8 @@ pub use connected_udp::{is_icmp_report, is_source_gone, is_unconnected_icmp_repo
 pub use cpus::{assignable_cpus, available_cpus};
 pub use exhaustion::is_local_exhaustion;
 pub use home::{
-    CallerScope, HomeDir, HomeEntry, HomeReadDir, ReplaceError, StringMapFile, is_setuid_elevated,
+    CallerScope, HomeDir, HomeEntry, HomeReadDir, ReplaceError, StringMapFile, is_privileged,
+    is_setuid_elevated,
 };
 pub use hostname::hostname;
 pub use icmp::{IcmpSocket, icmp_echo_socket};
@@ -81,7 +82,7 @@ pub use observer::SocketObserver;
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 pub use process::run_quiet;
 #[cfg(linux_host)]
-pub use process::{Firewall, FirewallTable, runs_as_root};
+pub use process::{Firewall, FirewallTable};
 #[cfg(unix)]
 pub use sigmask::unblock_control_signals;
 #[cfg(unix)]
@@ -96,7 +97,7 @@ pub use sparse::SparseBuf;
 #[cfg(any(target_os = "linux", target_os = "android"))]
 pub use splice::SplicePipe;
 pub use tproxy_udp::{TproxyDatagram, bind_foreign_udp, prepare_tproxy_udp, recv_original_dst};
-pub use transparent::{make_transparent, original_dst, prepare_listener};
+pub use transparent::{make_transparent, original_dst};
 pub use udp_batch::{SplitDatagram, UDP_BATCH, UdpBatch};
 pub use udpbuf::{UDP_BUFFER, grow_udp_buffers};
 #[cfg(target_os = "macos")]
@@ -171,14 +172,10 @@ pub trait Platform: Send + Sync + 'static {
     }
 
     /// Whether `ip` is assigned to any interface of this machine.
-    fn is_local_ip(&self, _ip: IpAddr) -> bool {
-        false
-    }
+    fn is_local_ip(&self, ip: IpAddr) -> bool;
 
     /// Address prefixes of the device's own non-excluded interfaces.
-    fn local_prefixes(&self) -> Vec<(IpAddr, u8)> {
-        Vec::new()
-    }
+    fn local_prefixes(&self) -> Vec<(IpAddr, u8)>;
 
     /// Interfaces that never count as the default one, such as the TUN device.
     fn set_excluded_interfaces(&self, _names: Vec<String>) {}

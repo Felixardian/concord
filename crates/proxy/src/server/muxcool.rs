@@ -1055,14 +1055,14 @@ mod tests {
                 });
                 let (client_tcp, server_tcp) = tcp_pair().await;
                 let mut parent: BoxStream = if use_vless {
-                    let srv = Arc::new(
-                        Vless::new(&[VlessUser {
+                    let srv = Arc::new(Vless::new(
+                        &[VlessUser {
                             username: "v".into(),
                             uuid: uuid.into(),
                             flow: String::new(),
-                        }])
-                        .with_mux(mux_serve),
-                    );
+                        }],
+                        mux_serve,
+                    ));
                     let mux = srv.mux().with_socket(&server_tcp);
                     if brutal_enabled && cfg!(unix) {
                         assert!(
@@ -1085,18 +1085,16 @@ mod tests {
                     c.write_all(&hdr).await.unwrap();
                     Box::new(c)
                 } else {
-                    let srv = Arc::new(
-                        Vmess::new(
-                            &[VmessUser {
-                                username: "m".into(),
-                                uuid: uuid.into(),
-                                alter_id: 0,
-                            }],
-                            Arc::default(),
-                            Arc::default(),
-                        )
-                        .with_mux(mux_serve),
-                    );
+                    let srv = Arc::new(Vmess::new(
+                        &[VmessUser {
+                            username: "m".into(),
+                            uuid: uuid.into(),
+                            alter_id: 0,
+                        }],
+                        Arc::default(),
+                        Arc::default(),
+                        mux_serve,
+                    ));
                     let mux = srv.mux().with_socket(&server_tcp);
                     if brutal_enabled && cfg!(unix) {
                         assert!(

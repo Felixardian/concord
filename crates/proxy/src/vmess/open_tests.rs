@@ -107,6 +107,7 @@ async fn datagrams_keep_their_bounds_and_source_and_an_altered_one_fails() {
                 VmessPacketMode::Fixed(dst.clone())
             };
             let session = VmessPackets::new(stream, mode, &test_tasks());
+            assert_eq!(session.has_one_destination(), !packet_addr);
             for len in [1, 1200, 9000, 40] {
                 let mut packet = PacketBuf::take();
                 let from = poll_fn(|cx| session.poll_recv(cx, &mut packet))

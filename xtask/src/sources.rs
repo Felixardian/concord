@@ -1,6 +1,7 @@
 //! The Rust sources the checks read, and which of them only tests compile.
 
 use std::collections::BTreeSet;
+use std::ops::Range;
 use std::path::{Path, PathBuf};
 
 use syn::punctuated::Punctuated;
@@ -139,6 +140,102 @@ fn modules(file: &str, syntax: &syn::File) -> Vec<(bool, String)> {
         .collect()
 }
 
+/// A comment or a string or char literal, by the bytes it takes.
+pub(crate) struct Quoted {
+    pub(crate) whole: Range<usize>,
+    /// What stands between the quotes of a string, or all of a comment; a char literal has none.
+    pub(crate) text: Option<Range<usize>>,
+}
+
+/// The comments and literals of Rust `source`, in order.
+pub(crate) fn quoted(source: &str) -> Vec<Quoted> {
+    let mut found = Vec::new();
+    let (mut at, mut in_word) = (0, false);
+    while let Some(c) = source[at..].chars().next() {
+        let rest = &source[at..];
+        let raw = if in_word { None } else { raw_string(rest) };
+        let taken = if rest.starts_with("//") {
+            let end = rest.find('\n').unwrap_or(rest.len());
+            Some((end, Some(0..end)))
+        } else if rest.starts_with("/*") {
+            let end = block_comment(rest);
+            Some((end, Some(0..end)))
+        } else if let Some((open, hashes)) = raw {
+            let close = format!("\"{}", "#".repeat(hashes));
+            let end = rest[open..].find(&close).map(|n| open + n);
+            let whole = end.map_or(rest.len(), |end| end + close.len());
+            Some((whole, Some(open..end.unwrap_or(rest.len()))))
+        } else if c == '"' {
+            let mut end = 1;
+            while let Some(&byte) = rest.as_bytes().get(end).filter(|&&byte| byte != b'"') {
+                end += if byte == b'\\' { 2 } else { 1 };
+            }
+            let end = end.min(rest.len());
+            Some(((end + 1).min(rest.len()), Some(1..end)))
+        } else if c == '\'' {
+            char_literal(rest).map(|end| (end, None))
+        } else {
+            None
+        };
+        in_word = taken.is_none() && is_ident(c);
+        let Some((len, text)) = taken else {
+            at += c.len_utf8();
+            continue;
+        };
+        found.push(Quoted {
+            whole: at..at + len,
+            text: text.map(|text| at + text.start..at + text.end),
+        });
+        at += len;
+    }
+    found
+}
+
+pub(crate) fn is_ident(c: char) -> bool {
+    c.is_alphanumeric() || c == '_'
+}
+
+/// The length of the block comment `rest` starts with, those nested in it included.
+fn block_comment(rest: &str) -> usize {
+    let (mut depth, mut at) = (0, 0);
+    while let Some(pair) = rest.as_bytes().get(at..at + 2) {
+        match pair {
+            b"/*" => depth += 1,
+            b"*/" => depth -= 1,
+            _ => {
+                at += 1;
+                continue;
+            }
+        }
+        at += 2;
+        if depth == 0 {
+            return at;
+        }
+    }
+    rest.len()
+}
+
+/// Where the text of a raw string at the start of `rest` begins, and its `#`s.
+fn raw_string(rest: &str) -> Option<(usize, usize)> {
+    let marks = rest
+        .strip_prefix(['b', 'c'])
+        .unwrap_or(rest)
+        .strip_prefix('r')?;
+    let text = marks.trim_start_matches('#').strip_prefix('"')?;
+    Some((rest.len() - text.len(), marks.len() - text.len() - 1))
+}
+
+fn char_literal(rest: &str) -> Option<usize> {
+    let body = &rest[1..];
+    let len = if let Some(escaped) = body.strip_prefix('\\') {
+        let first = escaped.chars().next()?.len_utf8();
+        1 + first + escaped[first..].find('\'')?
+    } else {
+        body.chars().next()?.len_utf8()
+    };
+    (body.as_bytes().get(len) == Some(&b'\'')).then_some(len + 2)
+}
+
 fn string(expr: &syn::Expr) -> Option<String> {
     match expr {
         syn::Expr::Lit(syn::ExprLit {
@@ -206,6 +303,26 @@ mod tests {
             let meta = syn::parse_str(cfg).unwrap();
             assert_eq!(holds_only_in_tests(&meta), test, "{cfg}");
         }
+    }
+
+    #[test]
+    fn quoted_text_ends_where_the_compiler_ends_it() {
+        let source = r####"br"\"; c"\""; r##"a"#"## /* x /* y */ z */ 'a '\'' '"' bar"s" // é"####;
+        let texts: Vec<_> = quoted(source)
+            .into_iter()
+            .map(|quoted| quoted.text.map(|text| &source[text]))
+            .collect();
+        let expected = [
+            Some("\\"),
+            Some("\\\""),
+            Some("a\"#"),
+            Some("/* x /* y */ z */"),
+            None,
+            None,
+            Some("s"),
+            Some("// é"),
+        ];
+        assert_eq!(texts, expected);
     }
 
     #[test]

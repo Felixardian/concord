@@ -97,11 +97,7 @@ impl Prog {
                     let Some(run) = self.ip_runs.get(*run as usize) else {
                         continue;
                     };
-                    let ip = if run.src {
-                        ev.src_ip()
-                    } else {
-                        ev.dst_ip(run.resolves)?
-                    };
+                    let ip = ev.ip(run.src, run.resolves)?;
                     unknown |= ev.unknown;
                     if ip.is_some_and(|ip| run.next_from(ip, run.start).is_some()) {
                         return Ok(true);

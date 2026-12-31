@@ -32,8 +32,8 @@ use self::state::{
     NONCE_HEX_LEN, OBFS_HEX_LEN, REAPER_INTERVAL, RealmState, SESSION_TTL, SessionEvent,
     extract_client_ip, validate_addresses, validate_hex,
 };
-use super::certs::CertificateWatches;
-use super::{ServerEnv, ServerError, TlsSetup};
+use super::certs::{CertificateWatches, tcp_tls};
+use super::{ServerEnv, ServerError};
 
 const MAX_BODY: usize = 4 << 10;
 const READ_HEADER_TIMEOUT: Duration = Duration::from_secs(10);
@@ -85,13 +85,9 @@ impl Realm {
         env: &ServerEnv<'_>,
     ) -> Result<Arc<Self>, ServerError> {
         let tls = match &config.tls {
-            Some(tls) => {
-                let setup = TlsSetup::new_tcp(tls, env)?;
-                // mihomo `listener/hysteria2_realm/server.go:59` never sets `NextProtos`,
-                // so the realm server negotiates HTTP/1.1 without advertising ALPN.
-                let server = TlsServer::new(&setup.options(Vec::new()))?;
-                Some((server, setup.watches))
-            }
+            // mihomo `listener/hysteria2_realm/server.go:59` never sets `NextProtos`,
+            // so the realm server negotiates HTTP/1.1 without advertising ALPN.
+            Some(tls) => Some(tcp_tls(tls, Vec::new(), env)?),
             None => None,
         };
         // The state outlives a change of TLS alone, which each service reads for itself.

@@ -29,14 +29,9 @@ fn missing_is<T>(result: io::Result<T>, absent: T) -> io::Result<T> {
 /// A write that failed after the new file was in place has replaced it, which is what
 /// `StateFile::replace` reports; only one that kept the old file is its failure.
 fn replaced(written: Result<(), ReplaceError>) -> io::Result<()> {
-    match written {
-        Ok(()) => Ok(()),
-        Err(ReplaceError::Unsynced(err)) => {
-            tracing::warn!("a state file was replaced and may not survive a power loss: {err}");
-            Ok(())
-        }
-        Err(ReplaceError::Kept(err)) => Err(err),
-    }
+    ReplaceError::settled(written, |err| {
+        tracing::warn!("a state file was replaced and may not survive a power loss: {err}");
+    })
 }
 
 impl StateFile for HomeFile {

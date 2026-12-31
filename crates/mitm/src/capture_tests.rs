@@ -11,7 +11,7 @@ use serde_json::json;
 use concord_config::mitm::MitmDef;
 
 use crate::capture::{Action, AnsweredBy, ExchangeSummary};
-use crate::limits::PRESSURE_NO_BODIES;
+use crate::limits::PRESSURE_RELAY;
 use crate::script::testkit::{FakeRuntime, sync_program};
 use crate::script::{ScriptProgram, ScriptResponse, ScriptResult, ScriptRuntime};
 use crate::testing::{
@@ -84,7 +84,7 @@ async fn exchanges_are_filed_under_the_connection_they_went_out_on() {
     assert_eq!(rig.dialer.dialed().len(), 1);
     assert_eq!(
         rig.dialer.marks(),
-        vec![Some(concord_common::intercept::ConnMark::Decrypted)]
+        vec![Some(Some(concord_common::Decryption::Decrypted))]
     );
     let exchanges = settled(&rig, "conn-1", 2).await;
     let rewritten = rig.mitm.exchange(exchanges[0].id).unwrap();
@@ -567,7 +567,7 @@ async fn bodies_are_left_out_and_let_go_under_memory_pressure() {
     let captures = rig.mitm.engine().unwrap().core.shared.captures.clone();
     let held = captures.tracked_bytes();
 
-    rig.mitm.set_pressure(PRESSURE_NO_BODIES);
+    rig.mitm.set_pressure(PRESSURE_RELAY);
     let body = rig.mitm.body(kept, true, BodyPart::WHOLE).unwrap().unwrap();
     assert!(body.data.is_empty() && body.truncated);
     assert!(captures.tracked_bytes() <= held - BODY_TEXT.len() as i64);

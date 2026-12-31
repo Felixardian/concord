@@ -48,7 +48,7 @@ pub fn listener_socket(
         Err(_) if protocol.is_some() => Socket::new(domain, ty, None),
         opened => opened,
     }?;
-    crate::prepare_listener(&socket, dual_stack)?;
+    crate::transparent::prepare_listener(&socket, dual_stack)?;
     if mark != 0 {
         crate::set_routing_mark(&socket, mark)?;
     }

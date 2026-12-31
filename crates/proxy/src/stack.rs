@@ -63,6 +63,7 @@ pub struct StackConfig {
 
 #[derive(Default)]
 struct UdpSlot {
+    generation: u64,
     queue: VecDeque<(SocketAddr, Vec<u8>)>,
     queued_bytes: usize,
     /// Lent and not taken, so the next to be received; no longer in `queued_bytes`.
@@ -77,6 +78,7 @@ fn datagram_cost(data: &[u8]) -> usize {
 struct Inner {
     tcp: TcpStack,
     udp: HashMap<u16, UdpSlot>,
+    udp_generation: u64,
     listeners: HashMap<u16, mpsc::UnboundedSender<NetStream>>,
     inbound: inbound::Admitted,
     fragments: Reassembler,
@@ -381,6 +383,7 @@ impl Stack {
             inner: Mutex::new(Inner {
                 tcp,
                 udp: HashMap::new(),
+                udp_generation: 0,
                 listeners: HashMap::new(),
                 inbound: inbound::Admitted::default(),
                 fragments: Reassembler::default(),
@@ -494,9 +497,7 @@ impl Stack {
             if inner.udp.contains_key(&port) || inner.inbound.holds_udp(port) {
                 continue;
             }
-            inner.udp.insert(port, UdpSlot::default());
-            drop(inner);
-            return Ok(self.udp_port(port));
+            return Ok(self.udp_port(&mut inner, port));
         }
         Err(io::Error::new(
             io::ErrorKind::AddrInUse,
@@ -504,11 +505,19 @@ impl Stack {
         ))
     }
 
-    fn udp_port(self: &Arc<Self>, port: u16) -> UdpPort {
+    fn udp_port(self: &Arc<Self>, inner: &mut Inner, port: u16) -> UdpPort {
+        inner.udp_generation += 1;
+        let generation = inner.udp_generation;
+        let slot = UdpSlot {
+            generation,
+            ..UdpSlot::default()
+        };
+        inner.udp.insert(port, slot);
         self.active.fetch_add(1, Ordering::Relaxed);
         UdpPort {
             stack: self.clone(),
             port,
+            generation,
         }
     }
 }
@@ -701,12 +710,30 @@ impl Stream for TcpConn {
 pub struct UdpPort {
     stack: Arc<Stack>,
     port: u16,
+    generation: u64,
 }
 
 impl UdpPort {
+    /// This socket's slot, `None` once the port is given up, whoever holds it since.
+    fn slot<'a>(&self, inner: &'a mut Inner) -> Option<&'a mut UdpSlot> {
+        let slot = inner.udp.get_mut(&self.port)?;
+        (slot.generation == self.generation).then_some(slot)
+    }
+
+    fn release(&self, inner: &mut Inner) -> Option<UdpSlot> {
+        self.slot(inner)?;
+        inner.udp.remove(&self.port)
+    }
+
+    fn put_back(&self, from: SocketAddr, data: Vec<u8>) {
+        if let Some(slot) = self.slot(&mut lock(&self.stack.inner)) {
+            slot.refused = Some((from, data));
+        }
+    }
+
     pub(crate) fn close(&self) {
         let mut inner = lock(&self.stack.inner);
-        if let Some(mut slot) = inner.udp.remove(&self.port)
+        if let Some(mut slot) = self.release(&mut inner)
             && let Some(waker) = slot.waker.take()
         {
             waker.wake();
@@ -736,7 +763,7 @@ impl UdpPort {
     ) -> Poll<io::Result<(SocketAddr, Vec<u8>)>> {
         let mut inner = lock(&self.stack.inner);
         inner.live()?;
-        let Some(slot) = inner.udp.get_mut(&self.port) else {
+        let Some(slot) = self.slot(&mut inner) else {
             return Poll::Ready(Err(io::Error::from(io::ErrorKind::NotConnected)));
         };
         if let Some(refused) = slot.refused.take() {
@@ -753,7 +780,7 @@ impl UdpPort {
 
 impl Drop for UdpPort {
     fn drop(&mut self) {
-        lock(&self.stack.inner).udp.remove(&self.port);
+        self.release(&mut lock(&self.stack.inner));
         self.stack.active.fetch_sub(1, Ordering::Relaxed);
     }
 }

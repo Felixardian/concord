@@ -13,7 +13,7 @@ use tokio::sync::mpsc;
 
 use super::{EVENT_BUFFER, MAX_PUNCH_ATTEMPTS};
 use crate::hysteria2::realm::{punch, stun};
-use crate::server::quic::send_direct;
+use crate::server::quic::{retain_segments, send_direct};
 use crate::util::lock;
 
 type PunchAttempt = (punch::Metadata, mpsc::Sender<(SocketAddr, punch::Kind)>);
@@ -127,40 +127,13 @@ impl AsyncUdpSocket for PunchSocket {
     ) -> Poll<io::Result<usize>> {
         loop {
             let count = ready!(self.raw.poll_recv(cx, bufs, meta))?;
-            let mut keep = 0usize;
-            for idx in 0..count {
-                let Some(m) = meta.get(idx).copied() else {
-                    continue;
-                };
-                let intercepted = m.len <= m.stride
-                    && bufs
-                        .get(idx)
-                        .and_then(|slice| slice.get(..m.len))
-                        .is_some_and(|data| {
-                            let from = SocketAddr::new(m.addr.ip().to_canonical(), m.addr.port());
-                            self.shared.intercept(data, from)
-                        });
-                if intercepted {
-                    continue;
-                }
-                if keep != idx {
-                    let bytes = bufs
-                        .get(idx)
-                        .and_then(|s| s.get(..m.len))
-                        .map(<[u8]>::to_vec);
-                    if let (Some(bytes), Some(dst)) = (bytes, bufs.get_mut(keep))
-                        && let Some(out) = dst.get_mut(..bytes.len())
-                    {
-                        out.copy_from_slice(&bytes);
-                    }
-                    if let Some(dst_meta) = meta.get_mut(keep) {
-                        *dst_meta = m;
-                    }
-                }
-                keep += 1;
-            }
-            if keep > 0 {
-                return Poll::Ready(Ok(keep));
+            let received = meta.get_mut(..count).unwrap_or_default();
+            let kept = retain_segments(bufs, received, |meta, segment| {
+                let from = SocketAddr::new(meta.addr.ip().to_canonical(), meta.addr.port());
+                !self.shared.intercept(segment, from)
+            });
+            if kept > 0 {
+                return Poll::Ready(Ok(count));
             }
         }
     }

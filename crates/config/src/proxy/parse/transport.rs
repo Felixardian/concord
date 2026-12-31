@@ -1,3 +1,4 @@
+use concord_common::plugin::ShadowTlsVersion;
 use concord_common::xhttp::{
     DataPlacement, IdPlacement, PaddingPlacement, XhttpClientOptions, XhttpReuse,
 };
@@ -86,15 +87,15 @@ fn receive_buffer(f: &mut Fields<'_>, side: &str) -> R<Option<u32>> {
         .and_then(|n| u32::try_from(n).ok());
     match window {
         Some(window) => Ok(Some(window)),
-        None => Err(Fail::Hard(ConfigError::new(format!(
+        None => unavailable(format!(
             "xhttp {side}{key} must be between 0 and 2147483647 bytes"
-        )))),
+        )),
     }
 }
 
 fn xhttp_download(mut d: Fields<'_>) -> R<XhttpDownload> {
     if restls_asked(&mut d)? {
-        return quarantine("option 'download-settings.restls-opts' is not supported by this core");
+        return unavailable("option 'download-settings.restls-opts' is not supported by this core");
     }
     d.ignore("tlsmirror-opts", "download settings do not use TLSMirror");
     let headers = if d.has("headers") {
@@ -133,10 +134,7 @@ fn xhttp_download(mut d: Fields<'_>) -> R<XhttpDownload> {
 
 fn placement<T>(o: &mut Fields<'_>, key: &str, parse: fn(&str) -> Option<T>) -> R<T> {
     let raw = o.string(key)?;
-    parse(&raw).map_or_else(
-        || quarantine(format!("invalid xhttp-opts {key}: {raw}")),
-        Ok,
-    )
+    parse(&raw).map_or_else(|| reject(format!("invalid xhttp-opts {key}: {raw}")), Ok)
 }
 
 fn xhttp_opts(f: &mut Fields<'_>) -> R<XhttpOpts> {
@@ -200,7 +198,7 @@ pub(super) fn transport(f: &mut Fields<'_>, network: &str) -> R<Transport> {
 fn network_transport(f: &mut Fields<'_>, network: &str) -> R<Transport> {
     let network = network.to_ascii_lowercase();
     if T2_NETWORKS.contains(&network.as_str()) {
-        return quarantine(format!("network '{network}' is not supported by this core"));
+        return unavailable(format!("network '{network}' is not supported by this core"));
     }
     Ok(match network.as_str() {
         "ws" => Transport::Ws(ws_opts(f, false)?),
@@ -242,8 +240,8 @@ fn network_transport(f: &mut Fields<'_>, network: &str) -> R<Transport> {
 pub(super) fn shadow_tls_opts(mut o: Fields<'_>, node: &str) -> R<ShadowTlsOpts> {
     let host = o.req_string("host")?;
     let version = o.opt_u16("version")?.unwrap_or(2);
-    let Some(version) = u8::try_from(version).ok().filter(|v| (1..=3).contains(v)) else {
-        return quarantine(format!("{node} shadow-tls version error: {version}"));
+    let Some(version) = ShadowTlsVersion::from_number(version.into()) else {
+        return unavailable(format!("{node} shadow-tls version error: {version}"));
     };
     let opts = ShadowTlsOpts {
         host,

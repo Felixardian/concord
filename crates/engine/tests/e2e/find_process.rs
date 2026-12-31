@@ -71,6 +71,10 @@ impl Platform for Owners {
     fn network_changed(&self) {
         self.native.network_changed();
     }
+
+    fn local_prefixes(&self) -> Vec<(IpAddr, u8)> {
+        self.native.local_prefixes()
+    }
 }
 
 async fn switch_to(rig: &Rig, mode: &str) {

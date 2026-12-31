@@ -58,12 +58,12 @@ impl Config {
         };
         let uri: http::Uri = raw_uri
             .parse()
-            .map_err(|e| BuildError::invalid(format!("masque URI: {e}")))?;
+            .map_err(|e| BuildError::unavailable(format!("masque URI: {e}")))?;
         if raw_uri.contains(['{', '}'])
             || !matches!(uri.scheme_str(), Some("https" | "http"))
             || uri.authority().is_none()
         {
-            return Err(BuildError::invalid("masque requires a fixed HTTP URI"));
+            return Err(BuildError::unavailable("masque requires a fixed HTTP URI"));
         }
         let addrs = local_addrs(opts, l4)?;
         let mtu = if opts.mtu == 0 {
@@ -71,7 +71,7 @@ impl Config {
         } else {
             opts.mtu as usize
         };
-        if !(40..=65535).contains(&mtu) {
+        if !l4 && !(40..=65535).contains(&mtu) {
             return Err(BuildError::invalid("masque MTU must fit an IP packet"));
         }
         let congestion = options::congestion(&opts.ip_stack_congestion_controller)?;
@@ -130,10 +130,11 @@ fn remote_dns(opts: &MasqueOpts, l4: bool) -> Result<Vec<DnsServer>, BuildError>
     let dns = if opts.remote_dns_resolve {
         opts.dns
             .iter()
-            .map(|s| {
+            .enumerate()
+            .map(|(index, s)| {
                 dns_server(s).ok_or_else(|| {
-                    BuildError::unsupported(format!(
-                        "MASQUE remote DNS requires a literal UDP/TCP server: {s}"
+                    BuildError::unavailable(format!(
+                        "dns[{index}]: MASQUE remote DNS requires a literal UDP/TCP server"
                     ))
                 })
             })
@@ -146,7 +147,7 @@ fn remote_dns(opts: &MasqueOpts, l4: bool) -> Result<Vec<DnsServer>, BuildError>
             .iter()
             .any(|server| server.transport != DnsTransport::Tcp)
     {
-        return Err(BuildError::unsupported(
+        return Err(BuildError::unavailable(
             "MASQUE L4 remote DNS requires tcp:// servers",
         ));
     }

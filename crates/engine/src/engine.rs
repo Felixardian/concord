@@ -8,9 +8,7 @@ use std::time::Duration;
 use arc_swap::ArcSwap;
 use concord_common::mesh::{MeshClaims, MeshControl};
 use concord_common::sync::lock;
-use concord_common::{
-    Address, ClockOffset, CoreOptions, EventSink, Network, Origin, RouteView, Tasks,
-};
+use concord_common::{Address, ClockOffset, CoreOptions, EventSink, Network, Origin, Tasks};
 use concord_config::Profile;
 use concord_dns::{QueryError, QueryView};
 use concord_group::{Outbounds, SelectionStore};
@@ -49,6 +47,8 @@ mod fetch_tests;
 #[cfg(test)]
 mod idle_tests;
 mod install;
+#[cfg(test)]
+mod late_hello_tests;
 mod life;
 mod lifecycle;
 #[cfg(test)]
@@ -643,9 +643,5 @@ impl Engine {
 
     pub fn route_watch_handle(&self) -> crate::RouteWatch {
         self.route.watch_handle()
-    }
-
-    pub fn watch_route(&self, watched: bool) -> RouteView {
-        self.route.watch(watched)
     }
 }

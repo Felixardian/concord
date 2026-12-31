@@ -84,15 +84,12 @@ impl Config {
         group: &str,
         proxy: &str,
     ) -> Result<Picked, SelectFailure> {
-        let mut target = match self.is_standalone() {
-            true => None,
-            false => Some(self.target.lock().await),
-        };
+        let mut target = self.target.lock().await;
         let runtime = tunnel.runtime().ok_or(SelectError::NoGroup)?;
         let outbounds = runtime.outbounds.clone();
         let prepared = outbounds.prepare_selection(group, proxy)?;
         let (mut is_numbered, mut picks) = (false, None);
-        if let Some(target) = target.as_deref_mut().and_then(Option::as_mut) {
+        if let Some(target) = target.as_mut() {
             is_numbered = target.pick(group, proxy).await?;
             picks = Some(Box::new(target.picks()));
         }

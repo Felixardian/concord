@@ -24,7 +24,7 @@ use tokio::net::TcpStream;
 use tokio::time::timeout;
 use tokio_util::sync::CancellationToken;
 
-use super::certs::{CertificateWatches, TlsSetup};
+use super::certs::{CertificateWatches, TlsSetup, tcp_tls};
 use super::quic::{self, BoundSocket, QuicServer};
 use super::{ServerEnv, ServerError, user};
 
@@ -61,9 +61,7 @@ impl TcpFront {
         let Some(tls) = tls else {
             return Ok(TcpFront(None));
         };
-        let setup = TlsSetup::new_tcp(tls, env)?;
-        let server = TlsServer::new(&setup.options(alpn))?;
-        Ok(TcpFront(Some((server, setup.watches))))
+        Ok(TcpFront(Some(tcp_tls(tls, alpn, env)?)))
     }
 
     pub(super) async fn accept(&self, stream: TcpStream) -> Option<BoxStream> {

@@ -126,9 +126,14 @@ pub fn gateway(excluded: &[String]) -> Option<(Ipv4Addr, Ipv4Addr)> {
     #[cfg(any(linux_host, target_os = "android"))]
     let (name, router) = select::pick_gateway(route_proc::candidates_v4(), excluded)?;
     #[cfg(windows)]
-    let (name, router) =
-        select::pick_gateway_windows(win::candidates(&win::adapters()).0, excluded)?;
-    beside(router, Some(&name))
+    let adapters = win::adapters();
+    #[cfg(windows)]
+    let (name, router) = select::pick_gateway_windows(win::candidates(&adapters).0, excluded)?;
+    #[cfg(unix)]
+    let subnets = ifaces::subnets();
+    #[cfg(windows)]
+    let subnets = win::subnets(&adapters);
+    beside(&subnets, router, Some(&name))
 }
 
 #[cfg(not(any(
@@ -142,12 +147,12 @@ pub fn gateway(_excluded: &[String]) -> Option<(Ipv4Addr, Ipv4Addr)> {
     None
 }
 
-fn beside(gateway: Ipv4Addr, interface: Option<&str>) -> Option<(Ipv4Addr, Ipv4Addr)> {
-    #[cfg(unix)]
-    let subnets = ifaces::subnets();
-    #[cfg(windows)]
-    let subnets = win::subnets(&win::adapters());
-    let own = select::own_beside(&subnets, gateway, interface)?;
+fn beside(
+    subnets: &[select::Subnet],
+    gateway: Ipv4Addr,
+    interface: Option<&str>,
+) -> Option<(Ipv4Addr, Ipv4Addr)> {
+    let own = select::own_beside(subnets, gateway, interface)?;
     Some((gateway, own))
 }
 
@@ -162,6 +167,11 @@ impl HostGateway {
 
     pub fn get(&self) -> Option<(Ipv4Addr, Ipv4Addr)> {
         let gateway = *sync::read(&self.0);
-        beside(gateway.filter(Ipv4Addr::is_private)?, None)
+        let gateway = gateway.filter(Ipv4Addr::is_private)?;
+        #[cfg(unix)]
+        let subnets = ifaces::subnets();
+        #[cfg(windows)]
+        let subnets = win::subnets(&win::adapters());
+        beside(&subnets, gateway, None)
     }
 }

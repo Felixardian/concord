@@ -24,12 +24,13 @@ use concord_quic::{
 use quinn::VarInt;
 use tokio::io::AsyncWriteExt;
 
-use self::stream::fast_open;
+use self::stream::{fast_open, refused};
 use self::udp::{Hub, Hy1Packets};
 use self::wire::{client_hello, client_request, read_server_hello, read_server_response};
 use crate::ctx::{BuildCtx, BuildError};
 use crate::node::Egress;
 use crate::quic::{LinkTransport, QuicLink, node_crypto};
+use crate::tlsmap::check_identity;
 use crate::util::{parse_bps, parse_ports};
 
 const QUIC_STREAM_WINDOW: u64 = 6 * 1024 * 1024;
@@ -163,10 +164,7 @@ impl Outbound for Hysteria {
         }
         let response = read_server_response(&mut stream).await?;
         if !response.ok {
-            return Err(io::Error::other(format!(
-                "connection rejected: {}",
-                response.message
-            )));
+            return Err(refused(response.message.as_bytes()));
         }
         Ok(Box::new(stream))
     }
@@ -184,14 +182,19 @@ impl Outbound for Hysteria {
                 response.message
             )));
         }
+        let incoming = conn
+            .shared
+            .hub
+            .register(response.session)
+            .ok_or_else(|| io::Error::other("hysteria: the UDP session cannot be opened"))?;
         Ok(Arc::new(Hy1Packets::new(
             conn.shared.quic.conn.clone(),
-            conn.shared.hub.clone(),
+            incoming,
             response.session,
             stream,
             conn,
             &self.link.tasks,
-        )?))
+        )))
     }
 
     fn reset_sessions(&self) {
@@ -276,10 +279,10 @@ fn obfs_spec(opts: &HysteriaOpts) -> Result<ObfsSpec, BuildError> {
     match protocol(opts) {
         "udp" => Ok(key.map_or(ObfsSpec::None, ObfsSpec::XPlus)),
         "wechat-video" => Ok(ObfsSpec::WeChat(key)),
-        "faketcp" => Err(BuildError::unsupported(
+        "faketcp" => Err(BuildError::unavailable(
             "hysteria protocol faketcp needs raw sockets and is not implemented",
         )),
-        other => Err(BuildError::invalid(format!(
+        other => Err(BuildError::unavailable(format!(
             "unsupported protocol: {other}"
         ))),
     }
@@ -292,6 +295,7 @@ pub(crate) fn build(
 ) -> Result<Arc<dyn Outbound>, BuildError> {
     let (up, down) = rates(opts)?;
     let auth = auth(opts)?;
+    check_identity(&opts.tls, ctx)?;
     let obfs = obfs_spec(opts)?;
     let hopping = matches!(obfs, ObfsSpec::None | ObfsSpec::XPlus(_));
     let ports = if hopping {
@@ -300,7 +304,7 @@ pub(crate) fn build(
         Vec::new()
     };
     if opts.port == 0 && ports.is_empty() {
-        return Err(BuildError::invalid("invalid port"));
+        return Err(BuildError::unavailable("invalid port"));
     }
     let hop = (!ports.is_empty()).then(|| {
         let every = Duration::from_secs(match opts.hop_interval {
@@ -333,9 +337,7 @@ pub(crate) fn build(
         tasks: ctx.tasks.clone(),
     };
     Ok(Arc::new(Hysteria {
-        info: link
-            .egress
-            .info(def.kind.outbound_kind(), &opts.server, opts.port, true),
+        info: link.egress.info(def, &opts.server, opts.port),
         link,
         auth,
         up,

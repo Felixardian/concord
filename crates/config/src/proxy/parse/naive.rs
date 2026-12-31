@@ -10,7 +10,7 @@ pub(super) fn parse(f: &mut Fields<'_>) -> R<NaiveOpts> {
     );
     for key in ["reality-opts", "certificate", "private-key"] {
         if f.has(key) {
-            return quarantine(format!("option '{key}' is not supported on naive"));
+            return unavailable(format!("option '{key}' is not supported on naive"));
         }
     }
     let mut tls = tls_without_reality(f, "sni")?;
@@ -23,7 +23,7 @@ pub(super) fn parse(f: &mut Fields<'_>) -> R<NaiveOpts> {
         "reno" => Congestion::NewReno,
         "bbr" => Congestion::Bbr,
         "bbr2" => {
-            return quarantine("quic-congestion-control 'bbr2' is not supported by this core");
+            return unavailable("quic-congestion-control 'bbr2' is not supported by this core");
         }
         other => {
             return Err(Fail::Hard(ConfigError::new(format!(
@@ -57,22 +57,20 @@ mod tests {
     use serde_json::{Value, json};
 
     use crate::congestion::Congestion;
-    use crate::proxy::{ProxyDef, ProxyKind, ProxyParse};
+    use crate::proxy::{ProxyDef, ProxyKind};
     use crate::{Capabilities, parse_proxy};
 
-    fn parse(value: Value) -> ProxyParse {
+    fn parse(value: Value) -> ProxyDef {
         parse_proxy(value.as_object().unwrap(), &Capabilities::full()).unwrap()
     }
 
     fn naive(value: Value) -> (ProxyDef, super::NaiveOpts) {
-        let ProxyParse::Ok(def) = parse(value) else {
-            panic!("naive was set aside");
-        };
+        let def = parse(value);
         let ProxyKind::Naive(opts) = &def.kind else {
             panic!("not naive: {:?}", def.kind);
         };
         let opts = (**opts).clone();
-        (*def, opts)
+        (def, opts)
     }
 
     #[test]
@@ -146,7 +144,7 @@ mod tests {
     }
 
     #[test]
-    fn options_cronet_cannot_honour_set_the_node_aside() {
+    fn options_cronet_cannot_honour_make_the_node_unavailable() {
         for (key, value) in [
             ("reality-opts", json!({"public-key": "k"})),
             ("certificate", json!("cert.pem")),
@@ -157,7 +155,7 @@ mod tests {
                 json!({"name": "n", "type": "naive", "server": "a.example.com", "port": 443});
             raw.as_object_mut().unwrap().insert(key.into(), value);
             assert!(
-                matches!(parse(raw), ProxyParse::Quarantined { .. }),
+                matches!(parse(raw).kind, ProxyKind::Unavailable(_)),
                 "{key}"
             );
         }

@@ -12,7 +12,6 @@ use concord_common::{
     NameAnswer, Outbound, OutboundInfo, PacketSession, Underlay,
 };
 use concord_net::dial_found;
-use concord_platform::Platform;
 use concord_proxy::stack::{Congestion, IpStream, SessionTunnel, StackSession, TcpConn};
 use tokio::time::Instant;
 
@@ -25,7 +24,6 @@ use crate::tunnel::Tunnel;
 
 pub(crate) struct TailscaleOutbound {
     pub(crate) slot: TailnetSlot,
-    pub(crate) platform: Arc<dyn Platform>,
     pub(crate) info: OutboundInfo,
     pub(crate) dialer_proxy: Option<Arc<str>>,
 }
@@ -181,7 +179,7 @@ async fn admit_addr(
 ) -> io::Result<(ViewPermit, bool)> {
     let ip = unmap(ip);
     loop {
-        let view = slot.view();
+        let view = slot.view_for([ip]);
         if view.ready_stack_id.is_none() && view.judge_addr(ip) == AddrVerdict::NotMine {
             wait_for_ready_view(slot, &view, deadline).await?;
             continue;
@@ -251,7 +249,7 @@ async fn filter_ips_with_judge(
     claims: &mut DialClaims<'_>,
 ) -> io::Result<(Arc<PublishedView>, LookupIps)> {
     'view: loop {
-        let view = slot.view();
+        let view = slot.view_for(raw.v4.iter().chain(&raw.v6).copied());
         let mut ips = LookupIps::default();
         let mut denied = Denied::Outside;
         for &raw_ip in raw.v4.iter().chain(raw.v6.iter()) {
@@ -455,7 +453,7 @@ impl Outbound for TailscaleOutbound {
     }
 
     fn link_changed(&self) {
-        self.slot.link_changed(&*self.platform);
+        self.slot.link_changed();
     }
 }
 
@@ -568,7 +566,9 @@ impl SessionTunnel<UdpIp> for TailscaleUdp {
     }
 
     fn admit_udp(&self, target: UdpTarget) -> io::Result<UdpTarget> {
-        match judge(&self.slot.view(), target.addr.ip(), target.exit) {
+        let view = self.slot.view();
+        let ip = target.addr.ip();
+        match judge(&view, ip, target.exit) {
             Ok(Admit::Wait(_)) => Err(io::Error::new(
                 io::ErrorKind::NotConnected,
                 "tailscale claims are still settling",
@@ -576,6 +576,16 @@ impl SessionTunnel<UdpIp> for TailscaleUdp {
             Ok(admit) => {
                 let exit = matches!(admit, Admit::Exit);
                 Ok(UdpTarget { exit, ..target })
+            }
+            // Joining an overlapping network steers what is opened next, not a flow already here.
+            Err(Denied::Unrouted)
+                if view.ready_stack_id == Some(self.tunnel.stack_id())
+                    && view.snapshot.claims.overlapped(ip) =>
+            {
+                Ok(UdpTarget {
+                    exit: false,
+                    ..target
+                })
             }
             Err(denied) => Err(denied.error(&Address::Socket(target.addr))),
         }
@@ -593,7 +603,7 @@ mod tests {
     use concord_common::sync::lock;
     use concord_common::{
         DialEnv, HostResolver, Initiator, LookupIps, MeshName, OutboundInfo, OutboundKind,
-        PacketBuf, SockOpts, Tasks,
+        PacketBuf, Tasks,
     };
     use concord_proxy::stack::DirectRx;
     use hickory_proto::rr::RecordType;
@@ -608,7 +618,7 @@ mod tests {
     };
     use crate::tailnet::Tailnet;
     use crate::test_node::{Reply, TestNode, TestState};
-    use crate::testing::{digest, test_env, test_platform};
+    use crate::testing::{TestPlatform, digest, test_env, test_platform};
     use crate::tunnel::{Bridge, Start};
     use concord_common::PacketSessionExt as _;
 
@@ -671,8 +681,7 @@ mod tests {
         resolver: Option<DnsHandler>,
     ) -> Arc<Tunnel> {
         let start = Start {
-            name: Arc::from(TAILSCALE),
-            gen_env: GenerationEnv::new(test_env(), SockOpts::default()),
+            gen_env: GenerationEnv::new(test_env()),
             slot: slot.clone(),
             attempt: Attempt {
                 stop: stop.clone(),
@@ -700,12 +709,12 @@ mod tests {
         for udp in [false, true] {
             let tasks = Tasks::current(Default::default(), Default::default());
             let slot = TailnetSlot::new_for_unit(Tailnet::ephemeral());
-            let (attempt, node_tasks) = Attempt::new(1, &tasks);
+            let (attempt, node_tasks) = Attempt::new(&tasks);
             attempt.node.launch(|| TestNode::idle().ready()).unwrap();
             assert!(matches!(
                 slot.apply(SlotEvent::Start(StartRequest {
                     attempt: attempt.clone(),
-                    gen_env: GenerationEnv::new(test_env(), SockOpts::default()),
+                    gen_env: GenerationEnv::new(test_env()),
                     lease: StartLease::Current,
                 })),
                 ApplyResult::Started { generation: 1 }
@@ -731,7 +740,6 @@ mod tests {
             let outbound = TailscaleOutbound {
                 slot: slot.clone(),
                 dialer_proxy: None,
-                platform: test_platform(),
                 info: test_outbound_info(),
             };
             let dial = || async {
@@ -784,12 +792,12 @@ mod tests {
             for entry in ["connect", "associate", "resolve_udp", "answer"] {
                 let tasks = Tasks::current(Default::default(), Default::default());
                 let slot = TailnetSlot::new_for_unit(Tailnet::ephemeral());
-                let (attempt, _node_tasks) = Attempt::new(1, &tasks);
+                let (attempt, _node_tasks) = Attempt::new(&tasks);
                 attempt.node.launch(|| TestNode::idle().ready()).unwrap();
                 assert!(matches!(
                     slot.apply(SlotEvent::Start(StartRequest {
                         attempt: attempt.clone(),
-                        gen_env: GenerationEnv::new(test_env(), SockOpts::default()),
+                        gen_env: GenerationEnv::new(test_env()),
                         lease: StartLease::Current,
                     })),
                     ApplyResult::Started { generation: 1 }
@@ -814,7 +822,6 @@ mod tests {
                 let outbound = TailscaleOutbound {
                     slot: slot.clone(),
                     dialer_proxy: None,
-                    platform: test_platform(),
                     info: test_outbound_info(),
                 };
                 let dst = Address::new(host, 80);
@@ -890,11 +897,11 @@ mod tests {
     async fn forwarded_udp_waited_name_and_socket_keep_their_admission() {
         let tasks = Tasks::current(Default::default(), Default::default());
         let old = TailnetSlot::new_for_unit(Tailnet::ephemeral());
-        let (previous, _) = Attempt::new(1, &tasks);
+        let (previous, _) = Attempt::new(&tasks);
         let start = |attempt| {
             SlotEvent::Start(StartRequest {
                 attempt,
-                gen_env: GenerationEnv::new(test_env(), SockOpts::default()),
+                gen_env: GenerationEnv::new(test_env()),
                 lease: StartLease::Current,
             })
         };
@@ -909,7 +916,7 @@ mod tests {
             layers: vec![old.view().snapshot.clone()],
             names: vec!["corp.test".into()],
         })));
-        let (attempt, node_tasks) = Attempt::new(2, &tasks);
+        let (attempt, node_tasks) = Attempt::new(&tasks);
         let stop = CancellationToken::new();
         let ip = [10, 99, 0, 11];
         let tunnel = wire_tunnel(&slot, &attempt, &node_tasks, &stop, Some(answer_with(ip)));
@@ -922,7 +929,6 @@ mod tests {
         let outbound = TailscaleOutbound {
             slot: slot.clone(),
             dialer_proxy: None,
-            platform: test_platform(),
             info: test_outbound_info(),
         };
         let env = test_env();
@@ -1011,7 +1017,8 @@ mod tests {
             [first, retry].map(|r| r.err().map(|e| e.kind())),
             [Some(io::ErrorKind::AddrNotAvailable); 2]
         );
-        node.send(&mut PacketBuf::from_slice(b"port"), &hint.with_port(54))
+        let other_port = Address::new(&hint.host_string(), 54);
+        node.send(&mut PacketBuf::from_slice(b"port"), &other_port)
             .await
             .unwrap();
         node.send(
@@ -1031,7 +1038,7 @@ mod tests {
     async fn cached_udp_names_keep_their_admission_when_a_subnet_is_withdrawn() {
         let tasks = Tasks::current(Default::default(), Default::default());
         let slot = TailnetSlot::new_for_unit(Tailnet::ephemeral());
-        let (attempt, node_tasks) = Attempt::new(1, &tasks);
+        let (attempt, node_tasks) = Attempt::new(&tasks);
         let stop = CancellationToken::new();
         let ip = [10, 99, 0, 11];
         let tunnel = wire_tunnel(&slot, &attempt, &node_tasks, &stop, Some(answer_with(ip)));
@@ -1041,7 +1048,7 @@ mod tests {
         })));
         let _ = slot.apply(SlotEvent::Start(StartRequest {
             attempt: attempt.clone(),
-            gen_env: GenerationEnv::new(test_env(), SockOpts::default()),
+            gen_env: GenerationEnv::new(test_env()),
             lease: StartLease::Current,
         }));
         let _ = slot.apply(SlotEvent::Tunnel {
@@ -1052,7 +1059,6 @@ mod tests {
         let outbound = TailscaleOutbound {
             slot: slot.clone(),
             dialer_proxy: None,
-            platform: test_platform(),
             info: test_outbound_info(),
         };
         let env = test_env();
@@ -1098,13 +1104,16 @@ mod tests {
         const LAN: &str = r#""peers":[{"id":"r","addrs":["100.64.0.3"],"routes":["10.0.0.0/8","172.16.0.0/16"]}]"#;
         const NO_ROUTES: &str = r#""peers":[{"id":"r","addrs":["100.64.0.3"]}]"#;
         let tasks = Tasks::current(Default::default(), Default::default());
-        let slot = TailnetSlot::new_for_unit(Tailnet::ephemeral());
-        let (attempt, node_tasks) = Attempt::new(1, &tasks);
+        let platform = Arc::<TestPlatform>::default();
+        let links = [([10, 0, 0, 20].into(), 24)];
+        platform.join(&links);
+        let slot = TailnetSlot::new_on(&platform);
+        let (attempt, node_tasks) = Attempt::new(&tasks);
         let stop = CancellationToken::new();
         let tunnel = wire_tunnel_for_attempt(&slot, &attempt, &node_tasks, &stop);
         let _ = slot.apply(SlotEvent::Start(StartRequest {
             attempt: attempt.clone(),
-            gen_env: GenerationEnv::new(test_env(), SockOpts::default()),
+            gen_env: GenerationEnv::new(test_env()),
             lease: StartLease::Current,
         }));
         let publish = |state: &str, rest: &str| {
@@ -1112,7 +1121,7 @@ mod tests {
             let _ = slot.apply(SlotEvent::Digest {
                 generation: 1,
                 digest: digest(&json),
-                links: &[([10, 0, 0, 20].into(), 24)],
+                links: &links,
             });
         };
         let left = |ips: &[&str]| -> Vec<bool> {
@@ -1155,11 +1164,122 @@ mod tests {
         attempt.node.revoke();
     }
 
+    const LAN_SUBNET: &str = r#"{"state":"Running","self":{"addrs":["100.64.0.1"]},"peers":[{"id":"r","addrs":["100.64.0.3"],"routes":["192.168.1.0/24"]}],"dns":{"forward":["corp.test"]}}"#;
+
+    /// A running slot whose peer advertises the subnet of 192.168.1.7, which its names stand for.
+    fn slot_with_a_lan_subnet(
+        platform: &Arc<TestPlatform>,
+    ) -> (TailnetSlot, Attempt, CancellationToken) {
+        let tasks = Tasks::current(Default::default(), Default::default());
+        let slot = TailnetSlot::new_on(platform);
+        let (attempt, node_tasks) = Attempt::new(&tasks);
+        let stop = CancellationToken::new();
+        let handler = answer_with([192, 168, 1, 7]);
+        let tunnel = wire_tunnel(&slot, &attempt, &node_tasks, &stop, Some(handler));
+        let _ = slot.apply(SlotEvent::Start(StartRequest {
+            attempt: attempt.clone(),
+            gen_env: GenerationEnv::new(test_env()),
+            lease: StartLease::Current,
+        }));
+        let _ = slot.apply(SlotEvent::Tunnel {
+            generation: 1,
+            target_ver: 0,
+            update: TunnelUpdate::Ready(tunnel),
+        });
+        let _ = slot.apply(SlotEvent::Digest {
+            generation: 1,
+            digest: digest(LAN_SUBNET),
+            links: &[],
+        });
+        (slot, attempt, stop)
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_udp_flow_outlives_joining_an_overlapping_network_but_not_its_route() {
+        let platform = Arc::<TestPlatform>::default();
+        let (slot, attempt, stop) = slot_with_a_lan_subnet(&platform);
+        let outbound = TailscaleOutbound {
+            slot: slot.clone(),
+            dialer_proxy: None,
+            info: test_outbound_info(),
+        };
+        let env = test_env();
+        let cx = DialCx::new(&env, Initiator::Direct, None);
+        let addr = SocketAddr::from(([192, 168, 1, 7], 53));
+        let dst = Address::Socket(addr);
+        let flow = outbound.associate(&cx, &dst).await.unwrap();
+        let send = async || flow.send(&mut PacketBuf::from_slice(b"ping"), &dst).await;
+        send().await.unwrap();
+
+        let lan = [([192, 168, 1, 5].into(), 24)];
+        platform.join(&lan);
+        assert_eq!(slot.addr(addr.ip()), None);
+        send().await.unwrap();
+        let denied = outbound.associate(&cx, &dst).await.err().unwrap();
+        assert_eq!(denied.kind(), io::ErrorKind::AddrNotAvailable);
+
+        let publish = |json: &str| {
+            slot.apply(SlotEvent::Digest {
+                generation: 1,
+                digest: digest(json),
+                links: &lan,
+            })
+        };
+        publish(&LAN_SUBNET.replace("192.168.1.0/24", "10.99.0.0/24"));
+        let withdrawn = send().await.unwrap_err();
+        assert_eq!(withdrawn.kind(), io::ErrorKind::AddrNotAvailable);
+        publish(LAN_SUBNET);
+        send().await.unwrap();
+
+        slot.close(Close::Retired).run();
+        assert!(flow.admit_udp(addr.into()).is_err());
+        stop.cancel();
+        attempt.node.revoke();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_dial_and_a_placed_name_go_by_the_networks_the_device_is_on() {
+        let platform = Arc::<TestPlatform>::default();
+        let (slot, attempt, stop) = slot_with_a_lan_subnet(&platform);
+        let ip = IpAddr::from([192, 168, 1, 7]);
+        let deadline = Instant::now() + START_TIMEOUT;
+        let dst = Address::Socket(SocketAddr::new(ip, 80));
+        let raw = LookupIps {
+            v4: vec![ip],
+            ..LookupIps::default()
+        };
+        let lan: &[(IpAddr, u8)] = &[([192, 168, 1, 5].into(), 24)];
+        for (links, taken) in [(lan, false), (&[][..], true)] {
+            for ask in 0..4 {
+                platform.join(if taken { lan } else { &[] });
+                slot.link_changed();
+                platform.join(links);
+                let mut claims = DialClaims::Unclaimed;
+                let got = match ask {
+                    0 => admit_addr(&slot, ip, &dst, deadline, &mut claims)
+                        .await
+                        .is_ok(),
+                    1 => filter_ips_with_judge(&slot, &raw, &dst, deadline, &mut claims)
+                        .await
+                        .is_ok(),
+                    2 => !slot.outside(ip),
+                    _ => {
+                        let placed = slot.place("app.corp.test", deadline).await;
+                        !placed.unwrap().unwrap().outside
+                    }
+                };
+                assert_eq!(got, taken, "{ask}, {links:?}");
+            }
+        }
+        stop.cancel();
+        attempt.node.revoke();
+    }
+
     #[tokio::test(start_paused = true)]
     async fn the_first_name_verdict_survives_an_answer_published_before_poll() {
         let tasks = Tasks::current(Default::default(), Default::default());
         let slot = TailnetSlot::new_for_unit(Tailnet::ephemeral());
-        let (attempt, node_tasks) = Attempt::new(1, &tasks);
+        let (attempt, node_tasks) = Attempt::new(&tasks);
         let stop = CancellationToken::new();
         let handler = answer_with([203, 0, 113, 9]);
         let tunnel = wire_tunnel(&slot, &attempt, &node_tasks, &stop, Some(handler));
@@ -1170,7 +1290,7 @@ mod tests {
         })));
         let _ = slot.apply(SlotEvent::Start(StartRequest {
             attempt,
-            gen_env: GenerationEnv::new(test_env(), SockOpts::default()),
+            gen_env: GenerationEnv::new(test_env()),
             lease: StartLease::Current,
         }));
         let _ = slot.apply(SlotEvent::Tunnel {
@@ -1229,7 +1349,7 @@ mod tests {
         ] {
             let tasks = Tasks::current(Default::default(), Default::default());
             let slot = TailnetSlot::new_for_unit(Tailnet::ephemeral());
-            let (attempt, node_tasks) = Attempt::new(1, &tasks);
+            let (attempt, node_tasks) = Attempt::new(&tasks);
             let handler: DnsHandler = Arc::new(move |query, reply| {
                 let mut message = Message::from_vec(query).unwrap();
                 let asked = message.queries[0].clone();
@@ -1254,7 +1374,7 @@ mod tests {
             assert!(matches!(
                 slot.apply(SlotEvent::Start(StartRequest {
                     attempt: attempt.clone(),
-                    gen_env: GenerationEnv::new(test_env(), SockOpts::default()),
+                    gen_env: GenerationEnv::new(test_env()),
                     lease: StartLease::Current,
                 })),
                 ApplyResult::Started { generation: 1 }
@@ -1280,7 +1400,6 @@ mod tests {
             let outbound = TailscaleOutbound {
                 slot: slot.clone(),
                 dialer_proxy: None,
-                platform: test_platform(),
                 info: test_outbound_info(),
             };
             let dialled = outbound.resolve_udp(&cx, "app").await.unwrap();
@@ -1299,12 +1418,12 @@ mod tests {
 
         let tasks = Tasks::current(Default::default(), Default::default());
         let slot = TailnetSlot::new_for_unit(Tailnet::ephemeral());
-        let (attempt, node_tasks) = Attempt::new(1, &tasks);
+        let (attempt, node_tasks) = Attempt::new(&tasks);
         attempt.node.launch(|| TestNode::idle().ready()).unwrap();
         assert!(matches!(
             slot.apply(SlotEvent::Start(StartRequest {
                 attempt: attempt.clone(),
-                gen_env: GenerationEnv::new(test_env(), SockOpts::default()),
+                gen_env: GenerationEnv::new(test_env()),
                 lease: StartLease::Current,
             })),
             ApplyResult::Started { generation: 1 }
@@ -1340,7 +1459,6 @@ mod tests {
         let outbound = TailscaleOutbound {
             slot: slot.clone(),
             dialer_proxy: None,
-            platform: test_platform(),
             info: test_outbound_info(),
         };
         let dst = Address::new(host, 80);
@@ -1393,12 +1511,12 @@ mod tests {
     async fn a_profile_lookup_concord_rejected_is_not_a_peer_refusing() {
         let tasks = Tasks::current(Default::default(), Default::default());
         let slot = TailnetSlot::new_for_unit(Tailnet::ephemeral());
-        let (attempt, node_tasks) = Attempt::new(1, &tasks);
+        let (attempt, node_tasks) = Attempt::new(&tasks);
         attempt.node.launch(|| TestNode::idle().ready()).unwrap();
         assert!(matches!(
             slot.apply(SlotEvent::Start(StartRequest {
                 attempt: attempt.clone(),
-                gen_env: GenerationEnv::new(test_env(), SockOpts::default()),
+                gen_env: GenerationEnv::new(test_env()),
                 lease: StartLease::Current,
             })),
             ApplyResult::Started { generation: 1 }
@@ -1428,7 +1546,6 @@ mod tests {
         let outbound = TailscaleOutbound {
             slot: slot.clone(),
             dialer_proxy: None,
-            platform: test_platform(),
             info: test_outbound_info(),
         };
         let err = outbound
@@ -1450,12 +1567,12 @@ mod tests {
             DirReceipts::default(),
             tasks.clone(),
         );
-        let (attempt, node_tasks) = Attempt::new(1, &tasks);
+        let (attempt, node_tasks) = Attempt::new(&tasks);
         assert!(attempt.node.launch(|| TestNode::idle().ready()).is_some());
         assert!(matches!(
             slot.apply(SlotEvent::Start(StartRequest {
                 attempt: attempt.clone(),
-                gen_env: GenerationEnv::new(test_env(), SockOpts::default()),
+                gen_env: GenerationEnv::new(test_env()),
                 lease: StartLease::Current,
             })),
             ApplyResult::Started { .. }
@@ -1547,7 +1664,6 @@ mod tests {
         let outbound = TailscaleOutbound {
             slot: slot.clone(),
             dialer_proxy: None,
-            platform: test_platform(),
             info: test_outbound_info(),
         };
         let env = test_env();
@@ -1583,10 +1699,10 @@ mod tests {
             DirReceipts::default(),
             tasks.clone(),
         );
-        let (a_attempt, _) = Attempt::new(1, &tasks);
+        let (a_attempt, _) = Attempt::new(&tasks);
         let _ = slot_a.apply(SlotEvent::Start(StartRequest {
             attempt: a_attempt.clone(),
-            gen_env: GenerationEnv::new(test_env(), SockOpts::default()),
+            gen_env: GenerationEnv::new(test_env()),
             lease: StartLease::Current,
         }));
         let digest_a = r#"{"state":"Running","self":{"id":"a","addrs":["100.64.0.1"]},"peers":[{"id":"p","name":"gw","addrs":["100.64.0.2"],"routes":["10.99.0.0/24"]}]}"#;
@@ -1607,11 +1723,11 @@ mod tests {
             tasks.clone(),
         );
         let _ = slot_b.apply(SlotEvent::Adopt(frozen_a));
-        let (b_attempt, node_tasks) = Attempt::new(2, &tasks);
+        let (b_attempt, node_tasks) = Attempt::new(&tasks);
         assert!(b_attempt.node.launch(|| TestNode::idle().ready()).is_some());
         let _ = slot_b.apply(SlotEvent::Start(StartRequest {
             attempt: b_attempt.clone(),
-            gen_env: GenerationEnv::new(test_env(), SockOpts::default()),
+            gen_env: GenerationEnv::new(test_env()),
             lease: StartLease::Current,
         }));
         let stop_b = CancellationToken::new();
@@ -1631,7 +1747,6 @@ mod tests {
         let outbound = TailscaleOutbound {
             slot: slot_b.clone(),
             dialer_proxy: None,
-            platform: test_platform(),
             info: test_outbound_info(),
         };
         let mut env: DialEnv = test_env();
@@ -1780,8 +1895,7 @@ mod tests {
         stop: &CancellationToken,
     ) -> Arc<Bridge> {
         let start = Start {
-            name: Arc::from(TAILSCALE),
-            gen_env: GenerationEnv::new(test_env(), SockOpts::default()),
+            gen_env: GenerationEnv::new(test_env()),
             slot: slot.clone(),
             attempt: Attempt {
                 stop: stop.clone(),
@@ -1802,10 +1916,10 @@ mod tests {
             DirReceipts::default(),
             tasks.clone(),
         );
-        let (a_attempt, _) = Attempt::new(1, &tasks);
+        let (a_attempt, _) = Attempt::new(&tasks);
         let _ = slot_a.apply(SlotEvent::Start(StartRequest {
             attempt: a_attempt.clone(),
-            gen_env: GenerationEnv::new(test_env(), SockOpts::default()),
+            gen_env: GenerationEnv::new(test_env()),
             lease: StartLease::Current,
         }));
         let _ = slot_a.apply(SlotEvent::Digest {
@@ -1822,7 +1936,7 @@ mod tests {
             tasks.clone(),
         );
         let _ = slot.apply(SlotEvent::Adopt(frozen_a));
-        let (attempt, node_tasks) = Attempt::new(2, &tasks);
+        let (attempt, node_tasks) = Attempt::new(&tasks);
         let mock_state = Arc::new(TestState::default());
         let sent_dsts: Arc<Mutex<Vec<[u8; 4]>>> = Arc::new(Mutex::new(Vec::new()));
         *lock(&mock_state.on_send) = Some(Box::new({
@@ -1841,7 +1955,7 @@ mod tests {
         );
         let _ = slot.apply(SlotEvent::Start(StartRequest {
             attempt: attempt.clone(),
-            gen_env: GenerationEnv::new(test_env(), SockOpts::default()),
+            gen_env: GenerationEnv::new(test_env()),
             lease: StartLease::Current,
         }));
         let _ = slot.apply(SlotEvent::Digest {
@@ -1859,7 +1973,6 @@ mod tests {
         let outbound = TailscaleOutbound {
             slot: slot.clone(),
             dialer_proxy: None,
-            platform: test_platform(),
             info: test_outbound_info(),
         };
 
@@ -1915,11 +2028,11 @@ mod tests {
             tasks.clone(),
         );
         let _ = slot_g.apply(SlotEvent::Adopt(slot.retire()));
-        let (attempt_g, node_tasks_g) = Attempt::new(3, &tasks);
+        let (attempt_g, node_tasks_g) = Attempt::new(&tasks);
         assert!(attempt_g.node.launch(|| TestNode::idle().ready()).is_some());
         let _ = slot_g.apply(SlotEvent::Start(StartRequest {
             attempt: attempt_g.clone(),
-            gen_env: GenerationEnv::new(test_env(), SockOpts::default()),
+            gen_env: GenerationEnv::new(test_env()),
             lease: StartLease::Current,
         }));
         // Running digest claims `10.99.0.0/24`, Ready tunnel NOT yet confirmed until both arrive:
@@ -1943,11 +2056,11 @@ mod tests {
             tasks.clone(),
         );
         let _ = slot_refuse.apply(SlotEvent::Adopt(frozen_g));
-        let (attempt_r, node_tasks_r) = Attempt::new(4, &tasks);
+        let (attempt_r, node_tasks_r) = Attempt::new(&tasks);
         assert!(attempt_r.node.launch(|| TestNode::idle().ready()).is_some());
         let _ = slot_refuse.apply(SlotEvent::Start(StartRequest {
             attempt: attempt_r.clone(),
-            gen_env: GenerationEnv::new(test_env(), SockOpts::default()),
+            gen_env: GenerationEnv::new(test_env()),
             lease: StartLease::Current,
         }));
         let stop_r = CancellationToken::new();
@@ -1985,7 +2098,6 @@ mod tests {
         let outbound_r = TailscaleOutbound {
             slot: slot_refuse.clone(),
             dialer_proxy: None,
-            platform: test_platform(),
             info: test_outbound_info(),
         };
         let err =
@@ -2016,10 +2128,10 @@ mod tests {
             r#"{"state":"Running","self":{"id":"s","addrs":["100.64.0.1"]},"peers":[]}"#;
         let tasks = Tasks::current(Default::default(), Default::default());
         let slot = TailnetSlot::new_for_unit(Tailnet::ephemeral());
-        let (attempt, _node_tasks) = Attempt::new(1, &tasks);
+        let (attempt, _node_tasks) = Attempt::new(&tasks);
         let _ = slot.apply(SlotEvent::Start(StartRequest {
             attempt,
-            gen_env: GenerationEnv::new(test_env(), SockOpts::default()),
+            gen_env: GenerationEnv::new(test_env()),
             lease: StartLease::Current,
         }));
         for json in [ROUTED, UNROUTED] {
@@ -2050,11 +2162,11 @@ mod tests {
     async fn the_service_addresses_are_refused_rather_than_sent_to_the_exit_node() {
         let tasks = Tasks::current(Default::default(), Default::default());
         let slot = TailnetSlot::new_for_unit(Tailnet::ephemeral());
-        let (attempt, node_tasks) = Attempt::new(1, &tasks);
+        let (attempt, node_tasks) = Attempt::new(&tasks);
         assert!(attempt.node.launch(stub_node).is_some());
         let _ = slot.apply(SlotEvent::Start(StartRequest {
             attempt: attempt.clone(),
-            gen_env: GenerationEnv::new(test_env(), SockOpts::default()),
+            gen_env: GenerationEnv::new(test_env()),
             lease: StartLease::Current,
         }));
         let _ = slot.apply(SlotEvent::Digest {
@@ -2074,7 +2186,6 @@ mod tests {
         let outbound = TailscaleOutbound {
             slot,
             dialer_proxy: None,
-            platform: test_platform(),
             info: test_outbound_info(),
         };
         let wait = Duration::from_secs(2);
@@ -2103,7 +2214,7 @@ mod tests {
     async fn the_addresses_of_an_ended_node_are_refused_until_its_slot_is_closed() {
         let tasks = Tasks::current(Default::default(), Default::default());
         let slot = TailnetSlot::new_for_unit(Tailnet::ephemeral());
-        let (mut attempt, node_tasks) = Attempt::new(1, &tasks);
+        let (mut attempt, node_tasks) = Attempt::new(&tasks);
         start_generation(&slot, &mut attempt, 1);
         publish_generation(&slot, &attempt, &node_tasks, ROUTED);
         let claims = slot.scoped_claims();
@@ -2111,7 +2222,6 @@ mod tests {
         let before = slot.view();
 
         let ended = slot.apply(SlotEvent::Fail {
-            attempt_id: 1,
             generation: 1,
             reason: ExitReason::NodeFailed("node ended".into()),
         });
@@ -2123,7 +2233,6 @@ mod tests {
         let outbound = TailscaleOutbound {
             slot: slot.clone(),
             dialer_proxy: None,
-            platform: test_platform(),
             info: test_outbound_info(),
         };
         let wait = Duration::from_secs(2);
@@ -2159,7 +2268,7 @@ mod tests {
     fn start_generation(slot: &TailnetSlot, attempt: &mut Attempt, generation: u64) {
         let result = slot.apply(SlotEvent::Start(StartRequest {
             attempt: attempt.clone(),
-            gen_env: GenerationEnv::new(test_env(), SockOpts::default()),
+            gen_env: GenerationEnv::new(test_env()),
             lease: StartLease::Current,
         }));
         assert!(matches!(result, ApplyResult::Started { generation: g } if g == generation));
@@ -2200,10 +2309,10 @@ mod tests {
     async fn domain_udp_restart_before_delivery_refuses_the_revoked_generation() {
         let tasks = Tasks::current(Default::default(), Default::default());
         let slot = TailnetSlot::new_for_unit(Tailnet::ephemeral());
-        let (mut attempt, node_tasks) = Attempt::new(1, &tasks);
+        let (mut attempt, node_tasks) = Attempt::new(&tasks);
         start_generation(&slot, &mut attempt, 1);
         let _old = publish_generation(&slot, &attempt, &node_tasks, ROUTED);
-        let (mut next, _next_tasks) = Attempt::new(2, &tasks);
+        let (mut next, _next_tasks) = Attempt::new(&tasks);
         slot.probes().once(Point::BeforeHandOut, {
             let slot = slot.clone();
             move || {
@@ -2225,7 +2334,6 @@ mod tests {
         let outbound = TailscaleOutbound {
             slot: slot.clone(),
             dialer_proxy: None,
-            platform: test_platform(),
             info: test_outbound_info(),
         };
         let hint = Address::Domain("svc.public.test".into(), 5353);
@@ -2277,7 +2385,7 @@ mod tests {
             receipts.clone(),
             tasks.clone(),
         );
-        let (mut attempt, node_tasks) = Attempt::new(1, &tasks);
+        let (mut attempt, node_tasks) = Attempt::new(&tasks);
         start_generation(&slot, &mut attempt, 1);
         let old = publish_generation(&slot, &attempt, &node_tasks, ROUTED);
         let resolver = Arc::new(ClearOnLookup(slot.clone(), AtomicUsize::new(0)));
@@ -2287,7 +2395,6 @@ mod tests {
         let outbound = TailscaleOutbound {
             slot: slot.clone(),
             dialer_proxy: None,
-            platform: test_platform(),
             info: test_outbound_info(),
         };
         let hint = Address::Domain("svc.public.test".into(), 5353);
@@ -2301,7 +2408,7 @@ mod tests {
         stop_generation(&slot);
         drop(old);
         attempt.node.close();
-        let (mut next, next_tasks) = Attempt::new(2, &tasks);
+        let (mut next, next_tasks) = Attempt::new(&tasks);
         start_generation(&slot, &mut next, 2);
         assert_eq!(receipts.admit(&dir, &next.stop).await, AdmitResult::Ready);
         assert!(attempt.receipt.is_empty());
@@ -2326,11 +2433,11 @@ mod tests {
             DirReceipts::default(),
             tasks.clone(),
         );
-        let (attempt, node_tasks) = Attempt::new(1, &tasks);
+        let (attempt, node_tasks) = Attempt::new(&tasks);
         assert!(attempt.node.launch(stub_node).is_some());
         let _ = slot.apply(SlotEvent::Start(StartRequest {
             attempt: attempt.clone(),
-            gen_env: GenerationEnv::new(test_env(), SockOpts::default()),
+            gen_env: GenerationEnv::new(test_env()),
             lease: StartLease::Current,
         }));
         let stop = CancellationToken::new();
@@ -2359,7 +2466,6 @@ mod tests {
         let outbound = TailscaleOutbound {
             slot: slot.clone(),
             dialer_proxy: None,
-            platform: test_platform(),
             info: test_outbound_info(),
         };
         let hint = Address::Socket(SocketAddr::new(IpAddr::from([10, 99, 0, 11]), 5353));
@@ -2384,11 +2490,11 @@ mod tests {
             DirReceipts::default(),
             tasks.clone(),
         );
-        let (attempt, node_tasks) = Attempt::new(1, &tasks);
+        let (attempt, node_tasks) = Attempt::new(&tasks);
         assert!(attempt.node.launch(stub_node).is_some());
         let _ = slot.apply(SlotEvent::Start(StartRequest {
             attempt: attempt.clone(),
-            gen_env: GenerationEnv::new(test_env(), SockOpts::default()),
+            gen_env: GenerationEnv::new(test_env()),
             lease: StartLease::Current,
         }));
         let _ = slot.apply(SlotEvent::Digest {
@@ -2432,7 +2538,6 @@ mod tests {
         let outbound = TailscaleOutbound {
             slot: slot.clone(),
             dialer_proxy: None,
-            platform: test_platform(),
             info: test_outbound_info(),
         };
         let hint = Address::Socket(SocketAddr::new(IpAddr::from([10, 99, 0, 11]), 5353));
@@ -2474,7 +2579,7 @@ mod tests {
             DirReceipts::default(),
             tasks.clone(),
         );
-        let (attempt, node_tasks) = Attempt::new(1, &tasks);
+        let (attempt, node_tasks) = Attempt::new(&tasks);
         let frames = Arc::new(Mutex::new(std::collections::VecDeque::new()));
         let wake = Arc::new(Notify::new());
         let syns = Arc::new(AtomicUsize::new(0));
@@ -2499,7 +2604,7 @@ mod tests {
         );
         let _ = slot.apply(SlotEvent::Start(StartRequest {
             attempt: attempt.clone(),
-            gen_env: GenerationEnv::new(test_env(), SockOpts::default()),
+            gen_env: GenerationEnv::new(test_env()),
             lease: StartLease::Current,
         }));
         let _ = slot.apply(SlotEvent::Digest {
@@ -2542,7 +2647,6 @@ mod tests {
         let outbound = TailscaleOutbound {
             slot: slot.clone(),
             dialer_proxy: None,
-            platform: test_platform(),
             info: test_outbound_info(),
         };
         let dst = Address::Socket(SocketAddr::new(IpAddr::from([100, 64, 0, 9]), 80));
@@ -2596,10 +2700,10 @@ mod tests {
             DirReceipts::default(),
             tasks.clone(),
         );
-        let (old_attempt, _) = Attempt::new(1, &tasks);
+        let (old_attempt, _) = Attempt::new(&tasks);
         let _ = old.apply(SlotEvent::Start(StartRequest {
             attempt: old_attempt.clone(),
-            gen_env: GenerationEnv::new(test_env(), SockOpts::default()),
+            gen_env: GenerationEnv::new(test_env()),
             lease: StartLease::Current,
         }));
         let _ = old.apply(SlotEvent::Digest {
@@ -2616,11 +2720,11 @@ mod tests {
             tasks.clone(),
         );
         let _ = slot.apply(SlotEvent::Adopt(frozen));
-        let (attempt, node_tasks) = Attempt::new(2, &tasks);
+        let (attempt, node_tasks) = Attempt::new(&tasks);
         assert!(attempt.node.launch(stub_node).is_some());
         let _ = slot.apply(SlotEvent::Start(StartRequest {
             attempt: attempt.clone(),
-            gen_env: GenerationEnv::new(test_env(), SockOpts::default()),
+            gen_env: GenerationEnv::new(test_env()),
             lease: StartLease::Current,
         }));
         let target = IpAddr::from([10, 99, 0, 11]);
@@ -2634,7 +2738,6 @@ mod tests {
         let outbound = TailscaleOutbound {
             slot: slot.clone(),
             dialer_proxy: None,
-            platform: test_platform(),
             info: test_outbound_info(),
         };
         let hint = Address::Socket(SocketAddr::new(target, 5353));
@@ -2679,7 +2782,7 @@ mod tests {
             DirReceipts::default(),
             tasks.clone(),
         );
-        let (attempt, node_tasks) = Attempt::new(1, &tasks);
+        let (attempt, node_tasks) = Attempt::new(&tasks);
 
         let frames_v1 = Arc::new(Mutex::new(std::collections::VecDeque::new()));
         let wake_v1 = Arc::new(Notify::new());
@@ -2720,7 +2823,7 @@ mod tests {
         );
         let _ = slot.apply(SlotEvent::Start(StartRequest {
             attempt: attempt.clone(),
-            gen_env: GenerationEnv::new(test_env(), SockOpts::default()),
+            gen_env: GenerationEnv::new(test_env()),
             lease: StartLease::Current,
         }));
         // Peer `100.64.0.9` + exit_node configured -> multi-IP batch has [Mesh, ExitNode].
@@ -2795,7 +2898,6 @@ mod tests {
         let outbound = TailscaleOutbound {
             slot: slot.clone(),
             dialer_proxy: None,
-            platform: test_platform(),
             info: test_outbound_info(),
         };
         let mut env_drop = test_env();
@@ -2894,7 +2996,7 @@ mod tests {
 
         let tasks = Tasks::current(Default::default(), Default::default());
         let slot = TailnetSlot::new_for_unit(Tailnet::ephemeral());
-        let (attempt, node_tasks) = Attempt::new(1, &tasks);
+        let (attempt, node_tasks) = Attempt::new(&tasks);
         let stop1 = CancellationToken::new();
         let bridge = outbound_test_bridge(&slot, &attempt, &stop1);
         let state = Arc::new(TestState::default());
@@ -2941,7 +3043,7 @@ mod tests {
         assert!(matches!(
             slot.apply(SlotEvent::Start(StartRequest {
                 attempt: attempt.clone(),
-                gen_env: GenerationEnv::new(test_env(), SockOpts::default()),
+                gen_env: GenerationEnv::new(test_env()),
                 lease: StartLease::Current,
             })),
             ApplyResult::Started { generation: 1 }
@@ -2995,7 +3097,6 @@ mod tests {
         let outbound = TailscaleOutbound {
             slot: slot.clone(),
             dialer_proxy: None,
-            platform: test_platform(),
             info: test_outbound_info(),
         };
         let dst = Address::Domain(host.into(), 80);
@@ -3045,7 +3146,7 @@ mod tests {
         );
         let sent_v1: Arc<std::sync::Mutex<Vec<[u8; 4]>>> = Arc::default();
         let sent_v2: Arc<std::sync::Mutex<Vec<[u8; 4]>>> = Arc::default();
-        let (attempt, node_tasks) = Attempt::new(1, &tasks);
+        let (attempt, node_tasks) = Attempt::new(&tasks);
         let state_v1 = Arc::new(TestState::default());
         {
             let sent = sent_v1.clone();
@@ -3063,7 +3164,7 @@ mod tests {
         );
         let _ = slot.apply(SlotEvent::Start(StartRequest {
             attempt: attempt.clone(),
-            gen_env: GenerationEnv::new(test_env(), SockOpts::default()),
+            gen_env: GenerationEnv::new(test_env()),
             lease: StartLease::Current,
         }));
         let stop1 = CancellationToken::new();
@@ -3080,8 +3181,7 @@ mod tests {
         }
         let node_v2 = crate::attempt::NodeSlot::new_for_test(TestNode::new(state_v2).ready().0);
         let (bridge2, ..) = Bridge::new(Start {
-            name: Arc::from("ts"),
-            gen_env: GenerationEnv::new(test_env(), SockOpts::default()),
+            gen_env: GenerationEnv::new(test_env()),
             slot: slot.clone(),
             attempt: Attempt {
                 node: node_v2.clone(),
@@ -3145,7 +3245,6 @@ mod tests {
         let outbound = TailscaleOutbound {
             slot: slot.clone(),
             dialer_proxy: None,
-            platform: test_platform(),
             info: test_outbound_info(),
         };
         let hint = Address::Domain("svc.example".into(), 5353);
@@ -3197,7 +3296,7 @@ mod tests {
             DirReceipts::default(),
             tasks.clone(),
         );
-        let (attempt, node_tasks) = Attempt::new(1, &tasks);
+        let (attempt, node_tasks) = Attempt::new(&tasks);
         let frames_v1: Arc<std::sync::Mutex<std::collections::VecDeque<Vec<u8>>>> = Arc::default();
         let wake_v1 = Arc::new(Notify::new());
         let syns = Arc::new(std::sync::atomic::AtomicUsize::new(0));
@@ -3222,7 +3321,7 @@ mod tests {
         );
         let _ = slot.apply(SlotEvent::Start(StartRequest {
             attempt: attempt.clone(),
-            gen_env: GenerationEnv::new(test_env(), SockOpts::default()),
+            gen_env: GenerationEnv::new(test_env()),
             lease: StartLease::Current,
         }));
         let stop = CancellationToken::new();
@@ -3274,7 +3373,6 @@ mod tests {
         let outbound = TailscaleOutbound {
             slot: slot.clone(),
             dialer_proxy: None,
-            platform: test_platform(),
             info: test_outbound_info(),
         };
         let stream = outbound
@@ -3304,7 +3402,7 @@ mod tests {
             DirReceipts::default(),
             tasks.clone(),
         );
-        let (attempt, node_tasks) = Attempt::new(1, &tasks);
+        let (attempt, node_tasks) = Attempt::new(&tasks);
         let sent_v1: Arc<std::sync::Mutex<Vec<[u8; 4]>>> = Arc::default();
         let sent_v2: Arc<std::sync::Mutex<Vec<[u8; 4]>>> = Arc::default();
         let state_v1 = Arc::new(TestState::default());
@@ -3334,7 +3432,7 @@ mod tests {
         let node_v2 = crate::attempt::NodeSlot::new_for_test(TestNode::new(state_v2).ready().0);
         let _ = slot.apply(SlotEvent::Start(StartRequest {
             attempt: attempt.clone(),
-            gen_env: GenerationEnv::new(test_env(), SockOpts::default()),
+            gen_env: GenerationEnv::new(test_env()),
             lease: StartLease::Current,
         }));
         let stop1 = CancellationToken::new();
@@ -3347,8 +3445,7 @@ mod tests {
             Box::new(IdleRx(Arc::new(Notify::new()))),
         );
         let (bridge2, ..) = crate::tunnel::Bridge::new(crate::tunnel::Start {
-            name: "ts-v2".into(),
-            gen_env: GenerationEnv::new(test_env(), SockOpts::default()),
+            gen_env: GenerationEnv::new(test_env()),
             slot: slot.clone(),
             attempt: Attempt {
                 node: node_v2.clone(),
@@ -3429,7 +3526,6 @@ mod tests {
         let outbound = TailscaleOutbound {
             slot: slot.clone(),
             dialer_proxy: None,
-            platform: test_platform(),
             info: test_outbound_info(),
         };
         let hint = Address::Domain("svc.example".into(), 5353);
@@ -3492,7 +3588,7 @@ mod tests {
             DirReceipts::default(),
             tasks.clone(),
         );
-        let (attempt, node_tasks) = Attempt::new(1, &tasks);
+        let (attempt, node_tasks) = Attempt::new(&tasks);
         let frames_v1: Arc<std::sync::Mutex<std::collections::VecDeque<Vec<u8>>>> = Arc::default();
         let wake_v1 = Arc::new(Notify::new());
         let syns = Arc::new(std::sync::atomic::AtomicUsize::new(0));
@@ -3517,7 +3613,7 @@ mod tests {
         );
         let _ = slot.apply(SlotEvent::Start(StartRequest {
             attempt: attempt.clone(),
-            gen_env: GenerationEnv::new(test_env(), SockOpts::default()),
+            gen_env: GenerationEnv::new(test_env()),
             lease: StartLease::Current,
         }));
         let stop = CancellationToken::new();
@@ -3556,7 +3652,6 @@ mod tests {
         let outbound = TailscaleOutbound {
             slot: slot.clone(),
             dialer_proxy: None,
-            platform: test_platform(),
             info: test_outbound_info(),
         };
         let stream = outbound

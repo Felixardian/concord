@@ -398,6 +398,14 @@ mod tests {
         fn fd_pressure(&self) -> bool {
             self.pressure.load(std::sync::atomic::Ordering::SeqCst)
         }
+
+        fn is_local_ip(&self, ip: IpAddr) -> bool {
+            self.native.is_local_ip(ip)
+        }
+
+        fn local_prefixes(&self) -> Vec<(IpAddr, u8)> {
+            self.native.local_prefixes()
+        }
     }
 
     async fn test_runtime(

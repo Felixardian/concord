@@ -170,8 +170,7 @@ impl UpstreamDialer for Dialing {
             target
         };
         let (held, own) = self.own(via, target, Some(lookup))?;
-        let dialed = inner::dial_inner(&held.inner, &held.runtime, own).await;
-        dialed.map(|(stream, _)| stream)
+        inner::dial_inner(&held.inner, &held.runtime, own).await
     }
 
     async fn exchange_node(&self, node: &str, query: &[u8]) -> io::Result<Vec<u8>> {

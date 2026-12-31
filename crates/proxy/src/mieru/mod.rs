@@ -355,20 +355,12 @@ fn construct(def: &ProxyDef, opts: &MieruOpts, ctx: &BuildCtx) -> Result<Mieru, 
         other => return Err(invalid(&format!("invalid handshake mode: {other}"))),
     };
     let pattern = Pattern::parse(&opts.traffic_pattern).map_err(|err| {
-        BuildError::invalid(format!(
-            "mieru: failed to decode traffic pattern {:?}: {err}",
-            opts.traffic_pattern
-        ))
+        BuildError::invalid(format!("mieru: failed to decode traffic-pattern: {err}"))
     })?;
     let addr_port = ports.0;
     let egress = Egress::new(&def.name, &def.common);
     Ok(Mieru {
-        info: egress.info(
-            def.kind.outbound_kind(),
-            &opts.server,
-            addr_port,
-            def.common.udp,
-        ),
+        info: egress.info(def, &opts.server, addr_port),
         egress,
         server: opts.server.clone(),
         ports,

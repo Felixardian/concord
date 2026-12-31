@@ -39,11 +39,10 @@ pub use http_obfs::HttpOptions;
 pub use http1::HeadReader;
 pub use outgoing::Outgoing;
 pub use shadowtls::{
-    Accepted as ShadowTlsAccepted, DEFAULT_ALPN, Dial as ShadowTlsDial, HandshakeTarget,
-    ShadowTlsClient, ShadowTlsOptions, ShadowTlsServer, ShadowTlsServerOptions, ShadowTlsUser,
-    ShadowTlsVersion, WS_ALPN, WildcardSni,
+    Accepted as ShadowTlsAccepted, Dial as ShadowTlsDial, HandshakeTarget, ShadowTlsClient,
+    ShadowTlsOptions, ShadowTlsServer, ShadowTlsServerOptions, ShadowTlsUser, WS_ALPN, WildcardSni,
 };
-pub use simple_obfs::{ObfsMode, ObfsOptions};
+pub use simple_obfs::ObfsOptions;
 pub use simple_obfs_server::wrap_simple_obfs_server;
 pub use singmux::{
     BRUTAL_EXCHANGE_DOMAIN, MAX_INCOMING_STREAMS, MuxDialFn, MuxProtocol, MuxStreamKind,

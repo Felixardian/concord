@@ -7,7 +7,7 @@ mod types;
 mod warn;
 
 pub use easytier::{EasyTierOpts, EasyTierPeer};
-pub use kind::ProxyKind;
+pub use kind::{ProxyKind, wire_type};
 pub use openvpn::{OPENVPN_AUTHS, OPENVPN_CIPHERS, OpenVpnOpts, normalize_openvpn_cipher};
 pub(crate) use parse::hysteria2_realm;
 pub use parse::{
@@ -15,5 +15,5 @@ pub use parse::{
     decode_ech_config, parse_proxy, proxy_type_names,
 };
 pub use types::*;
-pub(crate) use warn::proxy_notes;
 pub use warn::{DnsTransport, deprecated_fingerprint, wireguard_dns};
+pub(crate) use warn::{miswritten, proxy_notes};

@@ -79,19 +79,6 @@ pub(crate) async fn resolve(
     Ok(reply)
 }
 
-/// Has `servers` answer in place of the plan, as the device's own programs are answered.
-pub(crate) async fn relay(
-    servers: Vec<SocketAddr>,
-    env: &dyn Env,
-    query: &[u8],
-    in_tailnet: InTailnet<'_>,
-) -> Result<Vec<u8>, DnsError> {
-    let question = Question::read(query).ok_or(DnsError::Query)?;
-    let servers = servers.into_iter().map(Resolver::Plain);
-    let servers: Vec<Upstream> = servers.map(Upstream::from).collect();
-    forward::forward(env, None, in_tailnet, &question, &servers, query).await
-}
-
 pub(crate) struct Question {
     metadata: Metadata,
     query: Query,
@@ -120,6 +107,20 @@ impl Question {
 
     pub(crate) fn kind(&self) -> RecordType {
         self.query.query_type
+    }
+
+    /// Has `servers` answer `query`, which this was read from, in place of the plan, as the
+    /// device's own programs are answered.
+    pub(crate) async fn relay(
+        &self,
+        servers: Vec<SocketAddr>,
+        env: &dyn Env,
+        query: &[u8],
+        in_tailnet: InTailnet<'_>,
+    ) -> Result<Vec<u8>, DnsError> {
+        let servers = servers.into_iter().map(Resolver::Plain);
+        let servers: Vec<Upstream> = servers.map(Upstream::from).collect();
+        forward::forward(env, None, in_tailnet, self, &servers, query).await
     }
 
     /// An answer of this node's own; `zone` adds the SOA that bounds how long a miss is cached.

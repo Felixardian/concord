@@ -23,8 +23,6 @@ pub(crate) struct UrlIndex {
     regex_set: Option<RegexSet>,
     regex_set_owners: Vec<usize>,
     always_fancy: Vec<usize>,
-    #[cfg(test)]
-    no_literal: Vec<usize>,
 }
 
 impl UrlIndex {
@@ -33,14 +31,10 @@ impl UrlIndex {
         let mut set_sources = Vec::new();
         let mut regex_set_owners = Vec::new();
         let mut always_fancy = Vec::new();
-        #[cfg(test)]
-        let mut no_literal = Vec::new();
 
         for (index, pattern) in patterns.into_iter().enumerate() {
             let Some(pattern) = pattern else {
                 always_fancy.push(index);
-                #[cfg(test)]
-                no_literal.push(index);
                 continue;
             };
             let source = regex_source(pattern.source());
@@ -50,17 +44,13 @@ impl UrlIndex {
                         literals.add(literal, index, anchored);
                     }
                 }
-                None => {
-                    #[cfg(test)]
-                    no_literal.push(index);
-                    match delegatable_regex(&source) {
-                        Some(cooked) => {
-                            set_sources.push(cooked);
-                            regex_set_owners.push(index);
-                        }
-                        None => always_fancy.push(index),
+                None => match delegatable_regex(&source) {
+                    Some(cooked) => {
+                        set_sources.push(cooked);
+                        regex_set_owners.push(index);
                     }
-                }
+                    None => always_fancy.push(index),
+                },
             }
         }
 
@@ -82,21 +72,11 @@ impl UrlIndex {
             regex_set: built_set,
             regex_set_owners,
             always_fancy,
-            #[cfg(test)]
-            no_literal,
         }
     }
 
     pub(crate) fn is_empty(&self) -> bool {
         self.literals.is_empty() && self.regex_set.is_none() && self.always_fancy.is_empty()
-    }
-
-    /// In list order.
-    #[cfg(test)]
-    pub(crate) fn candidates(&self, url: &str) -> Vec<usize> {
-        let mut found = Vec::new();
-        self.collect_candidates(url, &mut found);
-        found
     }
 
     /// Appends candidate indices in ascending list order.
@@ -120,32 +100,6 @@ impl UrlIndex {
             out.sort_unstable();
             out.dedup();
         }
-    }
-
-    #[cfg(test)]
-    pub(crate) fn always(&self) -> &[usize] {
-        &self.no_literal
-    }
-
-    #[cfg(test)]
-    pub(crate) fn always_fancy(&self) -> &[usize] {
-        &self.always_fancy
-    }
-
-    /// The rules looked up by literals.
-    #[cfg(test)]
-    pub(crate) fn literal_owners(&self) -> Vec<usize> {
-        self.literals.rules()
-    }
-
-    #[cfg(test)]
-    pub(crate) fn regex_set_owners(&self) -> &[usize] {
-        &self.regex_set_owners
-    }
-
-    #[cfg(test)]
-    pub(crate) fn heap_bytes(&self) -> usize {
-        self.literals.heap_bytes() + self.regex_set_owners.capacity() * std::mem::size_of::<usize>()
     }
 }
 
@@ -379,8 +333,6 @@ struct CompiledIndexes {
     rule_scripts: HashMap<Box<str>, usize>,
     dns_scripts: HashMap<Box<str>, usize>,
     event_scripts: HashMap<Box<str>, Vec<usize>>,
-    #[cfg(test)]
-    per_kind: [UrlIndex; 6],
 }
 
 #[derive(Debug, Default)]
@@ -471,23 +423,6 @@ impl Rules {
         let req_index = UrlIndex::new(req_patterns);
         let resp_index = UrlIndex::new(resp_patterns);
 
-        #[cfg(test)]
-        let per_kind = [
-            UrlIndex::new(self.url_rewrites.iter().map(|rule| Some(&rule.pattern))),
-            UrlIndex::new(self.header_rewrites.iter().map(|rule| Some(&rule.pattern))),
-            UrlIndex::new(self.body_rewrites.iter().map(|rule| Some(&rule.pattern))),
-            UrlIndex::new(self.map_locals.iter().map(|rule| Some(&rule.pattern))),
-            UrlIndex::new(self.request_mocks.iter().map(|rule| Some(&rule.pattern))),
-            UrlIndex::new(
-                self.scripts
-                    .iter()
-                    .filter(|s| {
-                        matches!(s.kind, ScriptKind::HttpRequest | ScriptKind::HttpResponse)
-                    })
-                    .map(|s| s.pattern()),
-            ),
-        ];
-
         CompiledIndexes {
             req_index,
             req_refs,
@@ -496,64 +431,7 @@ impl Rules {
             rule_scripts,
             dns_scripts,
             event_scripts,
-            #[cfg(test)]
-            per_kind,
         }
-    }
-
-    #[cfg(test)]
-    pub(crate) fn index_of_url_rewrites(&self) -> &UrlIndex {
-        &self.compiled().per_kind[0]
-    }
-
-    #[cfg(test)]
-    fn lists(&self) -> [(&'static str, usize, &UrlIndex); 6] {
-        let compiled = self.compiled();
-        let http_scripts = self
-            .scripts
-            .iter()
-            .filter(|s| matches!(s.kind, ScriptKind::HttpRequest | ScriptKind::HttpResponse))
-            .count();
-        [
-            (
-                "url-rewrite",
-                self.url_rewrites.len(),
-                &compiled.per_kind[0],
-            ),
-            (
-                "header-rewrite",
-                self.header_rewrites.len(),
-                &compiled.per_kind[1],
-            ),
-            (
-                "body-rewrite",
-                self.body_rewrites.len(),
-                &compiled.per_kind[2],
-            ),
-            ("map-local", self.map_locals.len(), &compiled.per_kind[3]),
-            (
-                "request-mock",
-                self.request_mocks.len(),
-                &compiled.per_kind[4],
-            ),
-            ("script", http_scripts, &compiled.per_kind[5]),
-        ]
-    }
-
-    #[cfg(test)]
-    pub(crate) fn index_report(&self) -> Vec<(&'static str, usize, usize, usize)> {
-        self.lists()
-            .into_iter()
-            .map(|(name, total, index)| (name, total, index.always().len(), index.heap_bytes()))
-            .collect()
-    }
-
-    #[cfg(test)]
-    pub(crate) fn candidate_counts(&self, url: &str) -> Vec<(&'static str, usize)> {
-        self.lists()
-            .into_iter()
-            .map(|(name, _, index)| (name, index.candidates(url).len()))
-            .collect()
     }
 
     /// Builds every list's index now, so that the first request does not.
@@ -648,16 +526,5 @@ impl Rules {
             .event_scripts
             .get(event)
             .map_or(&[], Vec::as_slice)
-    }
-
-    #[cfg(test)]
-    pub(crate) fn url_rewrite_candidates(
-        &self,
-        url: &str,
-    ) -> impl Iterator<Item = &super::UrlRewrite> {
-        self.scan_request(url)
-            .url_rewrites
-            .into_iter()
-            .filter_map(|idx| self.url_rewrites.get(idx as usize))
     }
 }

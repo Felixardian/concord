@@ -7,7 +7,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
-use concord_common::mesh::{MeshLogin, MeshPing};
+use concord_common::mesh::{MeshLogin, MeshLoginBy, MeshPing};
 use concord_common::{BoxStream, IpVersion, PacketSession};
 use concord_platform::HomeDir;
 use concord_tls::TrustStore;
@@ -333,7 +333,7 @@ pub(crate) enum Resolver {
 pub(crate) type Reply<T> = oneshot::Sender<Result<T, NodeError>>;
 
 pub(crate) enum ControlCommand {
-    Login(Reply<()>),
+    Login(MeshLoginBy, Reply<()>),
     Logout(Reply<()>),
 }
 

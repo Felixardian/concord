@@ -15,7 +15,7 @@ use ts_tunnel::{Endpoint, PeerConfig, PeerId};
 
 use super::Data;
 use super::control::{self, Control};
-use super::filter::{Filter, PeerApiPorts, Verdict};
+use super::filter::{Filter, Verdict};
 use super::masquerade::Masquerade;
 use super::packet::Parsed;
 use super::queue::{Outgoing, Queues, contents};
@@ -94,7 +94,6 @@ struct Wire {
     routes: Routes,
     filter: Filter,
     masquerade: Masquerade,
-    peer_api: PeerApiPorts,
     /// As Go counts them, from when the peer came or last changed its key.
     traffic: HashMap<PeerId, Bytes>,
     /// Between a decrypted batch and the queue; kept for its allocation.
@@ -112,7 +111,6 @@ impl Wire {
             routes: Routes::default(),
             filter: Filter::new(),
             masquerade: Masquerade::default(),
-            peer_api: PeerApiPorts::default(),
             traffic: HashMap::new(),
             passed: Vec::new(),
         }
@@ -177,17 +175,7 @@ impl Wire {
         self.traffic.retain(|id, _| self.peers.contains_key(id));
         self.routes = Routes::new(map.peers.iter().map(|peer| &**peer), map.exit);
         self.masquerade = Masquerade::new(&map.own);
-        let serves = |v4: bool| {
-            let mut addrs = map.own.addrs.iter();
-            addrs
-                .any(|addr| addr.is_ipv4() == v4)
-                .then_some(PEERAPI_PORT)
-        };
-        self.peer_api = PeerApiPorts {
-            v4: serves(true),
-            v6: serves(false),
-        };
-        self.filter.install(&map.own, &map.rules, self.peer_api);
+        self.filter.install(&map.own, &map.rules);
         let (peers, routes) = (&self.peers, &self.routes);
         tunnel.retain_queued(|id, packet| {
             let target = Parsed::parse(packet).ok().and_then(|p| routes.to(p.dst));
@@ -315,7 +303,8 @@ impl Wire {
                         match control::read(&parsed) {
                             Some(Control::DiscoKey(key)) => magic.disco_key(&peer.key, key, now),
                             Some(Control::Ping(data)) => {
-                                let port = self.peer_api.at(parsed.dst).unwrap_or_default();
+                                let served = self.filter.serves_peer_api(parsed.dst);
+                                let port = if served { PEERAPI_PORT } else { 0 };
                                 let pong = control::pong(parsed.dst, parsed.src, data, port);
                                 if let Some(mut pong) = pong {
                                     self.masquerade.outbound(peer, contents(&mut pong));

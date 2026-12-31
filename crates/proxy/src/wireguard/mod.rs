@@ -131,10 +131,9 @@ fn construct(
     let first = config
         .peers
         .first()
-        .ok_or_else(|| BuildError::invalid("wireguard: server or peers must be set"))?;
+        .ok_or_else(|| BuildError::unavailable("wireguard: server or peers must be set"))?;
     let egress = Egress::new(&def.name, &def.common);
-    let kind = def.kind.outbound_kind();
-    let info = egress.info(kind, &first.server, first.port, def.common.udp);
+    let info = egress.info(def, &first.server, first.port);
     Ok(WireGuard {
         shared: Arc::new(Shared {
             info,

@@ -310,8 +310,7 @@ mod tests {
     }
 
     fn plain_info(name: &str) -> OutboundInfo {
-        let egress = crate::node::Egress::new(name, &Default::default());
-        egress.info(OutboundKind::Direct, "127.0.0.1", 443, false)
+        crate::direct::info(name, OutboundKind::Direct)
     }
 
     fn through(name: &str) -> Arc<Through> {

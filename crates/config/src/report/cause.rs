@@ -127,10 +127,9 @@ macro_rules! causes {
 }
 
 causes! {
-    ProxyQuarantined: "proxy_quarantined", All;
-    GroupMembersDropped: "group_members_dropped", All;
-    GroupRefused: "group_refused", All;
-    GroupDefaultIgnored: "group_default_ignored", All;
+    ProxyUnavailable: "proxy_unavailable", All;
+    /// A node written wrong that connects all the same, as in mihomo.
+    ProxyMiswritten: "proxy_option", All;
     ProviderEmptied: "provider_emptied", All;
     RuleUnknownScript: "rule_unknown_script", All;
     HostUnknownScript: "invalid_host", All;
@@ -148,7 +147,6 @@ causes! {
     MitmLine: "mitm_line", All;
     TunAddress: "unsupported_key", Desktop;
     TunCapture: "unsupported_key", Linux;
-    TunInvalid: "unsupported_key", All;
     TunDnsMode: "unsupported_key", Desktop;
 }
 

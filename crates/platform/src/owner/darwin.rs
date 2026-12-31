@@ -1,7 +1,6 @@
 mod snapshot;
 
 use std::net::{IpAddr, SocketAddr};
-use std::path::Path;
 
 use concord_common::{FlowKey, Network, ProcessInfo};
 
@@ -233,16 +232,7 @@ fn pid_path(pid: u32) -> Option<String> {
 }
 
 fn process(pid: u32) -> Option<ProcessInfo> {
-    let path = path_of(pid)?;
-    let name = Path::new(&path)
-        .file_name()
-        .map(|name| name.to_string_lossy().into_owned())
-        .unwrap_or_default();
-    Some(ProcessInfo {
-        uid: None,
-        name,
-        path,
-    })
+    Some(super::process_at(None, path_of(pid)?))
 }
 
 #[derive(Default)]
@@ -408,6 +398,7 @@ pub(crate) fn list_fds(pid: i32, fds: &mut Vec<libc::proc_fdinfo>) {
 #[cfg(test)]
 mod tests {
     use std::net::{TcpListener, TcpStream, UdpSocket};
+    use std::path::Path;
 
     use socket2::{Domain, Socket, Type};
 

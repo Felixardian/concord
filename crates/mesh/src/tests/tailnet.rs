@@ -9,8 +9,8 @@ use concord_common::mesh::{
     InboundPorts, MeshClaims, MeshControl, MeshLogin, MeshState, PEERAPI_PORT,
 };
 use concord_common::{
-    Address, BoxStream, DialCx, DialEnv, FlowHandler, FlowMeta, Initiator, Outbound, SockOpts,
-    UdpAssoc, UdpFlow, UdpPayload, UdpReply,
+    Address, BoxStream, DialCx, DialEnv, FlowHandler, FlowMeta, Initiator, Outbound, UdpAssoc,
+    UdpFlow, UdpPayload, UdpReply,
 };
 use concord_config::mesh::TailscaleMesh;
 use concord_proxy::stack::dns;
@@ -104,9 +104,7 @@ impl Side {
             ..test_env()
         };
         let (claims, outbound) = (staged.claims, staged.outbound);
-        let spec = staged
-            .token
-            .into_spec(env.clone(), SockOpts::default(), host);
+        let spec = staged.token.into_spec(env.clone(), host);
         let ports = InboundPorts {
             udp: [CORP_DNS_PORT].into(),
             ..InboundPorts::default()

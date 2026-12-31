@@ -3,8 +3,8 @@ use std::sync::atomic::Ordering;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use concord_common::{
-    Change, ConnEnd, ConnFailure, ConnRecord, ConnStep, ConnTiming, DnsRecord, EndReason, Excerpt,
-    FailureKind, FindProcessMode as EngineLookup, LogLevel as EngineLevel,
+    Change, ConnEnd, ConnFailure, ConnRecord, ConnStep, ConnTiming, Decryption, DnsRecord,
+    EndReason, Excerpt, FailureKind, FindProcessMode as EngineLookup, LogLevel as EngineLevel,
     Network as EngineNetwork, Origin, StateChange, TunnelMode as EngineMode,
 };
 use concord_engine::{
@@ -12,15 +12,16 @@ use concord_engine::{
     ProviderHolds, ProviderKind as EngineProviderKind, ProviderView, QueryError, QueryView,
     RecordView, RouteMatch, Service,
 };
-use concord_proto::ApiError;
 use concord_proto::types::{
-    Capabilities, ChangeOrigin, ConnectionEnd, ConnectionEndReason, ConnectionFailure,
-    ConnectionFailureKind, ConnectionInfo, ConnectionTiming, CoreEvent, DelayRecord, DnsEntry,
-    DnsQueryResult, DnsQuestion, DnsRecord as WireRecord, FaultReason, FaultService, Features,
-    FindProcessMode, GeneralState, ListParams, LogLevel, Network, ProviderInfo, ProviderKind,
-    ProxyState, RuleMatch, RuleNeed, ServiceFault, StateChangeKind, TunState, TunnelMode,
-    UnknownRule, UrlHealth, UsageBatch, UsageEntry, Warning, WarningSubject,
+    Capabilities, ChangeOrigin, ConnectionDecryption, ConnectionEnd, ConnectionEndReason,
+    ConnectionFailure, ConnectionFailureKind, ConnectionInfo, ConnectionTiming, CoreEvent,
+    DecryptionOutcome, DelayRecord, DnsEntry, DnsQueryResult, DnsQuestion, DnsRecord as WireRecord,
+    FaultReason, FaultService, Features, FindProcessMode, GeneralState, ListParams, LogLevel,
+    Network, ProviderInfo, ProviderKind, ProxyState, RuleMatch, RuleNeed, ServiceFault,
+    StateChangeKind, TunState, TunnelMode, UnknownRule, UrlHealth, UsageBatch, UsageEntry, Warning,
+    WarningSubject,
 };
+use concord_proto::{ApiError, ErrorData};
 use serde_json::Value;
 
 pub fn excerpt(params: &ListParams) -> Excerpt {
@@ -48,7 +49,7 @@ pub use self::stats::core_stats;
 pub use self::capture::{
     body, certificate as mitm_certificate, exchange, exchange_list, query_answer,
 };
-pub use self::mesh::{mesh_ping, mesh_status};
+pub use self::mesh::{mesh_login_by, mesh_ping, mesh_status};
 
 pub use self::module::{module_status, module_view};
 pub use self::probe::{outbound_ip, service_item};
@@ -265,6 +266,7 @@ pub fn dns_entry(record: &DnsRecord) -> DnsEntry {
         answers: record.answers.clone(),
         rcode: record.rcode.clone(),
         error: record.error.clone(),
+        timed_out: record.timed_out,
         delay: record.delay_ms,
         time: unix_millis(record.time),
     }
@@ -312,8 +314,8 @@ pub fn connection_info(record: &ConnRecord) -> ConnectionInfo {
         rematch_name: some(&meta.rematch_name),
         special_rules: some(&meta.special_rules),
         special_proxy: some(&meta.special_proxy),
-        mitm: record.mitm.load(Ordering::Relaxed),
-        mitm_refused: record.mitm_refused.load(Ordering::Relaxed),
+        mitm: record.is_decrypted(),
+        decryption: record.decryption.get().map(connection_decryption),
         chains: record.chains.iter().map(ToString::to_string).collect(),
         provider_chains: record
             .provider_chains
@@ -361,6 +363,19 @@ pub fn connection_end(id: u64, end: &ConnEnd) -> ConnectionEnd {
         },
         ended_at: unix_millis(end.at),
         message: end.message.clone(),
+        no_request: end.no_request,
+    }
+}
+
+fn connection_decryption(decryption: &Decryption) -> ConnectionDecryption {
+    let (outcome, why) = match decryption {
+        Decryption::Decrypted => (DecryptionOutcome::Decrypted, None),
+        Decryption::Relayed(why) => (DecryptionOutcome::Relayed, Some(why)),
+        Decryption::Failed(why) => (DecryptionOutcome::Failed, Some(why)),
+    };
+    ConnectionDecryption {
+        outcome,
+        reason: why.map(|why| why.wire_name().to_string()),
     }
 }
 
@@ -564,6 +579,7 @@ fn wire_records(records: Vec<RecordView>) -> Vec<WireRecord> {
         .map(|record| WireRecord {
             name: record.name,
             rtype: record.rtype,
+            type_name: record.type_name,
             ttl: record.ttl,
             data: record.data,
         })
@@ -573,6 +589,7 @@ fn wire_records(records: Vec<RecordView>) -> Vec<WireRecord> {
 pub fn dns_query(view: QueryView) -> DnsQueryResult {
     DnsQueryResult {
         rcode: view.rcode,
+        rcode_name: view.rcode_name,
         questions: view
             .questions
             .into_iter()
@@ -659,7 +676,7 @@ pub fn api_error(failure: Failure, blame: Blame) -> ApiError {
         Failure::RuleSet(err) => ApiError::rejected_because(err.code(), message),
         Failure::Request {
             timed_out: true, ..
-        } => ApiError::new(concord_proto::ErrorData::Timeout { after: None }, message),
+        } => ApiError::new(ErrorData::Timeout { after: None }, message),
         Failure::Request { provider, .. } => {
             ApiError::unavailable(provider.unwrap_or_default(), message)
         }
@@ -678,6 +695,16 @@ pub fn api_error(failure: Failure, blame: Blame) -> ApiError {
     }
 }
 
+/// [`api_error`] for a DNS query, whose timeout has a kind of its own.
+pub fn query_error(failure: Failure) -> ApiError {
+    match failure {
+        Failure::Io(err) if err.kind() == std::io::ErrorKind::TimedOut => {
+            ApiError::new(ErrorData::Timeout { after: None }, err.to_string())
+        }
+        other => api_error(other, Blame::Core),
+    }
+}
+
 pub fn value_to_object(value: Value) -> Option<serde_json::Map<String, Value>> {
     match value {
         Value::Object(map) => Some(map),
@@ -690,9 +717,8 @@ mod tests {
     use std::sync::Arc;
 
     use concord_common::{
-        ConnMeta, DnsMode, Host, InboundInfo, InboundKind, Network as CommonNetwork,
+        ConnMeta, DnsMode, Host, InboundInfo, InboundKind, Network as CommonNetwork, Undecrypted,
     };
-    use concord_proto::ErrorData;
     use serde_json::json;
 
     use super::*;
@@ -772,6 +798,36 @@ mod tests {
     }
 
     #[test]
+    fn a_decryption_is_told_with_its_reason_and_beside_the_older_flag() {
+        for (decryption, told, mitm) in [
+            (None, json!(null), false),
+            (
+                Some(Decryption::Decrypted),
+                json!({"outcome": "decrypted"}),
+                true,
+            ),
+            (
+                Some(Decryption::Relayed(Undecrypted::ServerFirst)),
+                json!({"outcome": "relayed", "reason": "server_first"}),
+                false,
+            ),
+            (
+                Some(Decryption::Failed(Undecrypted::Refused)),
+                json!({"outcome": "failed", "reason": "refused"}),
+                false,
+            ),
+        ] {
+            let record = record("example.com", None);
+            if let Some(decryption) = decryption {
+                record.decryption.set(decryption).unwrap();
+            }
+            let value = serde_json::to_value(connection_info(&record)).unwrap();
+            assert_eq!(value["decryption"], told);
+            assert_eq!(value["mitm"] == json!(true), mitm, "{told}");
+        }
+    }
+
+    #[test]
     fn rematch_name_is_real_sparse_connection_metadata() {
         let mut record = record("example.com", None);
         record.meta.rematch_name = "Next".into();
@@ -793,6 +849,17 @@ mod tests {
     fn connection_ids_count_up() {
         let (first, second) = (record("a", None), record("b", None));
         assert!(second.seq > first.seq);
+    }
+
+    #[test]
+    fn a_query_that_ran_out_of_time_says_so_by_its_kind() {
+        let kind = |io| {
+            query_error(Failure::Io(std::io::Error::new(io, "x")))
+                .data
+                .kind()
+        };
+        assert_eq!(kind(std::io::ErrorKind::TimedOut), "timeout");
+        assert_eq!(kind(std::io::ErrorKind::Other), "internal");
     }
 
     #[test]

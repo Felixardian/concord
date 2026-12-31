@@ -1,8 +1,10 @@
-use concord_config::{Capabilities, ProxyParse, parse_proxy};
+use concord_config::proxy::ProxyKind;
+use concord_config::{Capabilities, parse_proxy};
 use concord_tls::TrustStore;
 use serde_json::{Value, json};
 
-use crate::{BuildCtx, build_outbound};
+use crate::build::build_usable;
+use crate::{BuildCtx, BuildError};
 
 fn minimal(kind: &str) -> Value {
     let base = json!({"name": "n", "type": kind, "server": "127.0.0.1", "port": 1});
@@ -54,12 +56,12 @@ fn every_advertised_type_gets_past_unsupported() {
         let Some(map) = value.as_object() else {
             continue;
         };
-        let Ok(ProxyParse::Ok(def)) = parse_proxy(map, &caps) else {
+        let Ok(def) = parse_proxy(map, &caps) else {
             panic!("{kind}: the minimal config does not parse");
         };
-        assert_eq!(def.kind.type_name(), kind);
-        if let Err(err) = build_outbound(&def, &ctx) {
-            assert!(!err.is_unsupported(), "{kind}: {err}");
+        assert!(!matches!(def.kind, ProxyKind::Unavailable(_)), "{kind}");
+        if let Err(err) = build_usable(&def, &ctx) {
+            assert!(matches!(err, BuildError::Invalid(_)), "{kind}: {err}");
         }
     }
 }

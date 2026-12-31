@@ -179,14 +179,6 @@ impl TrustStore {
     pub fn anchors(&self) -> &[TrustAnchor<'static>] {
         &self.anchors
     }
-
-    pub fn len(&self) -> usize {
-        self.anchors.len()
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.anchors.is_empty()
-    }
 }
 
 fn anchors_of(certs: &[CertificateDer<'static>]) -> Anchors {

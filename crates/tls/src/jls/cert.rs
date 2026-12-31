@@ -7,7 +7,7 @@ use crate::error::invalid_data;
 use crate::tls13::flight::ServerSigner;
 
 /// RFC 8446 §4.2.3 `ecdsa_secp256r1_sha256` (0x0403).
-const SCHEME_ECDSA_P256_SHA256: u16 = 0x0403;
+pub(super) const SCHEME_ECDSA_P256_SHA256: u16 = 0x0403;
 
 /// P-256 certificate and signing key for a TCP JLS server (`transport/jls/jls.go:149-157`).
 pub(crate) struct JlsCert {

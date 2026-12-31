@@ -1027,8 +1027,9 @@ async fn rules_still_match_while_memory_pressure_lets_their_regexes_go() {
     let engine = rig.mitm.engine().unwrap();
     let built = || engine.config().rules.url_rewrites[0].pattern.is_built();
     for (level, kept) in [(0, true), (2, false), (0, true)] {
-        rig.mitm.set_pressure(level);
+        rig.mitm.set_pressure(0);
         let mut client = rig.client().await;
+        rig.mitm.set_pressure(level);
         assert_eq!(client.get("/ad1").await.text(), "", "level {level}");
         assert_eq!(built(), kept, "level {level}");
     }

@@ -81,19 +81,14 @@ struct Asked<'a> {
     admission: &'a PeerAdmission,
 }
 
-/// What a commit writes before its config is in force.
+/// What a commit saves before its config is in force, and the target it is then accepted as.
 pub(crate) enum Save {
-    Nothing,
-    /// The working profile of a core that owns it.
-    Working(Vec<u8>),
+    /// A core that owns its profile has no target, only the working profile to write.
+    Own(Option<Vec<u8>>),
     /// A host's apply, its body already durable.
-    Header(Box<crate::accepted::Header>),
-}
-
-struct Saving {
-    save: Save,
-    target: Option<crate::accepted::Target>,
-    pins: Arc<concord_mitm::Pins>,
+    Fresh(crate::accepted::Target),
+    /// Saved already, or a legacy setup's, which never is.
+    Kept(crate::accepted::Target),
 }
 
 impl Engine {
@@ -173,7 +168,7 @@ impl Engine {
         peer_ports::refuse_own_ports(applied, controller, state.listeners.system_proxy())?;
         #[cfg(any(test, feature = "test-support"))]
         self.pause_after_setup_read().await;
-        let Saving { save, target, pins } = self
+        let (save, pins) = self
             .saving(
                 &home,
                 &mitm_term,
@@ -208,7 +203,6 @@ impl Engine {
             built,
             mitm: prepared_mitm,
             save,
-            target,
             held,
             selection_seq: admission.selection_seq,
             host_credential,
@@ -362,7 +356,7 @@ impl Engine {
     ) -> Result<Plan, Failure> {
         use crate::accepted::{Header, Kept, SavedController};
         let opener = home.clone();
-        let opens = ops::blocking(move || opener.open_read("config.yaml").is_ok()).await?;
+        let opens = ops::blocking(move || opener.open_read(ops::PROFILE_FILE).is_ok()).await?;
         if !opens {
             return Err(unreadable.failure());
         }
@@ -402,24 +396,11 @@ impl Engine {
         save: Option<apply::ToSave>,
         fallback: Option<&candidate::Fallback>,
         accept: Accept,
-    ) -> Result<Saving, Failure> {
+    ) -> Result<(Save, Arc<concord_mitm::Pins>), Failure> {
         use crate::accepted::{Kept, Saved, Target};
         let mut header = match accept {
-            Accept::Own => {
-                let save = save.map_or(Save::Nothing, |(text, _)| Save::Working(text));
-                return Ok(Saving {
-                    save,
-                    target: None,
-                    pins: Arc::default(),
-                });
-            }
-            Accept::Replay(target, pins) => {
-                return Ok(Saving {
-                    save: Save::Nothing,
-                    target: Some(target),
-                    pins,
-                });
-            }
+            Accept::Own => return Ok((Save::Own(save.map(|(text, _)| text)), Arc::default())),
+            Accept::Replay(target, pins) => return Ok((Save::Kept(target), pins)),
             Accept::Fresh { header, .. } => header,
         };
         let pins = match (fallback, save) {
@@ -447,13 +428,8 @@ impl Engine {
             }
             (None, None) => return Err(Failure::core("a host's profile left nothing to save")),
         };
-        let save = Save::Header(Box::new(header.clone()));
         let target = Target::new(header, Kept::Saved(home.clone()));
-        Ok(Saving {
-            save,
-            target: Some(target),
-            pins,
-        })
+        Ok((Save::Fresh(target), pins))
     }
 }
 

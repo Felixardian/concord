@@ -29,7 +29,6 @@ pub(super) struct Prepared {
     pub(super) built: Built,
     pub(super) mitm: PreparedApply,
     pub(super) save: Save,
-    pub(super) target: Option<Target>,
     /// A replay's hold on the target, taken before it read the header it installs.
     pub(super) held: Option<HeldTarget>,
     /// The number of the last pick the ones it was asked with reflect.
@@ -48,6 +47,7 @@ struct Steps {
     watchdog: WatchdogPlan,
     /// Held until the config is announced, so no pick is saved onto the target it replaces.
     accepted: HeldTarget,
+    target: Option<Target>,
     durable: Option<(Durable, Header)>,
 }
 
@@ -91,17 +91,30 @@ impl Prepared {
             Some(held) => held,
             None => engine.config.target.clone().lock_owned().await,
         };
-        let mut save = std::mem::replace(&mut self.save, Save::Nothing);
-        if let (Some(target), Save::Header(header)) = (&mut self.target, &mut save) {
-            target.go_on_from(accepted.as_ref(), self.selection_seq);
-            self.selections.replace_all(target.header.selection.clone());
-            **header = target.header.clone();
-        }
-        let durable = write_save(&self.home, save).await?;
+        let (target, durable) = match std::mem::replace(&mut self.save, Save::Own(None)) {
+            Save::Own(profile) => {
+                if let Some(bytes) = profile {
+                    crate::apply::save_profile(&self.home, bytes).await?;
+                }
+                (None, None)
+            }
+            Save::Kept(target) => (Some(target), None),
+            Save::Fresh(mut target) => {
+                target.go_on_from(accepted.as_ref(), self.selection_seq);
+                self.selections.replace_all(target.header.selection.clone());
+                let (home, header) = (self.home.clone(), target.header.clone());
+                let durable = crate::ops::blocking(move || {
+                    crate::accepted::save_header(&home, &header).map(|durable| (durable, header))
+                })
+                .await??;
+                (Some(target), Some(durable))
+            }
+        };
         Ok(Steps {
             mesh,
             watchdog,
             accepted,
+            target,
             durable,
         })
     }
@@ -137,7 +150,7 @@ impl Saved {
         if refuses_all {
             engine.close_all_connections();
         }
-        let replaced = std::mem::replace(&mut *steps.accepted, setup.target);
+        let replaced = std::mem::replace(&mut *steps.accepted, steps.target);
         engine.memory.start(steps.watchdog);
         let Exclusive {
             applied, listeners, ..
@@ -194,7 +207,7 @@ impl Live {
         if engine.is_running() {
             engine.reconcile_tun(&mut state.tun, applied).await;
         }
-        engine.mitm.finish_post_commit(self.mitm).await;
+        self.mitm.finish().await;
         if let Some(old) = self.retiring {
             old.cancel();
         }
@@ -246,25 +259,6 @@ impl Live {
         engine.route.rule_sets_changed();
         engine.route.reset();
         engine.resources.sync_auto(&applied.general);
-    }
-}
-
-/// A saved header comes back with whether it outlasts a power loss.
-async fn write_save(home: &Arc<HomeDir>, save: Save) -> Result<Option<(Durable, Header)>, Failure> {
-    match save {
-        Save::Nothing => Ok(None),
-        Save::Working(bytes) => {
-            crate::apply::save_profile(home, bytes).await?;
-            Ok(None)
-        }
-        Save::Header(header) => {
-            let home = home.clone();
-            let saved = crate::ops::blocking(move || {
-                crate::accepted::save_header(&home, &header).map(|durable| (durable, *header))
-            })
-            .await??;
-            Ok(Some(saved))
-        }
     }
 }
 

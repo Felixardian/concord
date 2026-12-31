@@ -127,6 +127,7 @@ pub(crate) enum MihomoType {
 
 impl MihomoType {
     pub const INT: Self = Self::Int(i64::MIN as i128, i64::MAX as i128);
+    pub const INTS: Self = Self::Ints(i64::MIN as i128, i64::MAX as i128);
     pub const UINT: Self = Self::Int(0, u64::MAX as i128);
     pub const UINT32: Self = Self::Int(0, u32::MAX as i128);
 }

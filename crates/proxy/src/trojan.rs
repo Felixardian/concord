@@ -271,9 +271,21 @@ pub(crate) fn build_ss_layer(
         "AES-192-CFB" => CipherKind::AES_192_CFB128,
         "AES-256-CFB" => CipherKind::AES_256_CFB128,
         "CHACHA20-IETF" => CipherKind::CHACHA20,
-        _ => {
-            return Err(BuildError::unsupported(format!(
+        "AES-192-GCM"
+        | "AEAD_AES_192_GCM"
+        | "AES-192-CCM"
+        | "AEAD_AES_192_CCM"
+        | "CHACHA8-IETF-POLY1305"
+        | "AEAD_CHACHA8_POLY1305"
+        | "XCHACHA8-IETF-POLY1305"
+        | "AEAD_XCHACHA8_POLY1305" => {
+            return Err(BuildError::unavailable(format!(
                 "trojan ss-opts method {method} is not supported"
+            )));
+        }
+        _ => {
+            return Err(BuildError::invalid(format!(
+                "unknown trojan ss-opts method {method}"
             )));
         }
     };
@@ -307,12 +319,7 @@ pub(crate) fn build(
         ctx,
     )?;
     Ok(Arc::new(Trojan {
-        info: link.egress.info(
-            def.kind.outbound_kind(),
-            &opts.server,
-            opts.port,
-            def.common.udp,
-        ),
+        info: link.egress.info(def, &opts.server, opts.port),
         link,
         key: password_key(&opts.password),
         ss: ss_layer(opts)?,

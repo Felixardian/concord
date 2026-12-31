@@ -30,14 +30,14 @@ pub(super) struct Trojan {
 }
 
 impl Trojan {
-    pub(super) fn new(users: &[TrojanUser]) -> Self {
+    pub(super) fn new(users: &[TrojanUser], mux: Arc<MuxServe>) -> Self {
         Trojan {
             users: users
                 .iter()
                 .map(|entry| (password_key(&entry.password), user(&entry.username)))
                 .collect(),
             ss: None,
-            mux: Arc::default(),
+            mux,
         }
     }
 
@@ -60,12 +60,6 @@ impl Trojan {
             })
             .transpose()?;
         Ok(self)
-    }
-
-    /// The listener's `mux-option`; without it, sing-mux sessions neither pad nor run Brutal.
-    pub(super) fn with_mux(mut self, mux: Arc<MuxServe>) -> Self {
-        self.mux = mux;
-        self
     }
 }
 
@@ -164,10 +158,13 @@ mod tests {
     #[tokio::test]
     async fn a_carried_session_is_settled_only_for_a_known_key() {
         for (password, settled) in [("p1", (true, 1)), ("nobody", (false, 0))] {
-            let server = Trojan::new(&[TrojanUser {
-                username: "alice".into(),
-                password: "p1".into(),
-            }]);
+            let server = Trojan::new(
+                &[TrojanUser {
+                    username: "alice".into(),
+                    password: "p1".into(),
+                }],
+                Arc::default(),
+            );
             let mut wire = password_key(password).to_vec();
             wire.extend_from_slice(b"\r\n");
             wire.push(CMD_TCP);
@@ -182,16 +179,19 @@ mod tests {
 
     #[tokio::test]
     async fn a_known_key_names_its_user_and_the_rest_stays_unread() {
-        let server = Trojan::new(&[
-            TrojanUser {
-                username: "alice".into(),
-                password: "p1".into(),
-            },
-            TrojanUser {
-                username: String::new(),
-                password: "p2".into(),
-            },
-        ]);
+        let server = Trojan::new(
+            &[
+                TrojanUser {
+                    username: "alice".into(),
+                    password: "p1".into(),
+                },
+                TrojanUser {
+                    username: String::new(),
+                    password: "p2".into(),
+                },
+            ],
+            Arc::default(),
+        );
         for (password, user) in [("p1", Some("alice")), ("p2", None)] {
             let (mut near, far) = tokio::io::duplex(1024);
             let mut wire = password_key(password).to_vec();
@@ -250,7 +250,9 @@ mod tests {
                 method: method.into(),
                 password: "ss-pw".into(),
             };
-            let server = Trojan::new(&users).with_ss(Some(&ss_cfg), &kept).unwrap();
+            let server = Trojan::new(&users, Arc::default())
+                .with_ss(Some(&ss_cfg), &kept)
+                .unwrap();
             let client_layer =
                 build_ss_layer(method, "ss-pw", crate::ss::crypto::new_context()).unwrap();
             let (near, far) = tokio::io::duplex(4096);
@@ -274,7 +276,9 @@ mod tests {
             method: "AES-128-GCM".into(),
             password: "right".into(),
         };
-        let server = Trojan::new(&users).with_ss(Some(&ss_cfg), &kept).unwrap();
+        let server = Trojan::new(&users, Arc::default())
+            .with_ss(Some(&ss_cfg), &kept)
+            .unwrap();
         let wrong =
             build_ss_layer("AES-128-GCM", "wrong", crate::ss::crypto::new_context()).unwrap();
         let (near, far) = tokio::io::duplex(4096);
@@ -309,7 +313,9 @@ mod tests {
         capture.read_to_end(&mut captured).await.unwrap();
 
         let kept = Arc::default();
-        let first = Trojan::new(&users).with_ss(Some(&ss_cfg), &kept).unwrap();
+        let first = Trojan::new(&users, Arc::default())
+            .with_ss(Some(&ss_cfg), &kept)
+            .unwrap();
 
         // An unauthenticated probe reusing the same salt must not poison the filter.
         let mut forged = captured.get(..16).unwrap_or_default().to_vec();
@@ -325,7 +331,9 @@ mod tests {
         assert!(first.open_request(Box::new(far)).await.is_some());
 
         // A reloaded server shares the salt filter and must reject the exact same AEAD salt.
-        let reloaded = Trojan::new(&users).with_ss(Some(&ss_cfg), &kept).unwrap();
+        let reloaded = Trojan::new(&users, Arc::default())
+            .with_ss(Some(&ss_cfg), &kept)
+            .unwrap();
         let (mut near, far) = tokio::io::duplex(4096);
         near.write_all(&captured).await.unwrap();
         drop(near);
@@ -336,7 +344,7 @@ mod tests {
     fn ss_option_rejects_empty_password_and_unsupported_method() {
         let kept = Arc::default();
         assert!(
-            Trojan::new(&[])
+            Trojan::new(&[], Arc::default())
                 .with_ss(
                     Some(&TrojanSsServer {
                         method: String::new(),
@@ -347,7 +355,7 @@ mod tests {
                 .is_err()
         );
         assert!(
-            Trojan::new(&[])
+            Trojan::new(&[], Arc::default())
                 .with_ss(
                     Some(&TrojanSsServer {
                         method: "AES-192-GCM".into(),

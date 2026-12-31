@@ -28,6 +28,8 @@ mod mieru;
 mod naive;
 mod node;
 mod openvpn;
+#[cfg(test)]
+mod outcome_tests;
 mod quic;
 mod reject;
 mod rematch;
@@ -46,6 +48,7 @@ mod tlsmap;
 mod trojan;
 mod trusttunnel;
 mod tuic;
+mod unavailable;
 mod uot;
 mod util;
 mod v2ray;

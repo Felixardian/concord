@@ -1,9 +1,9 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use concord_common::Origin;
 use concord_common::mesh::MeshClaims;
 use concord_common::sync::lock;
+use concord_common::{Origin, RouteView};
 
 use super::{Engine, EngineConfig, PeerAdmission, SelectFailure, SetupRequest, UpdateRequest};
 use crate::error::Failure;
@@ -15,6 +15,10 @@ impl Engine {
         Self::build_with(config, Some(mesh), |platform, tasks| {
             concord_mesh::Mesh::new(platform, tasks, None)
         })
+    }
+
+    pub fn watch_route(&self, watched: bool) -> RouteView {
+        self.route.watch(watched)
     }
 
     pub fn task_count(&self) -> usize {

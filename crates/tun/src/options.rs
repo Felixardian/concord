@@ -50,7 +50,7 @@ pub struct TunOptions {
     pub dns_hijack: Vec<String>,
     pub udp_timeout: Duration,
     pub disable_icmp_forwarding: bool,
-    pub inbound_name: String,
+    pub refuse_ipv6: bool,
     /// Only the routes a generation added are removed from this table. With `auto_route` the
     /// rule priorities from `iproute2_rule_index` to 10 above it belong to one running Concord TUN
     /// host per network namespace: every rule there is removed.
@@ -106,7 +106,7 @@ impl Default for TunOptions {
             dns_hijack: Vec::new(),
             udp_timeout: UDP_TIMEOUT,
             disable_icmp_forwarding: false,
-            inbound_name: "DEFAULT-TUN".to_owned(),
+            refuse_ipv6: false,
             iproute2_table_index: 2022,
             iproute2_rule_index: 9000,
             auto_redirect: None,

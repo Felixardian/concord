@@ -196,8 +196,8 @@ impl Engine {
             .collect()
     }
 
-    /// The excerpt of the rules, and how many its limit leaves out.
-    pub fn listed_rules(&self, of: &Excerpt) -> (Vec<ListedRule>, Option<u32>) {
+    /// The excerpt of the rules without its first `offset`, and how many its limit leaves out.
+    pub fn listed_rules(&self, of: &Excerpt, offset: u32) -> (Vec<ListedRule>, Option<u32>) {
         let Some(runtime) = self.runtime() else {
             return Default::default();
         };
@@ -207,7 +207,7 @@ impl Engine {
                 .iter()
                 .any(|text| of.has(text))
         });
-        let (found, more) = of.take(found);
+        let (found, more) = of.take(found.skip(offset as usize));
         let found = found.into_iter().map(|(index, (rule, target))| ListedRule {
             index,
             kind: rule.type_name,

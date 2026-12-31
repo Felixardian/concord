@@ -1316,7 +1316,7 @@ async fn the_log_stream_filters_by_the_level_it_asks_for_and_not_the_profiles() 
     ));
     let reading = tokio::spawn(first_line(rig.port, "/logs?level=info", rig.secret));
     timeout(PATIENCE, async {
-        while rig.bus.topic_counts()[0] == 0 {
+        while rig.bus.subscribers() == 0 {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
     })
@@ -1343,7 +1343,6 @@ async fn plain_get_connections_snapshots_without_subscribing_and_matches_websock
 
     let empty = rig.call("GET", "/connections", None).await.json();
     assert_eq!(empty["connections"], json!([]));
-    assert_eq!(rig.bus.topic_counts()[4], 0);
     assert_eq!(rig.bus.subscribers(), 0);
 
     let target = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
@@ -1370,7 +1369,6 @@ async fn plain_get_connections_snapshots_without_subscribing_and_matches_websock
     }
 
     let get_body = rig.call("GET", "/connections", None).await.json();
-    assert_eq!(rig.bus.topic_counts()[4], 0);
     assert_eq!(rig.bus.subscribers(), 0);
     let get_conns = get_body["connections"].as_array().unwrap();
     assert_eq!(get_conns.len(), 12);
@@ -1393,7 +1391,6 @@ async fn plain_get_connections_snapshots_without_subscribing_and_matches_websock
         .unwrap()
         .unwrap();
     let ws_body: Value = serde_json::from_str(first.to_text().unwrap()).unwrap();
-    assert_eq!(rig.bus.topic_counts()[4], 0);
     assert_eq!(rig.bus.subscribers(), 0);
     assert_eq!(get_body["connections"], ws_body["connections"]);
     assert_eq!(get_body["uploadTotal"], ws_body["uploadTotal"]);
@@ -2487,4 +2484,18 @@ async fn a_core_on_its_own_keeps_its_controller_through_an_apply() {
     assert_eq!(rig.call("GET", "/", None).await.status, 200);
     assert!(refused(elsewhere).await);
     rig.control.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_dns_query_the_core_refuses_says_which_part_is_wrong() {
+    let rig = Rig::new(false).await;
+    let long = format!("/dns/query?name={}.example&type=A", "a".repeat(64));
+    let refused = rig.call("GET", &long, None).await;
+    assert_eq!(refused.status, 400);
+    assert_eq!(refused.json(), json!({"message": "invalid name"}));
+    let refused = rig
+        .call("GET", "/dns/query?name=a.test&type=NOPE", None)
+        .await;
+    assert_eq!(refused.status, 400);
+    assert_eq!(refused.json(), json!({"message": "invalid query type"}));
 }

@@ -134,12 +134,14 @@ fn scalars<'de, D: Deserializer<'de>>(
 }
 
 /// The modules the raw `mitm` section names by `path` alone, by name: what the engine reads
-/// before the profile is loaded.
+/// before the profile is loaded. Of modules with one name only the first counts, as in `read`.
 pub fn module_paths(section: &Map) -> Vec<(String, String)> {
+    let mut names = HashSet::new();
     MitmSection::read(section)
         .unwrap_or_default()
         .modules
         .into_iter()
+        .filter(|spec| names.insert(spec.name.clone()))
         .filter(|spec| spec.text.is_none())
         .filter_map(|spec| Some((spec.name, spec.path?)))
         .collect()

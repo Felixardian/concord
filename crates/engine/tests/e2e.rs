@@ -3,6 +3,7 @@
     reason = "the clients and origins here are the outside world, not the core's own sockets"
 )]
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap};
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -369,9 +370,9 @@ impl Rig {
         }
     }
 
-    fn kind(&self, name: &str) -> &'static str {
+    fn kind(&self, name: &str) -> Cow<'static, str> {
         match self.proxy(name) {
-            ProxyView::Group(group) => group.kind.display_name(),
+            ProxyView::Group(group) => group.kind.display_name().into(),
             ProxyView::Node(node) => node.kind,
         }
     }
@@ -637,19 +638,19 @@ async fn a_rejected_config_falls_back_to_the_built_in_default_and_says_so() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_node_that_cannot_be_built_is_set_aside_and_the_config_runs() {
+async fn a_node_that_cannot_be_built_is_unavailable_and_the_config_runs() {
     let rig = Rig::new();
     let uuid = "6a4f3bc1-2c44-4a43-a5a3-3f1a2b0e6a11";
     let key = "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8";
     let config = format!(
         "proxies:\n  \
          - {{name: pin, type: vless, server: 127.0.0.1, port: 1, uuid: {uuid}, tls: true, fingerprint: chrome}}\n  \
-         - {{name: ws-reality, type: vless, server: 127.0.0.1, port: 1, uuid: {uuid}, tls: false, network: ws, \
-         client-fingerprint: chrome, reality-opts: {{public-key: {key}}}}}\n\
+         - {{name: reality, type: vless, server: 127.0.0.1, port: 1, uuid: {uuid}, tls: true, \
+         reality-opts: {{public-key: {key}}}}}\n\
          proxy-providers:\n  \
          inline:\n    type: inline\n    payload:\n      \
          - {{name: in-pin, type: trojan, server: 127.0.0.1, port: 1, password: p, fingerprint: zz}}\n\
-         proxy-groups:\n  - {{name: G, type: select, proxies: [pin, ws-reality, DIRECT], use: [inline]}}\n\
+         proxy-groups:\n  - {{name: G, type: select, proxies: [pin, reality, DIRECT], use: [inline]}}\n\
          rules:\n  - MATCH,G\n"
     );
     rig.apply(&config).await.unwrap();
@@ -662,9 +663,9 @@ async fn a_node_that_cannot_be_built_is_set_aside_and_the_config_runs() {
     assert_eq!(
         warned,
         [
-            ("proxy_quarantined", "proxies.pin".to_string()),
-            ("proxy_quarantined", "proxies.ws-reality".to_string()),
-            ("proxy_quarantined", "proxy-providers.inline[0]".to_string()),
+            ("proxy_unavailable", "proxies.pin".to_string()),
+            ("proxy_unavailable", "proxies.reality".to_string()),
+            ("proxy_unavailable", "proxy-providers.inline[0]".to_string()),
         ]
     );
     rig.engine.shutdown().await;

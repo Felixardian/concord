@@ -808,7 +808,6 @@ mod tests {
     use std::task::Waker;
 
     use super::*;
-    use crate::dgram::Prefix;
     use crate::testing::{outbound, test_env};
     use crate::util::lock;
     use concord_common::PacketSessionExt as _;
@@ -1351,7 +1350,7 @@ mod tests {
                 Ok(())
             }
 
-            fn prefix(&self) -> Option<Prefix> {
+            fn prefix(&self) -> Option<crate::dgram::Prefix> {
                 Some(|_, head| {
                     head[0] = b'p';
                     Ok(1)

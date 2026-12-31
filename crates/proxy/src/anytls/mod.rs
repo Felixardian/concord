@@ -191,12 +191,7 @@ fn build_node(
     let mut password = [0u8; 32];
     password.copy_from_slice(&Sha256::digest(opts.password.as_bytes()));
     Ok(Arc::new(AnyTls {
-        info: link.egress.info(
-            def.kind.outbound_kind(),
-            &opts.server,
-            opts.port,
-            def.common.udp,
-        ),
+        info: link.egress.info(def, &opts.server, opts.port),
         link,
         password,
         padding: Arc::new(ArcSwap::from_pointee(Padding::default_scheme())),

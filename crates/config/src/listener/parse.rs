@@ -2,6 +2,7 @@ use std::collections::HashSet;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 
 use concord_common::http_text::percent_decode;
+use concord_common::plugin::SimpleObfsMode;
 use indexmap::IndexMap;
 use serde_json::Value;
 
@@ -654,10 +655,9 @@ fn ss_server(f: &mut Fields<'_>) -> R<SsServer> {
             let mode = obfs.string("mode")?;
             obfs.finish()?;
             if enable {
-                match mode.as_str() {
-                    "http" => Some(SimpleObfsMode::Http),
-                    "tls" => Some(SimpleObfsMode::Tls),
-                    other => return skip(format!("unsupported simple obfs mode: {other}")),
+                match SimpleObfsMode::parse(&mode) {
+                    None => return skip(format!("unsupported simple obfs mode: {mode}")),
+                    known => known,
                 }
             } else {
                 None

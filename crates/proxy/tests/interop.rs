@@ -23,7 +23,7 @@ use concord_common::{
     Address, BoxStream, CoreError, DialCx, DialEnv, HostResolver, Initiator, IpVersion, LookupIps,
     NodeDialer, NullSink, PacketBuf, PacketSession, SockOpts, recv_packet, send_packet,
 };
-use concord_config::{Capabilities, ProxyParse, parse_proxy};
+use concord_config::{Capabilities, parse_proxy};
 use concord_net::Sockets;
 use concord_platform::NativePlatform;
 use concord_proxy::{BuildCtx, build_outbound};
@@ -1447,11 +1447,7 @@ async fn every_outbound_talks_to_mihomo() {
             continue;
         };
         let def = match parse_proxy(map, &Capabilities::full()) {
-            Ok(ProxyParse::Ok(def)) => def,
-            Ok(ProxyParse::Quarantined { reason, .. }) => {
-                failures.push(format!("{}: quarantined: {reason}", case.name));
-                continue;
-            }
+            Ok(def) => def,
             Err(err) => {
                 failures.push(format!("{}: config: {err}", case.name));
                 continue;
@@ -1464,6 +1460,10 @@ async fn every_outbound_talks_to_mihomo() {
                 continue;
             }
         };
+        if let Some(why) = outbound.unavailable() {
+            failures.push(format!("{}: unavailable: {}", case.name, why.reason));
+            continue;
+        }
         let mut notes = Vec::new();
         let mut tcp = tcp_round_trip(&*outbound, &env, echo).await;
         // mihomo's Snell reader takes a frame in two reads, and its tunnel's peek deadline can
@@ -1546,12 +1546,15 @@ async fn every_outbound_talks_to_mihomo() {
             let Some(map) = proxy.as_object() else {
                 continue;
             };
-            let Ok(ProxyParse::Ok(def)) = parse_proxy(map, &Capabilities::full()) else {
+            let Ok(def) = parse_proxy(map, &Capabilities::full()) else {
                 failures.push(format!("realm {what}: config"));
                 continue;
             };
             let outcome = match build_outbound(&def, &ctx) {
-                Ok(outbound) => tcp_round_trip(&*outbound, &env, echo).await,
+                Ok(outbound) => match outbound.unavailable() {
+                    Some(why) => Err(format!("build: {}", why.reason)),
+                    None => tcp_round_trip(&*outbound, &env, echo).await,
+                },
                 Err(err) => Err(format!("build: {err}")),
             };
             match outcome {

@@ -1,4 +1,4 @@
-use concord_common::OutboundKind;
+use concord_common::{OutboundKind, Unavailable};
 
 use super::types::*;
 use super::{EasyTierOpts, OpenVpnOpts};
@@ -33,6 +33,7 @@ pub enum ProxyKind {
     TrustTunnel(Box<TrustTunnelOpts>),
     EasyTier(Box<EasyTierOpts>),
     Cns(CnsOpts),
+    Unavailable(Unavailable),
 }
 
 impl ProxyKind {
@@ -66,6 +67,7 @@ impl ProxyKind {
             ProxyKind::TrustTunnel(_) => OutboundKind::TrustTunnel,
             ProxyKind::EasyTier(_) => OutboundKind::EasyTier,
             ProxyKind::Cns(_) => OutboundKind::Cns,
+            ProxyKind::Unavailable(_) => OutboundKind::Unavailable,
         }
     }
 
@@ -98,6 +100,7 @@ impl ProxyKind {
             ProxyKind::TrustTunnel(_) => "trusttunnel",
             ProxyKind::EasyTier(_) => "easytier",
             ProxyKind::Cns(_) => "cns",
+            ProxyKind::Unavailable(_) => "unavailable",
         }
     }
 
@@ -108,7 +111,8 @@ impl ProxyKind {
             | ProxyKind::Dns(_)
             | ProxyKind::Rematch(_)
             | ProxyKind::WireGuard(_)
-            | ProxyKind::EasyTier(_) => None,
+            | ProxyKind::EasyTier(_)
+            | ProxyKind::Unavailable(_) => None,
             ProxyKind::Masque(o) => Some((&o.server, o.port)),
             ProxyKind::ConnectIp(o) => Some((&o.server, o.port)),
             ProxyKind::OpenVpn(o) => Some((&o.server, o.port)),
@@ -134,4 +138,41 @@ impl ProxyKind {
             ProxyKind::Cns(o) => Some((&o.server, o.port)),
         }
     }
+}
+
+/// How mihomo names the type a profile spells `type_name`.
+pub fn wire_type(type_name: &str) -> Option<&'static str> {
+    let kind = match type_name {
+        "direct" => OutboundKind::Direct,
+        "reject" => OutboundKind::Reject,
+        "dns" => OutboundKind::Dns,
+        "rematch" => OutboundKind::Rematch,
+        "ss" => OutboundKind::Shadowsocks,
+        "ssr" => OutboundKind::ShadowsocksR,
+        "vmess" => OutboundKind::Vmess,
+        "vless" => OutboundKind::Vless,
+        "trojan" => OutboundKind::Trojan,
+        "hysteria" => OutboundKind::Hysteria,
+        "hysteria2" => OutboundKind::Hysteria2,
+        "tuic" => OutboundKind::Tuic,
+        "anytls" => OutboundKind::AnyTls,
+        "socks5" => OutboundKind::Socks5,
+        "gost-relay" => OutboundKind::GostRelay,
+        "http" => OutboundKind::Http,
+        "wireguard" => OutboundKind::WireGuard,
+        "masque" => OutboundKind::Masque,
+        "openvpn" => OutboundKind::OpenVpn,
+        "snell" => OutboundKind::Snell,
+        "mieru" => OutboundKind::Mieru,
+        "ssh" => OutboundKind::Ssh,
+        "shadowquic" => OutboundKind::ShadowQuic,
+        "naive" => OutboundKind::Naive,
+        "trusttunnel" => OutboundKind::TrustTunnel,
+        "easytier" => OutboundKind::EasyTier,
+        "tailscale" => OutboundKind::Tailscale,
+        "zerotier" => return Some("ZeroTier"),
+        "sudoku" => return Some("Sudoku"),
+        _ => return None,
+    };
+    Some(kind.wire_name())
 }

@@ -13,6 +13,7 @@ use std::future::Future;
 use std::net::{IpAddr, Ipv4Addr};
 use std::pin::Pin;
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 use std::task::Poll;
 use std::time::Duration;
 
@@ -23,7 +24,7 @@ use concord_common::{
     recv_packet, send_packet,
 };
 use concord_config::proxy::ProxyKind;
-use concord_config::{Capabilities, ProxyParse, parse_proxy};
+use concord_config::{Capabilities, parse_proxy};
 use gotatun::device::{Device, DeviceBuilder, Peer};
 use gotatun::udp::socket::{UdpSocket, UdpSocketFactory};
 use gotatun::udp::{UdpTransportFactory, UdpTransportFactoryParams};
@@ -156,9 +157,7 @@ fn client_with(
     let Some(map) = proxy.as_object() else {
         unreachable!()
     };
-    let ProxyParse::Ok(def) = parse_proxy(map, &Capabilities::full()).unwrap() else {
-        unreachable!()
-    };
+    let def = parse_proxy(map, &Capabilities::full()).unwrap();
     let ProxyKind::WireGuard(opts) = &def.kind else {
         unreachable!()
     };
@@ -256,8 +255,8 @@ async fn callers_that_wait_for_the_tunnel_share_it_and_mark_it_used() {
     assert!(Arc::ptr_eq(&first, &second.unwrap()));
     assert!(Arc::ptr_eq(&first, &third.unwrap()));
     assert_eq!(
-        first.touch(),
-        3,
+        first.epoch.load(Ordering::Relaxed),
+        2,
         "only the two callers that waited count as uses of the new tunnel"
     );
 }
@@ -870,8 +869,6 @@ impl HostResolver for Failing {
         version: IpVersion,
         initiator: Initiator,
     ) -> std::io::Result<LookupIps> {
-        use std::sync::atomic::Ordering;
-
         if host != "wg.test" {
             return IpOnly.lookup(host, version, initiator).await;
         }
@@ -1002,10 +999,7 @@ async fn the_hosts_tcp_buffer_ceilings_reach_the_stack() {
         "server": "127.0.0.1", "port": 51820,
         "public-key": b64(&[3; 32]),
     });
-    let ProxyParse::Ok(def) = parse_proxy(map.as_object().unwrap(), &Capabilities::full()).unwrap()
-    else {
-        unreachable!()
-    };
+    let def = parse_proxy(map.as_object().unwrap(), &Capabilities::full()).unwrap();
     let ProxyKind::WireGuard(opts) = &def.kind else {
         unreachable!()
     };

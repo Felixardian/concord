@@ -44,7 +44,6 @@ enum Engine {
 pub struct TlsConnector {
     server_name: Option<String>,
     engine: Engine,
-    fingerprint: Option<ClientFingerprint>,
     ech: Option<Box<LazyEch>>,
     retry: EchRetry,
 }
@@ -108,34 +107,21 @@ impl TlsConnector {
             return Ok(Self {
                 server_name,
                 engine: Engine::Tls13(RealityClient::jls(&options, trust)?),
-                fingerprint: options.client_fingerprint,
                 ech: None,
                 retry: EchRetry::default(),
             });
         }
 
         let policy = Arc::new(CertPolicy::new(&options, trust.clone())?);
+        // REALITY sends no client certificate, but one that does not read still fails, as in mihomo.
         let client_auth = load_client_auth(&options)?;
 
         if let Some(reality) = options.reality.clone() {
-            if client_auth.is_some() {
-                return Err(TlsError::Config(
-                    "REALITY does not support client certificates".into(),
-                ));
-            }
-            // mihomo's REALITY hello carries the uTLS preset's ALPN whatever the node or
-            // its network asks for.
-            let client = RealityClient::new(
-                reality,
-                options.client_fingerprint,
-                Vec::new(),
-                trust,
-                &options.tasks,
-            )?;
+            let client =
+                RealityClient::new(reality, options.client_fingerprint, trust, &options.tasks)?;
             return Ok(Self {
                 server_name,
                 engine: Engine::Tls13(client),
-                fingerprint: options.client_fingerprint,
                 ech: None,
                 retry: EchRetry::default(),
             });
@@ -162,7 +148,6 @@ impl TlsConnector {
             return Ok(Self {
                 server_name,
                 engine: Engine::Boring(connector),
-                fingerprint: Some(used),
                 ech: None,
                 retry,
             });
@@ -183,7 +168,6 @@ impl TlsConnector {
         Ok(Self {
             server_name,
             engine: Engine::Rustls(config),
-            fingerprint: None,
             ech: None,
             retry,
         })
@@ -207,15 +191,9 @@ impl TlsConnector {
         Ok(Self {
             server_name: options.server_name.filter(|name| !name.is_empty()),
             engine: Engine::Rustls(config),
-            fingerprint: None,
             ech: None,
             retry: EchRetry::default(),
         })
-    }
-
-    /// The fingerprint the hello follows, `None` for the plain rustls hello.
-    pub fn fingerprint(&self) -> Option<ClientFingerprint> {
-        self.fingerprint
     }
 
     fn name_text<'a>(&'a self, sni_fallback: &'a str) -> &'a str {
@@ -372,7 +350,7 @@ impl TlsConnector {
             )),
             Engine::Boring(connector) if aligned => connector.connect(name, io).await?,
             Engine::Boring(connector) => connector.connect_buffered(name, io).await?,
-            Engine::Tls13(client) => TlsConn::Tls13(Box::new(client.connect(io, &name).await?)),
+            Engine::Tls13(client) => TlsConn::Record(Box::new(client.connect(io, &name).await?)),
         };
         if !aligned {
             conn.set_unaligned();

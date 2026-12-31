@@ -120,7 +120,13 @@ pub type IcmpAnswer = Box<dyn FnOnce() + Send>;
 /// reply code (sing `protocol/socks/lazy.go`).
 pub trait Answer: Send + 'static {
     fn refuse(&self, err: &io::Error);
+
+    /// From here on the client is told of its connection only from within `gate`.
+    fn answer_through(&self, gate: AnswerGate);
 }
+
+/// Runs the write it is given while the client may be answered, and drops it otherwise.
+pub type AnswerGate = Box<dyn Fn(&mut dyn FnMut()) + Send + Sync>;
 
 pub trait UdpReply: Send + Sync + 'static {
     /// `from` is the address the application sent to, restored from fake-ip. `ticket` is as in

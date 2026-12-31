@@ -122,12 +122,8 @@ jobs:
       matrix:
         include:
           - target: armv7-linux-androideabi
-            clang: armv7a-linux-androideabi
-            abi: armeabi-v7a
             budget: 31000000
           - target: x86_64-linux-android
-            clang: x86_64-linux-android
-            abi: x86_64
             budget: 51500000
     steps:
       - name: Checkout
@@ -142,8 +138,6 @@ jobs:
         uses: ./.github/actions/android-ndk
         with:
           target: ${{ matrix.target }}
-          clang: ${{ matrix.clang }}
-          abi: ${{ matrix.abi }}
 
       - name: Install CA certificates
         uses: ./.github/actions/ca-bundle

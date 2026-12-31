@@ -1,6 +1,7 @@
 use std::io;
-use std::net::{IpAddr, Ipv4Addr, SocketAddr, SocketAddrV4, SocketAddrV6};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 
+use concord_common::addr::unmap_socket;
 use concord_platform::listener_socket;
 use socket2::{Domain, SockAddr, Socket, Type};
 use tokio::net::{TcpListener, UdpSocket};
@@ -115,13 +116,12 @@ fn finish_udp(
 }
 
 pub(crate) fn ephemeral_addr(local: SocketAddr) -> SocketAddr {
-    match local {
-        SocketAddr::V4(v4) => SocketAddr::V4(SocketAddrV4::new(*v4.ip(), 0)),
-        SocketAddr::V6(v6) => match v6.ip().to_ipv4_mapped() {
-            Some(v4) => SocketAddr::V4(SocketAddrV4::new(v4, 0)),
-            None => SocketAddr::V6(SocketAddrV6::new(*v6.ip(), 0, 0, v6.scope_id())),
-        },
+    let mut addr = unmap_socket(local);
+    addr.set_port(0);
+    if let SocketAddr::V6(v6) = &mut addr {
+        v6.set_flowinfo(0);
     }
+    addr
 }
 
 /// Ephemeral UDP relay socket for one SOCKS5 UDP association without `SO_REUSEADDR`.
@@ -150,7 +150,7 @@ pub(crate) fn bind_udp_alone(key: &BindKey) -> io::Result<UdpSocket> {
 
 #[cfg(test)]
 mod tests {
-    use std::net::Ipv6Addr;
+    use std::net::{Ipv6Addr, SocketAddrV4, SocketAddrV6};
 
     use super::*;
 

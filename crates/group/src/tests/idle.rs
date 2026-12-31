@@ -84,7 +84,7 @@ impl NodeFactory for SessionFactory {
         self.fake.builtin(which)
     }
 
-    fn build_def(&self, def: &ProxyDef) -> Result<Arc<dyn Outbound>, BuildFailure> {
+    fn build_def(&self, def: &ProxyDef) -> Result<Arc<dyn Outbound>, ConfigError> {
         let info = self.fake.build_def(def)?.info().clone();
         let kind = match def.name.as_str() {
             "tailnet" => OutboundKind::Tailscale,
@@ -102,7 +102,7 @@ impl NodeFactory for SessionFactory {
         &self,
         map: &Map<String, Value>,
         parsed: &mut dyn FnMut(&mut ProxyDef),
-    ) -> Result<Built, String> {
+    ) -> Result<Arc<dyn Outbound>, ConfigError> {
         self.fake.build_map(map, parsed)
     }
 }

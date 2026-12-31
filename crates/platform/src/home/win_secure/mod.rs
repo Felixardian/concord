@@ -663,11 +663,6 @@ impl Guard {
     }
 
     pub(super) fn validate_root(&mut self, root: &Path) -> io::Result<()> {
-        if self.detect_failed() {
-            return Err(permission_denied(
-                "failed to query Windows process identity",
-            ));
-        }
         let handle = open_root_no_reparse(root, FILE_READ_ATTRIBUTES | READ_CONTROL | SYNCHRONIZE)?;
         let info = verify_plain_directory(&handle)?;
         let (root_owner, aces) = handle_security(&handle)?;

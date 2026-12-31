@@ -1,4 +1,5 @@
 use concord_common::IpVersion;
+use concord_common::plugin::ShadowTlsVersion;
 use concord_common::xhttp::{XhttpClientOptions, XhttpReuse};
 use indexmap::IndexMap;
 
@@ -85,7 +86,7 @@ impl TlsOpts {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ShadowTlsLayer {
     pub password: String,
-    pub version: u8,
+    pub version: ShadowTlsVersion,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -231,11 +232,11 @@ pub enum SsPlugin {
     Jls(JlsPlugin),
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ShadowTlsOpts {
     pub host: String,
     pub password: String,
-    pub version: u8,
+    pub version: ShadowTlsVersion,
     pub fingerprint: String,
     pub skip_cert_verify: bool,
     pub alpn: Vec<String>,
@@ -717,6 +718,34 @@ pub struct ProxyDef {
 }
 
 impl ProxyDef {
+    /// Whether UDP can go through it, over its mux or by itself.
+    pub fn carries_udp(&self) -> bool {
+        let mux = self.smux.as_ref().filter(|mux| mux.enabled);
+        mux.is_some_and(|mux| !mux.only_tcp) || self.carries_udp_unmuxed()
+    }
+
+    pub fn carries_udp_unmuxed(&self) -> bool {
+        use super::ProxyKind;
+        match &self.kind {
+            ProxyKind::Http(_) | ProxyKind::Ssh(_) => false,
+            ProxyKind::Hysteria(_)
+            | ProxyKind::Hysteria2(_)
+            | ProxyKind::Tuic(_)
+            | ProxyKind::ShadowQuic(_)
+            | ProxyKind::OpenVpn(_)
+            | ProxyKind::Direct(_)
+            | ProxyKind::Reject(_)
+            | ProxyKind::Rematch(_)
+            | ProxyKind::Dns(_)
+            | ProxyKind::Unavailable(_) => true,
+            ProxyKind::Naive(options) => self.common.udp && options.udp_over_tcp,
+            ProxyKind::Masque(options) => {
+                self.common.udp && options.network != MasqueNetwork::H3L4Proxy
+            }
+            _ => self.common.udp,
+        }
+    }
+
     /// Whether what it sends goes through its `dialer-proxy`.
     pub fn uses_dialer(&self) -> bool {
         use super::ProxyKind;
@@ -724,7 +753,8 @@ impl ProxyDef {
             ProxyKind::Direct(_)
             | ProxyKind::Reject(_)
             | ProxyKind::Dns(_)
-            | ProxyKind::Rematch(_) => false,
+            | ProxyKind::Rematch(_)
+            | ProxyKind::Unavailable(_) => false,
             ProxyKind::Ss(_)
             | ProxyKind::Vmess(_)
             | ProxyKind::Vless(_)
@@ -751,21 +781,4 @@ impl ProxyDef {
             | ProxyKind::Cns(_) => true,
         }
     }
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum ProxyParse {
-    Ok(Box<ProxyDef>),
-    Quarantined {
-        name: String,
-        kind: String,
-        reason: String,
-    },
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Quarantined {
-    pub name: String,
-    pub kind: String,
-    pub reason: String,
 }

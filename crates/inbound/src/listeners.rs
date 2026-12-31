@@ -166,7 +166,7 @@ struct ListenerRuntime {
 }
 
 /// Owns the accept tasks and the connections they took. Those end when a reload drops their port
-/// or changes its [`Terms`], and otherwise run on, past a stop as well, under the policy they came
+/// or changes its terms, and otherwise run on, past a stop as well, under the policy they came
 /// in with.
 pub struct Listeners {
     runtime: Arc<ListenerRuntime>,

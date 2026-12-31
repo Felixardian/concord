@@ -13,6 +13,7 @@ use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
 use crate::ctx::{BuildCtx, BuildError};
 use crate::link::simple_link;
 use crate::node::Link;
+use crate::tlsmap::check_identity;
 
 fn fail(message: impl Into<String>) -> io::Error {
     io::Error::other(message.into())
@@ -119,13 +120,14 @@ pub(crate) fn build(
     opts: &HttpProxyOpts,
     ctx: &BuildCtx,
 ) -> Result<Arc<dyn Outbound>, BuildError> {
+    if opts.tls.enabled {
+        check_identity(&opts.tls, ctx)?;
+    }
     let link = simple_link(def, &opts.server, opts.port, &opts.tls, ctx)?;
     let auth = (!opts.username.is_empty() && !opts.password.is_empty())
         .then(|| (opts.username.clone(), opts.password.clone()));
     Ok(Arc::new(HttpProxy {
-        info: link
-            .egress
-            .info(def.kind.outbound_kind(), &opts.server, opts.port, false),
+        info: link.egress.info(def, &opts.server, opts.port),
         link,
         auth,
         headers: opts

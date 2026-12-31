@@ -1,5 +1,6 @@
 use std::convert::Infallible;
 
+use aws_lc_rs::constant_time::verify_slices_are_equal;
 use bytes::Bytes;
 use concord_api::{ControllerCors, StatusRanges};
 use http::header::{self, HeaderMap, HeaderValue};
@@ -104,15 +105,7 @@ pub fn is_websocket(headers: &HeaderMap) -> bool {
 }
 
 fn same(a: &str, b: &str) -> bool {
-    let (a, b) = (a.as_bytes(), b.as_bytes());
-    let max = a.len().max(b.len());
-    let mut diff = a.len() ^ b.len();
-    for i in 0..max {
-        let x = a.get(i).copied().unwrap_or(0);
-        let y = b.get(i).copied().unwrap_or(0);
-        diff |= usize::from(x ^ y);
-    }
-    diff == 0
+    verify_slices_are_equal(a.as_bytes(), b.as_bytes()).is_ok()
 }
 
 /// mihomo's `authentication`: a browser WebSocket cannot set headers, so it may

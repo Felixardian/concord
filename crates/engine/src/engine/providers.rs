@@ -110,8 +110,8 @@ impl<'a> Providers<'a> {
         provider: &Arc<RuleProvider>,
     ) -> Result<(), Failure> {
         let name = provider.handle.name();
-        let _claim = rules
-            .claim(provider)
+        let _claim = (provider.resource)
+            .claim()
             .ok_or_else(|| updating_failure(name))?;
         let outcome = rules.reported(provider, rules.pull(provider)).await;
         drop(_claim);
@@ -145,8 +145,8 @@ impl<'a> Providers<'a> {
                 return Err(update_failure(name, "not external provider"));
             }
             Found::Rule(rules, provider) => {
-                let _claim = rules
-                    .claim(&provider)
+                let _claim = (provider.resource)
+                    .claim()
                     .ok_or_else(|| updating_failure(name))?;
                 let outcome = rules.side_load(&provider, data.into_bytes()).await;
                 drop(_claim);
@@ -230,7 +230,7 @@ fn rule_provider_view(provider: &RuleProvider) -> ProviderView {
         name: provider.def.name.clone(),
         vehicle: provider.vehicle(),
         count: set.count(),
-        path: provider.path_text(),
+        path: provider.resource.path_text(),
         updated_at,
         holds: ProviderHolds::Rules {
             behavior,
@@ -265,7 +265,7 @@ pub(super) fn request_failure(err: ResourceError, provider: Option<&str>) -> Fai
     let timed_out = match &err {
         ResourceError::Status(_) => false,
         ResourceError::Fetch(fetch) => fetch.kind == FetchErrorKind::Timeout,
-        ResourceError::Other(_) | ResourceError::Load(_) => match provider {
+        ResourceError::Load(_) => match provider {
             Some(name) => return update_failure(name, err),
             None => return Failure::core(err.to_string()),
         },

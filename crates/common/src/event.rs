@@ -54,6 +54,7 @@ pub struct DnsRecord {
     pub answers: Vec<String>,
     pub rcode: String,
     pub error: String,
+    pub timed_out: bool,
     pub delay_ms: i64,
     pub time: SystemTime,
 }

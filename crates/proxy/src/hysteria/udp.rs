@@ -7,7 +7,7 @@ use bytes::Bytes;
 use concord_common::packet::{Take, poll_recv_lent};
 use concord_common::waiters::Ticket;
 use concord_common::{Address, PacketBuf, PacketSession, Tasks};
-use concord_quic::{DatagramHub, Fragment, Inbox, QuicStream, Sessions};
+use concord_quic::{DatagramHub, Fragment, Inbox, QuicStream, Registration, Sessions};
 use rand::RngExt;
 use tokio::io::AsyncReadExt;
 use tokio::task::JoinHandle;
@@ -22,13 +22,9 @@ pub(super) struct Hub {
 }
 
 impl Hub {
-    fn register(&self, id: u32) -> Option<Inbox> {
+    pub(super) fn register(&self, id: u32) -> Option<Inbox> {
         let (_, inbox) = self.sessions.register(|_| Some(id))?;
         Some(inbox)
-    }
-
-    fn remove(&self, id: u32) {
-        self.sessions.remove(id);
     }
 }
 
@@ -56,7 +52,7 @@ impl DatagramHub for Hub {
 pub(super) struct Hy1Packets {
     id: u32,
     conn: quinn::Connection,
-    hub: Arc<Hub>,
+    registration: Registration,
     incoming: InboxSlot,
     closed: Arc<AtomicBool>,
     hold: JoinHandle<()>,
@@ -68,35 +64,33 @@ impl Hy1Packets {
     /// session when it closes, and so does this side when the server closes it.
     pub(super) fn new(
         conn: quinn::Connection,
-        hub: Arc<Hub>,
+        incoming: Inbox,
         id: u32,
         control: QuicStream,
         conn_hold: Arc<dyn Send + Sync>,
         tasks: &Tasks,
-    ) -> io::Result<Self> {
-        let incoming = hub
-            .register(id)
-            .ok_or_else(|| io::Error::other("hysteria: the UDP session cannot be opened"))?;
+    ) -> Self {
+        let registration = incoming.registration();
         let closed = Arc::new(AtomicBool::new(false));
         let hold = {
-            let (hub, closed) = (hub.clone(), closed.clone());
+            let (registration, closed) = (registration.clone(), closed.clone());
             tasks.spawn(async move {
                 let mut control = control;
                 let mut sink = [0u8; 1024];
                 while matches!(control.read(&mut sink).await, Ok(n) if n > 0) {}
                 closed.store(true, Ordering::Relaxed);
-                hub.remove(id);
+                registration.release();
             })
         };
-        Ok(Hy1Packets {
+        Hy1Packets {
             id,
             conn,
-            hub,
+            registration,
             incoming: InboxSlot::new(incoming),
             closed,
             hold,
             _conn_hold: conn_hold,
-        })
+        }
     }
 
     fn send_datagram(&self, datagram: Vec<u8>) -> io::Result<()> {
@@ -190,7 +184,7 @@ impl PacketSession for Hy1Packets {
 
     fn close(&self) {
         self.closed.store(true, Ordering::Relaxed);
-        self.hub.remove(self.id);
+        self.registration.release();
     }
 }
 

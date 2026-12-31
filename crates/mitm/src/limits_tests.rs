@@ -89,8 +89,8 @@ fn pressure_tracks_effective_level_and_reports_body_shed_crossing() {
     assert_eq!(pressure.level(), PRESSURE_NONE);
     assert!(!pressure.set(PRESSURE_NO_SCRIPTS));
     assert_eq!(pressure.level(), PRESSURE_NO_SCRIPTS);
-    assert!(pressure.set(PRESSURE_NO_BODIES));
-    assert!(!pressure.set(PRESSURE_RELAY));
+    assert!(pressure.set(PRESSURE_RELAY));
+    assert!(!pressure.set(PRESSURE_RELAY + 1));
     assert_eq!(pressure.level(), PRESSURE_RELAY);
     assert!(!pressure.set(PRESSURE_NO_SCRIPTS));
     assert_eq!(pressure.level(), PRESSURE_NO_SCRIPTS);
@@ -229,7 +229,13 @@ pub(crate) fn ceilings() -> HostCeilings {
         },
         store: 1 << 20,
         module: concord_config::mitm::module::ModuleLimit::default(),
-        upstream_windows: H2WindowLimit::new(512 << 10, 1 << 20).unwrap(),
+        http: HttpCeilings {
+            http1_buffer: 64 << 10,
+            upstream_windows: H2WindowLimit::new(512 << 10, 1 << 20).unwrap(),
+            client_windows: H2WindowLimit::new(128 << 10, 512 << 10).unwrap(),
+            client_streams: 32,
+            client_send_buffer: 128 << 10,
+        },
     }
 }
 

@@ -3,7 +3,6 @@ use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
-use concord_common::Refresh;
 use concord_common::budget::DEFAULT_RESOURCE_LIMIT;
 use concord_config::provider::HttpSource;
 use concord_download::{
@@ -26,22 +25,46 @@ pub type CacheGuard = tokio::sync::OwnedMutexGuard<Option<[u8; 32]>>;
 /// A body to publish and, unless it was read from the source's own file, where it is cached.
 pub enum Payload {
     Read(Vec<u8>),
-    Downloaded(Spilled, PathBuf, Option<[u8; 32]>),
+    Downloaded(Box<Downloaded>),
     SideLoad(Vec<u8>, PathBuf),
+}
+
+pub struct Downloaded {
+    body: Spilled,
+    etag: Option<String>,
+    held: Option<[u8; 32]>,
+    asked: Revalidation,
+}
+
+impl Downloaded {
+    /// An ETag's record counts only while the file holds the body it names, so both are written
+    /// in one go, which a cancelled caller cannot split.
+    fn write(&self, home: &HomeDir) -> Result<(), ReplaceError> {
+        let (sha256, path) = (self.body.sha256(), &self.asked.path);
+        let written = if self.held == Some(sha256) && home.touch(path).is_ok() {
+            Ok(())
+        } else {
+            self.body.replace(home, path)
+        };
+        if !matches!(written, Err(ReplaceError::Kept(_))) {
+            self.asked.remember(home, sha256, self.etag.as_deref());
+        }
+        written
+    }
 }
 
 impl Payload {
     /// What tells bodies apart, so collision resistant: an equal one is not parsed again.
     pub fn sha256(&self) -> [u8; 32] {
         match self {
-            Payload::Downloaded(spilled, ..) => spilled.sha256(),
+            Payload::Downloaded(download) => download.body.sha256(),
             Payload::Read(bytes) | Payload::SideLoad(bytes, _) => Sha256::digest(bytes).into(),
         }
     }
 
     pub fn with_bytes<R>(&self, limit: u64, parse: impl FnOnce(&[u8]) -> R) -> io::Result<R> {
         match self {
-            Payload::Downloaded(spilled, ..) => Ok(parse(&spilled.bytes_bounded(limit)?)),
+            Payload::Downloaded(download) => Ok(parse(&download.body.bytes_bounded(limit)?)),
             Payload::Read(bytes) | Payload::SideLoad(bytes, _) => Ok(parse(bytes)),
         }
     }
@@ -61,12 +84,7 @@ pub async fn commit_cache(
     let home = home.clone();
     let (gate, written) = with_cache_gate(gate, move || match &*payload {
         Payload::Read(_) => Ok(()),
-        Payload::Downloaded(spilled, dest, held) => {
-            if *held == Some(spilled.sha256()) && home.touch(dest).is_ok() {
-                return Ok(());
-            }
-            spilled.replace(&home, dest)
-        }
+        Payload::Downloaded(download) => download.write(&home),
         Payload::SideLoad(bytes, dest) => home.replace_atomic(dest, bytes),
     })
     .await
@@ -75,13 +93,9 @@ pub async fn commit_cache(
             "cache commit task failed (disk state unknown): {err}"
         ))
     })?;
-    match written {
-        Ok(()) => {}
-        Err(ReplaceError::Unsynced(err)) => {
-            tracing::warn!("[Provider] {provider} cache replaced but directory sync failed: {err}")
-        }
-        Err(ReplaceError::Kept(err)) => return Err(err),
-    }
+    ReplaceError::settled(written, |err| {
+        tracing::warn!("[Provider] {provider} cache replaced but directory sync failed: {err}");
+    })?;
     Ok(gate)
 }
 
@@ -193,7 +207,7 @@ impl Revalidation {
         this
     }
 
-    fn without_condition(&self) -> Revalidation {
+    pub(crate) fn without_condition(&self) -> Revalidation {
         Revalidation {
             sent: None,
             ..self.clone()
@@ -226,7 +240,7 @@ impl Revalidation {
         Ok((head, response))
     }
 
-    async fn held(&self, home: &Arc<HomeDir>) -> Option<[u8; 32]> {
+    pub(crate) async fn held(&self, home: &Arc<HomeDir>) -> Option<[u8; 32]> {
         let (home, path, limit) = (home.clone(), self.path.clone(), self.limit);
         tokio::task::spawn_blocking(move || file_digest(&home, &path, limit))
             .await
@@ -234,47 +248,7 @@ impl Revalidation {
             .flatten()
     }
 
-    /// mihomo's `Fetcher.Update` over an `HTTPVehicle`. The file is read again before the gate is
-    /// taken, and a 304 it no longer backs is followed by a download of the whole body.
-    pub async fn run<E, Fetched, Loaded>(
-        mut self,
-        gate: &Arc<CacheGate>,
-        home: &Arc<HomeDir>,
-        download: impl Fn(Revalidation) -> Fetched,
-        load: impl FnOnce(CacheGuard, Payload) -> Loaded,
-        kept: impl FnOnce(),
-        io_error: impl Fn(io::Error) -> E,
-    ) -> Result<Refresh, E>
-    where
-        Fetched: Future<Output = Result<Response, E>>,
-        Loaded: Future<Output = Result<Refresh, E>>,
-    {
-        loop {
-            match download(self.clone()).await? {
-                Response::Body { body, etag } => {
-                    let held = self.held(home).await;
-                    let payload = Payload::Downloaded(body, self.path.clone(), held);
-                    let digest = payload.sha256();
-                    let refresh = load(gate.clone().lock_owned().await, payload).await?;
-                    self.remember(home, digest, etag).await;
-                    return Ok(refresh);
-                }
-                Response::NotModified => {
-                    if let Some(_gate) = self.keep(gate, home).await.map_err(&io_error)? {
-                        kept();
-                        return Ok(Refresh::Unchanged);
-                    }
-                    tracing::debug!(
-                        "[Provider] {} not modified, but the file is not what was published",
-                        self.path.display()
-                    );
-                    self = self.without_condition();
-                }
-            }
-        }
-    }
-
-    async fn keep(
+    pub(crate) async fn keep(
         &self,
         gate: &Arc<CacheGate>,
         home: &Arc<HomeDir>,
@@ -296,25 +270,30 @@ impl Revalidation {
         Ok(touched.is_ok().then_some(gate))
     }
 
-    /// Keeps the ETag a loaded body came with, after it is published and outside the gate: a
-    /// record counts only while the file holds the body it names.
-    pub async fn remember(&self, home: &Arc<HomeDir>, sha256: [u8; 32], etag: Option<String>) {
-        let Some(record) = self.record.clone() else {
+    pub fn payload(self, body: Spilled, etag: Option<String>, held: Option<[u8; 32]>) -> Payload {
+        Payload::Downloaded(Box::new(Downloaded {
+            body,
+            etag,
+            held,
+            asked: self,
+        }))
+    }
+
+    fn remember(&self, home: &HomeDir, sha256: [u8; 32], etag: Option<&str>) {
+        let Some(record) = &self.record else {
             return;
         };
-        let home = home.clone();
-        let kept = tokio::task::spawn_blocking(move || match etag {
+        let kept = match etag {
             Some(etag) => {
                 let text = json!({ "sha256": hex::encode(sha256), "etag": etag }).to_string();
-                home.write_private(&record, text.as_bytes())
+                home.write_private(record, text.as_bytes())
             }
-            None => match home.remove_file(&record) {
+            None => match home.remove_file(record) {
                 Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
                 removed => removed,
             },
-        })
-        .await;
-        if let Ok(Err(err)) = kept {
+        };
+        if let Err(err) = kept {
             tracing::debug!("[Provider] ETag not kept: {err}");
         }
     }

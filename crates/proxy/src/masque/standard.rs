@@ -100,12 +100,7 @@ pub(crate) fn build(
     let egress = Egress::new(&def.name, &def.common);
     let mtu = options::mtu(opts.mtu, DEFAULT_MTU);
     Ok(Arc::new(ConnectIp {
-        info: egress.info(
-            def.kind.outbound_kind(),
-            &opts.server,
-            opts.port,
-            def.common.udp,
-        ),
+        info: egress.info(def, &opts.server, opts.port),
         dialer: Arc::new(Dialer::new(def, opts, egress.clone(), mtu, ctx)?),
         inside: Inside {
             mtu,

@@ -13,7 +13,6 @@ pub(crate) const FRAME_TCP_REQUEST: u64 = 0x401;
 pub(crate) const MAX_MESSAGE: u64 = 2048;
 pub(crate) const MAX_PADDING: u64 = 4096;
 pub(crate) const MAX_UDP: usize = 4096;
-pub(crate) const MAX_RESPONSE_HEAD: usize = 1 + 8 + MAX_MESSAGE as usize + 8 + MAX_PADDING as usize;
 
 const PADDING_CHARS: &[u8] = b"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789";
 

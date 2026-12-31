@@ -6,20 +6,19 @@ use concord_common::ConnRecord;
 use concord_engine::{
     DelayTarget, Engine, GroupView, NodeStateView, NodeView, ProxyView, ProxyViews, StatusRanges,
 };
-use concord_proto::StreamPolicy;
 use concord_proto::types::{
-    ConnectionSnapshot, DelayRunEvent, GroupInfo, MeshStatus, NodeInfo, ProxyDelta, ProxyGroups,
-    Traffic,
+    ConnectionSnapshot, GroupInfo, MeshStatus, NodeInfo, ProxyDelta, ProxyGroups, Traffic,
 };
-use futures_util::stream;
+use futures_util::stream::{self, BoxStream};
 use futures_util::{FutureExt, StreamExt};
+use tokio::sync::mpsc;
 use tokio::time::{Instant, MissedTickBehavior, interval_at, sleep};
 use tokio_util::task::AbortOnDropHandle;
 
 use crate::bus::{ConnStream, EventBus};
 use crate::control::mesh::MeshBinding;
 use crate::convert;
-use crate::stream::{Delivery, EventStream, PolicyQueue, QueueStream, Subscription};
+use crate::stream::{Delivery, Subscription};
 
 const DEFAULT_INTERVAL_MS: u32 = 1000;
 const PROXY_DEBOUNCE: Duration = Duration::from_millis(250);
@@ -240,28 +239,17 @@ pub fn proxies(engine: Arc<Engine>, bus: &EventBus) -> Subscription<ProxyGroups,
     Subscription::new(Some(snapshot), events.boxed())
 }
 
-/// Ends the stream also when the engine stops the run before its `done`.
-struct CloseOnDrop(Arc<PolicyQueue<DelayRunEvent>>);
-
-impl Drop for CloseOnDrop {
-    fn drop(&mut self) {
-        self.0.close();
-    }
-}
-
-/// Tests every proxy at once, or `concurrency` at a time, and ends with `done`. Dropping the stream
-/// stops the tests that are still running.
+/// Tests the proxies `width` at a time and sends each one's name and delay. The stream ends after
+/// the last, or when the engine stops; dropping it stops the tests that are still running.
 pub fn delay_run(
     engine: Arc<Engine>,
     proxies: Vec<(String, DelayTarget)>,
     url: String,
     expected: StatusRanges,
     timeout: u64,
-    concurrency: Option<u32>,
-) -> EventStream<DelayRunEvent> {
-    let queue = PolicyQueue::new(StreamPolicy::Resync, proxies.len() + 8);
-    let sink = CloseOnDrop(queue.clone());
-    let width = concurrency.map_or(usize::MAX, |width| width.max(1) as usize);
+    width: usize,
+) -> BoxStream<'static, (String, i32)> {
+    let (sink, delays) = mpsc::unbounded_channel();
     let driver = engine.tasks().spawn(async move {
         let test = engine.prepare_delay(&url, expected, timeout);
         let mut results = stream::iter(proxies)
@@ -271,15 +259,15 @@ pub fn delay_run(
             })
             .buffer_unordered(width);
         while let Some(result) = results.next().await {
-            sink.0.push(DelayRunEvent::Result {
-                name: result.name,
-                url: result.url,
-                value: result.value,
-            });
+            let _ = sink.send((result.name, result.value));
         }
-        sink.0.push(DelayRunEvent::Done);
     });
-    QueueStream::new(queue, AbortOnDropHandle::new(driver)).boxed()
+    let run = (delays, AbortOnDropHandle::new(driver));
+    stream::unfold(run, |(mut delays, driver)| async move {
+        let delay = delays.recv().await?;
+        Some((delay, (delays, driver)))
+    })
+    .boxed()
 }
 
 #[cfg(test)]
@@ -294,9 +282,10 @@ mod tests {
             name.clone(),
             ProxyView::Node(NodeView {
                 name,
-                kind,
+                kind: kind.into(),
                 provider: provider.map(Arc::from),
                 dialer_proxy: None,
+                unavailable: None,
             }),
         )
     }

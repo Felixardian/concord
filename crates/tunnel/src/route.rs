@@ -21,6 +21,7 @@ use rand::seq::IndexedRandom;
 use tokio::time::timeout;
 
 use crate::flow::FlowState;
+use crate::intercept::Reject;
 use crate::runtime::{LiveOptions, Runtime};
 
 /// A script's own requests go out as the core's, which are not asked, so no rule script
@@ -195,6 +196,14 @@ impl Decision {
             let exit = concord_group::node_exit(info);
             format!("{:?} {:?} {exit}", self.chain, self.provider_chain)
         })
+    }
+
+    pub(crate) fn reject(&self) -> Option<Reject> {
+        match self.leaf.info().kind {
+            OutboundKind::Reject => Some(Reject::Reply),
+            OutboundKind::RejectDrop => Some(Reject::Drop),
+            _ => None,
+        }
     }
 
     pub(crate) fn pending(mut self, http_pending: bool) -> Self {

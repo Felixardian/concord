@@ -4,7 +4,7 @@ use std::pin::Pin;
 use std::sync::Arc;
 use std::time::Duration;
 
-use concord_common::mesh::{CONTROL_TIMEOUT, MeshPing};
+use concord_common::mesh::{CONTROL_TIMEOUT, MeshLoginBy, MeshPing};
 use concord_common::{BoxStream, Tasks};
 use concord_proxy::stack::{DirectRx, RxReturn};
 use concord_tailscale::{IdentityEpoch, Traffic};
@@ -73,9 +73,9 @@ impl ManagedNode {
         }
     }
 
-    fn login(&self) -> Answer<()> {
+    fn login(&self, by: MeshLoginBy) -> Answer<()> {
         match self {
-            Self::Tailnet(node, _) => Box::pin(node.login()),
+            Self::Tailnet(node, _) => Box::pin(node.login(by)),
             #[cfg(any(test, feature = "test-support"))]
             Self::Test(node) => node.login(),
         }
@@ -106,17 +106,13 @@ impl ManagedNode {
     }
 }
 
-pub(super) struct Launch {
-    pub(super) bridge: Arc<Bridge>,
-}
-
-impl Launch {
+impl Bridge {
     pub(super) fn spawn(start: Start, config: StartConfig, tasks: &Tasks) -> Option<Arc<Self>> {
-        let (name, stop) = (start.name.clone(), start.attempt.stop.clone());
+        let stop = start.attempt.stop.clone();
         Self::spawn_with(start, tasks, |bridge| {
             let env = Arc::new(config.env);
             let sink = bridge.clone();
-            let (node, rx) = TailnetNode::start(name, config.node, env.clone(), tasks, &stop, sink);
+            let (node, rx) = TailnetNode::start(config.node, env.clone(), tasks, &stop, sink);
             (ManagedNode::Tailnet(node, env), rx)
         })
     }
@@ -128,45 +124,27 @@ impl Launch {
     ) -> Option<Arc<Self>> {
         let (bridge, desired, exit) = Bridge::new(start);
         let rx = bridge.attempt().node.launch(|| create(&bridge))?;
-        Some(Self::spawn_supervise(bridge, rx, desired, tasks, exit))
-    }
-
-    fn spawn_supervise(
-        bridge: Arc<Bridge>,
-        rx: Box<dyn DirectRx>,
-        desired: watch::Receiver<VersionedTarget>,
-        tasks: &Tasks,
-        exit: AttemptExit,
-    ) -> Arc<Self> {
-        let launch = Arc::new(Launch {
-            bridge: bridge.clone(),
-        });
-        let owner = tasks.clone();
         tasks.spawn_to_end(supervise(
-            bridge,
+            bridge.clone(),
             rx,
             desired,
-            owner,
+            tasks.clone(),
             exit.into_supervisor(),
         ));
-        launch
-    }
-
-    pub(super) fn last_complaint(&self) -> Option<String> {
-        self.bridge.last_complaint()
+        Some(bridge)
     }
 
     fn node(&self) -> &NodeSlot {
-        &self.bridge.attempt().node
+        &self.attempt().node
     }
 
     pub(super) fn link_changed(&self) {
         let _ = self.node().with(ManagedNode::link_changed);
     }
 
-    pub(super) async fn login(&self) -> io::Result<()> {
+    pub(super) async fn login(&self, by: MeshLoginBy) -> io::Result<()> {
         let deadline = tokio::time::Instant::now() + CONTROL_TIMEOUT;
-        self.ask(deadline, ManagedNode::login).await
+        self.ask(deadline, |node| node.login(by)).await
     }
 
     pub(super) async fn ping(
@@ -195,16 +173,16 @@ impl Launch {
     /// with the attempt, and with no wait of ours: a node that has taken a logout goes on with
     /// it, so the node is what bounds it.
     pub(super) async fn logout(&self) -> io::Result<()> {
-        let run = self.bridge.target();
+        let run = self.target();
         let answer = self.node().with(ManagedNode::logout)?;
         tokio::select! {
             res = answer => {
                 if res.is_ok() {
-                    self.bridge.leave(&run);
+                    self.leave(&run);
                 }
                 res
             }
-            () = self.bridge.attempt().stop.cancelled() => {
+            () = self.attempt().stop.cancelled() => {
                 Err(io::Error::from(io::ErrorKind::BrokenPipe))
             }
         }
@@ -253,8 +231,7 @@ impl ActiveStack {
         self.tunnel.request_stop();
         if !self.tunnel.wait_driver_stopped_until(deadline).await {
             tracing::warn!(
-                "[Tailscale]({}) stack driver did not finish stop within {}s",
-                self.tunnel.bridge().name(),
+                "[Tailscale] stack driver did not finish stop within {}s",
                 SWAP_GRACE.as_secs()
             );
             return None;
@@ -272,12 +249,11 @@ enum Held {
 
 async fn reclaim(
     old: ActiveStack,
-    bridge: &Bridge,
     stop: &CancellationToken,
     lost_msg: &'static str,
 ) -> Result<Held, ExitReason> {
     let Some(rx) = old.teardown().await else {
-        tracing::warn!("[Tailscale]({}) {lost_msg}; failing node", bridge.name());
+        tracing::warn!("[Tailscale] {lost_msg}; failing node");
         return Err(ExitReason::HandoverLost(lost_msg));
     };
     if stop.is_cancelled() {
@@ -334,7 +310,7 @@ async fn supervise(
             Wanted::NeedsLogin(_) => {
                 if let Held::Stack(old) = held {
                     let lost = "receive handover failed during login teardown";
-                    match reclaim(old, &bridge, stop, lost).await {
+                    match reclaim(old, stop, lost).await {
                         Ok(source) => held = source,
                         Err(why) => break (why, None),
                     }
@@ -353,7 +329,7 @@ async fn supervise(
                         Held::Source(rx) => rx,
                         Held::Stack(old) => {
                             let lost = "receive handover failed during stack swap";
-                            match reclaim(old, &bridge, stop, lost).await {
+                            match reclaim(old, stop, lost).await {
                                 Ok(source) => held = source,
                                 Err(why) => break (why, None),
                             }
@@ -380,10 +356,7 @@ async fn supervise(
         match await_supervise_wake(stop, &mut held, &mut desired).await {
             SuperviseWake::Stop => break (ExitReason::SupervisorDropped, Some(held)),
             SuperviseWake::StackExited(why) => {
-                tracing::warn!(
-                    "[Tailscale]({}) active stack exited: {why:?}; failing generation",
-                    bridge.name()
-                );
+                tracing::warn!("[Tailscale] active stack exited: {why:?}; failing generation");
                 break (why, Some(held));
             }
             SuperviseWake::Desired => {}
@@ -408,7 +381,6 @@ pub(super) mod tests {
     use std::sync::atomic::{AtomicU64, Ordering};
     use std::task::{Context, Wake, Waker};
 
-    use concord_common::SockOpts;
     use concord_common::sync::lock;
 
     use super::*;
@@ -420,25 +392,21 @@ pub(super) mod tests {
     struct MockHarness {
         slot: TailnetSlot,
         attempt: Attempt,
-        launch: Arc<Launch>,
+        launch: Arc<Bridge>,
         state: Arc<TestState>,
         bridge: Arc<Bridge>,
     }
 
     fn mock_harness(tasks: &Tasks, state: Arc<TestState>) -> MockHarness {
-        let (start, slot, attempt, node_tasks) = crate::tunnel::tests::test_start_fixture(
-            "ts",
-            PathBuf::from("/tmp/launch-mock"),
-            tasks,
-        );
+        let (start, slot, attempt, node_tasks) =
+            crate::tunnel::tests::test_start_fixture(PathBuf::from("/tmp/launch-mock"), tasks);
         let generation = attempt.generation;
         let launch =
-            Launch::spawn_with(start, &node_tasks, |_| TestNode::new(state.clone()).ready())
+            Bridge::spawn_with(start, &node_tasks, |_| TestNode::new(state.clone()).ready())
                 .unwrap();
-        let bridge = launch.bridge.clone();
+        let bridge = launch.clone();
         assert!(matches!(
             slot.apply(SlotEvent::RegisterLaunch {
-                id: 1,
                 generation,
                 launch: launch.clone(),
             }),
@@ -823,8 +791,8 @@ pub(super) mod tests {
             DirReceipts::default(),
             tracked.tasks.clone(),
         );
-        let gen_env = GenerationEnv::new(test_env(), SockOpts::default());
-        let (mut attempt, node_tasks) = Attempt::new(1, &tracked.tasks);
+        let gen_env = GenerationEnv::new(test_env());
+        let (mut attempt, node_tasks) = Attempt::new(&tracked.tasks);
         let ApplyResult::Started { generation, .. } = slot.apply(SlotEvent::Start(StartRequest {
             attempt: attempt.clone(),
             gen_env: gen_env.clone(),
@@ -835,19 +803,18 @@ pub(super) mod tests {
         attempt.generation = generation;
         let exit = AttemptExit::for_start(slot.clone(), attempt.clone());
         let start = Start {
-            name: "ts".into(),
             gen_env,
             slot: slot.clone(),
             attempt: attempt.clone(),
             exit,
             platform: crate::testing::test_platform(),
         };
-        // Cancel parent `Tasks` BEFORE `Launch::spawn_with` spawns `supervise` so the future is
+        // Cancel parent `Tasks` BEFORE `Bridge::spawn_with` spawns `supervise` so the future is
         // dropped before its first poll; pre-constructed `AttemptExit` must still fail
         // the slot and drop the node off-thread.
         tracked.token.cancel();
         let _launch =
-            Launch::spawn_with(start, &node_tasks, |_| TestNode::new(state.clone()).ready())
+            Bridge::spawn_with(start, &node_tasks, |_| TestNode::new(state.clone()).ready())
                 .unwrap();
         let receipt = attempt.receipt.clone();
         crate::testing::wait_stopped(vec![receipt.clone()]).await;

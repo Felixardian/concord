@@ -79,7 +79,7 @@ async fn a_shutdown_that_joined_a_teardown_leaves_the_next_lifetimes_pressure() 
         concord_common::pressure::memory_pressure(),
         MemoryPressure::Critical
     );
-    assert_eq!(fx.engine.mitm().pressure(), 3);
+    assert_eq!(fx.engine.mitm().pressure(), 2);
     fx.engine.shutdown().await;
 }
 

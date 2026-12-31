@@ -36,22 +36,21 @@ fn assert_reported(text: &str, level: Level, code: &'static str, path: &str) {
 
 #[test]
 fn what_changes_where_traffic_goes_or_which_nodes_work_is_a_warning() {
-    let groups = format!(
-        "{NODES}proxy-groups:\n  - {{name: mixed, type: select, proxies: [a, ts]}}\n  \
-         - {{name: only, type: select, proxies: [ts]}}\n  \
-         - {{name: dflt, type: select, proxies: [a, ts], default-selected: ts}}\n"
+    let used = format!(
+        "{NODES}  - {{name: b, type: socks5, server: 127.0.0.1, port: 1, dialer-proxy: ts}}\n\
+         proxy-groups:\n  - {{name: g, type: select, proxies: [a, ts], default-selected: ts}}\n"
     );
-    for (code, path) in [
-        ("proxy_quarantined", "proxies.ts"),
-        ("group_members_dropped", "proxy-groups.mixed"),
-        ("group_refused", "proxy-groups.only"),
-        ("group_default_ignored", "proxy-groups.dflt"),
-    ] {
-        assert_reported(&groups, Level::Warning, code, path);
-    }
-    let chained = "proxies:\n  - {name: ts, type: zerotier}\n  \
-                   - {name: b, type: socks5, server: 127.0.0.1, port: 1, dialer-proxy: ts}\n";
-    assert_reported(chained, Level::Warning, "proxy_quarantined", "proxies.b");
+    let found = levels(&used);
+    let of_the_node = (
+        Level::Warning,
+        "proxy_unavailable",
+        "proxies.ts".to_string(),
+    );
+    assert_eq!(
+        found,
+        [of_the_node],
+        "one warning, and none for what names it"
+    );
     assert_reported(
         "proxy-providers:\n  sub:\n    type: inline\n    override:\n      override-expr: ['.udp = true']\n",
         Level::Warning,

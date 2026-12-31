@@ -382,6 +382,17 @@ fn a_stash_override_reads_with_its_arguments() {
 }
 
 #[test]
+fn a_stash_nameserver_policy_with_a_bad_entry_changes_nothing() {
+    let def = read(
+        "dns:\n  nameserver-policy:\n    a.example: 192.0.2.1\n    b.example: []\n",
+        &[],
+    );
+    assert_eq!(ignored(&def), [(2, IgnoreReason::Unreadable)]);
+    assert!(def.network.is_empty());
+    assert_eq!(def.network.nameserver_policy, []);
+}
+
+#[test]
 fn a_stash_override_with_a_bracketed_line_is_not_read_as_surge() {
     let def = read("http:\n  mitm:\n    [a.test]\n", &[]);
     assert_eq!(def.format, ModuleFormat::Stash);

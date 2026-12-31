@@ -13,17 +13,17 @@ use super::super::hello::{
     HelloAlpn, HelloParams, SESSION_ID_LEN, SESSION_ID_OFFSET, build_client_hello,
 };
 use super::{
-    HS_FINISHED, HandshakeCore, HybridShare, SessionIdSealer, parse_server_hello,
-    read_server_hello, seal_reality,
+    HandshakeCore, HybridShare, SessionIdSealer, parse_server_hello, read_server_hello,
+    seal_reality,
 };
 use crate::RealityOptions;
 use crate::error::refused;
 use crate::fingerprints::{GROUP_X25519, GROUP_X25519_MLKEM768, KeyShareKind};
 use crate::record_io::RecordIo;
+use crate::tls13::flight::finished_message;
 use crate::tls13::schedule::{
-    CT_HANDSHAKE, HandshakeSecrets, Hash, RecordKey, Suite, finished_verify_data, handshake_secrets,
+    CT_HANDSHAKE, HandshakeSecrets, Hash, RecordKey, Suite, handshake_secrets,
 };
-use crate::tls13::wire::put_u24;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ClientAuthOutcome {
@@ -307,11 +307,7 @@ pub(crate) struct Handshake<'a> {
 
 impl Handshake<'_> {
     pub(crate) fn client_finished(&self) -> Vec<u8> {
-        let mut finished = vec![HS_FINISHED];
-        let verify_data = finished_verify_data(self.hash, &self.secrets.client, &self.transcript);
-        put_u24(&mut finished, verify_data.len());
-        finished.extend_from_slice(&verify_data);
-        finished
+        finished_message(self.hash, &self.secrets.client, &self.transcript)
     }
 
     #[cfg(test)]

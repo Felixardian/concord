@@ -3,6 +3,7 @@
 
 use std::io::IoSlice;
 use std::iter;
+use std::num::NonZeroU16;
 
 use ts_packet::PacketMut;
 
@@ -20,8 +21,6 @@ const CWR: u8 = 0x80;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
 pub(crate) enum SegmentError {
-    #[error("no segment size")]
-    NoSegmentSize,
     #[error("not an IP packet")]
     NotIp,
     #[error("IP header does not describe the packet")]
@@ -40,14 +39,11 @@ pub(crate) enum SegmentError {
 pub(super) fn split(
     head: &[u8],
     payload: &[IoSlice<'_>],
-    size: u16,
+    size: NonZeroU16,
     into: &mut Vec<PacketMut>,
 ) -> Result<(), SegmentError> {
-    if size == 0 {
-        return Err(SegmentError::NoSegmentSize);
-    }
     let frame = Frame::read(head, payload.iter().map(|part| part.len()).sum())?;
-    let size = usize::from(size);
+    let size = usize::from(size.get());
     let mut parts = iter::once(frame.first).chain(payload.iter().map(|part| &**part));
     let mut part: &[u8] = &[];
     into.reserve(frame.payload.div_ceil(size));
@@ -354,7 +350,7 @@ pub(super) mod tests {
             let (head, rest) = parts.split_first().unwrap();
             let rest: Vec<IoSlice<'_>> = rest.iter().map(|part| IoSlice::new(part)).collect();
             let mut out = Vec::new();
-            split(head, &rest, size, &mut out).unwrap();
+            split(head, &rest, NonZeroU16::new(size).unwrap(), &mut out).unwrap();
             let room = |packet: &PacketMut| packet.capacity() - packet.len();
             assert!(out.iter().all(|packet| room(packet) >= 32));
             let plain = out.iter_mut().map(|packet| contents(packet).to_vec());
@@ -484,26 +480,24 @@ pub(super) mod tests {
             (tcp(V4, ACK, 1, 0, 0), SegmentError::NoPayload),
         ];
         let mut out = Vec::new();
+        let size = NonZeroU16::new(50).unwrap();
         for (packet, why) in cases {
-            assert_eq!(split(&packet, &[], 50, &mut out), Err(why));
+            assert_eq!(split(&packet, &[], size, &mut out), Err(why));
         }
-        assert_eq!(
-            split(&good, &[], 0, &mut out),
-            Err(SegmentError::NoSegmentSize)
-        );
         assert!(out.is_empty());
     }
 
     #[test]
     fn a_changed_byte_never_panics() {
+        let size = NonZeroU16::new(7).unwrap();
         for good in [tcp(V4, ACK, 1, 0, 100), udp(V6, &payload(100))] {
             for at in 0..good.len().min(80) {
                 for byte in [0, 1, 0x0f, 0x45, 0x60, 0xf0, 0xff] {
                     let mut packet = good.clone();
                     packet[at] = byte;
-                    let _ = split(&packet, &[], 7, &mut Vec::new());
+                    let _ = split(&packet, &[], size, &mut Vec::new());
                     packet.truncate(at);
-                    let _ = split(&packet, &[], 7, &mut Vec::new());
+                    let _ = split(&packet, &[], size, &mut Vec::new());
                 }
             }
         }

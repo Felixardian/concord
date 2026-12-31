@@ -38,6 +38,7 @@ pub struct Claims {
 pub struct LeftOut {
     pub route: String,
     pub link: String,
+    net: (IpAddr, u8),
 }
 
 #[derive(Debug)]
@@ -66,6 +67,16 @@ impl Route {
     fn overlaps(&self, net: IpAddr, bits: u8) -> bool {
         same_net(self.net, net, self.bits.min(bits))
     }
+}
+
+fn networks<'a>(
+    own: &'a [IpAddr],
+    links: &'a [(IpAddr, u8)],
+) -> impl Iterator<Item = (IpAddr, u8)> + Clone + 'a {
+    links
+        .iter()
+        .filter_map(|(addr, bits)| normal(*addr, *bits))
+        .filter(|(addr, bits)| *bits > 0 && !own.contains(addr))
 }
 
 fn canonical(name: &str) -> String {
@@ -117,11 +128,7 @@ impl Claims {
             .iter()
             .flat_map(|own| own.addrs.iter().map(|addr| unmap(*addr)))
             .collect();
-        let links = links
-            .iter()
-            .filter_map(|(addr, bits)| normal(*addr, *bits))
-            .filter(|(addr, bits)| *bits > 0 && !own_addrs.contains(addr));
-        let links: Vec<(IpAddr, u8)> = links.collect();
+        let links: Vec<(IpAddr, u8)> = networks(&own_addrs, links).collect();
         let mut left_out = Vec::new();
         let mut peers = HashMap::new();
         let mut routes = Vec::new();
@@ -149,6 +156,7 @@ impl Claims {
                     Some((addr, bits)) => left_out.push(LeftOut {
                         route: format!("{text} of {name}"),
                         link: format!("{addr}/{bits}"),
+                        net: (net, route.bits),
                     }),
                     None => routes.push(route),
                 }
@@ -168,6 +176,25 @@ impl Claims {
             links,
             offered,
         }
+    }
+
+    pub(crate) fn on_networks_of(&self, links: &[(IpAddr, u8)]) -> bool {
+        let mut now = networks(&self.own, links);
+        let same =
+            |(a, bits): (IpAddr, u8), (b, len): (IpAddr, u8)| bits == len && same_net(a, b, bits);
+        let gone = |held: &(IpAddr, u8)| !now.clone().any(|link| same(link, *held));
+        !self.links.iter().any(gone)
+            && now.all(|link| self.links.iter().any(|held| same(link, *held)))
+    }
+
+    /// Whether the device's own networks decide who has `ip`, which these claims say is `held`.
+    pub(crate) fn hangs_on_links(&self, ip: IpAddr, held: bool) -> bool {
+        (held || !self.left_out.is_empty()) && self.offered(ip)
+    }
+
+    pub(crate) fn overlapped(&self, ip: IpAddr) -> bool {
+        let holds = |left: &LeftOut| same_net(left.net.0, unmap(ip), left.net.1);
+        self.left_out.iter().any(holds)
     }
 
     pub(crate) fn remember_offered(&mut self, earlier: &Claims) {

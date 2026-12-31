@@ -15,17 +15,17 @@ use super::replay::JlsReplays;
 use crate::ciphers::aes_gcm_hardware;
 use crate::error::invalid_data;
 use crate::fingerprints::{GROUP_P256, GROUP_X25519, GROUP_X25519_MLKEM768};
+use crate::record::RecordStream;
 use crate::server::ServeOutcome;
 use crate::tls13::finish::{FinishedDue, client_finished_direct};
-use crate::tls13::flight::{AwaitingFinished, ServerFlight, TrafficSecrets};
+use crate::tls13::flight::{AwaitingFinished, ServerFlight, ServerSigner, TrafficSecrets};
 use crate::tls13::schedule::{CHANGE_CIPHER_SPEC, CT_HANDSHAKE, RecordKey, Suite};
 use crate::tls13::share::server_share;
-use crate::tls13::stream::Tls13Stream;
 use crate::tls13::wire::{
-    HS_NEW_SESSION_TICKET, HS_SERVER_HELLO, handshake_record, put_len16, put_u24,
+    HS_NEW_SESSION_TICKET, HS_SERVER_HELLO, handshake_message, handshake_record, put_extension,
+    put_len16, put_u24, put_vec16,
 };
 
-pub(super) const SIG_ECDSA_P256_SHA256: u16 = 0x0403;
 /// TLS alert descriptions of RFC 8446 §6.2, which QUIC carries as `0x100 + alert` (RFC 9001 §4.8).
 const ALERT_HANDSHAKE_FAILURE: u8 = 40;
 const ALERT_ILLEGAL_PARAMETER: u8 = 47;
@@ -39,7 +39,6 @@ const TICKET_BASE_LEN: usize = 73;
 /// The groups of `jls-tls` `defaults.go:16-21` that real clients send a key share for, in its
 /// preference order.
 const SERVER_GROUPS: [u16; 3] = [GROUP_X25519_MLKEM768, GROUP_X25519, GROUP_P256];
-const CHACHA20_POLY1305: u16 = 0x1303;
 /// `jls-tls` `common.go:68` `maxUselessRecords = 16`.
 const MAX_USELESS: usize = 16;
 
@@ -55,7 +54,7 @@ pub struct JlsServerOptions {
 
 /// An authenticated TCP JLS connection past TLS 1.3 Finished.
 pub struct JlsAccepted {
-    pub stream: Tls13Stream,
+    pub stream: RecordStream,
     pub user: Arc<str>,
 }
 
@@ -211,7 +210,7 @@ impl JlsCore {
                 ))?,
             ),
         };
-        if !hello.signature_algorithms.contains(&SIG_ECDSA_P256_SHA256) {
+        if !hello.signature_algorithms.contains(&self.cert.scheme()) {
             return Err(post_auth(
                 ALERT_HANDSHAKE_FAILURE,
                 "JLS: no usable signature algorithm",
@@ -343,7 +342,7 @@ impl JlsServer {
 /// The client's order, except that a machine without AES-GCM hardware takes ChaCha20-Poly1305
 /// whenever it is offered.
 fn pick_suite(offered: &[u16], aes_gcm_hardware: bool) -> Option<Suite> {
-    if !aes_gcm_hardware && offered.contains(&CHACHA20_POLY1305) {
+    if !aes_gcm_hardware && offered.contains(&Suite::ChaCha20Poly1305.id()) {
         return Some(Suite::ChaCha20Poly1305);
     }
     offered.iter().find_map(|&id| Suite::from_id(id))
@@ -408,14 +407,11 @@ fn build_server_hello(
     share: &[u8],
 ) -> io::Result<Vec<u8>> {
     let mut exts = Vec::new();
-    exts.extend_from_slice(&EXT_SUPPORTED_VERSIONS.to_be_bytes());
-    put_len16(&mut exts, 2)?;
-    exts.extend_from_slice(&TLS13.to_be_bytes());
+    put_extension(&mut exts, EXT_SUPPORTED_VERSIONS, &TLS13.to_be_bytes())?;
     exts.extend_from_slice(&EXT_KEY_SHARE.to_be_bytes());
     put_len16(&mut exts, 4 + share.len())?;
     exts.extend_from_slice(&group.to_be_bytes());
-    put_len16(&mut exts, share.len())?;
-    exts.extend_from_slice(share);
+    put_vec16(&mut exts, share)?;
 
     let sid_len = u8::try_from(session_id.len()).map_err(|_| invalid_data("JLS: session id"))?;
     let mut body = Vec::with_capacity(2 + 32 + 1 + session_id.len() + 2 + 1 + 2 + exts.len());
@@ -425,14 +421,8 @@ fn build_server_hello(
     body.extend_from_slice(session_id);
     body.extend_from_slice(&cipher_suite.to_be_bytes());
     body.push(0);
-    put_len16(&mut body, exts.len())?;
-    body.extend_from_slice(&exts);
-
-    let mut message = Vec::with_capacity(4 + body.len());
-    message.push(HS_SERVER_HELLO);
-    put_u24(&mut message, body.len());
-    message.extend_from_slice(&body);
-    Ok(message)
+    put_vec16(&mut body, &exts)?;
+    Ok(handshake_message(HS_SERVER_HELLO, &body))
 }
 
 /// Builds EncryptedExtensions body in Go's exact order (`handshake_messages.go:1012-1053`):
@@ -455,13 +445,10 @@ fn build_encrypted_extensions(
         exts.extend_from_slice(proto.as_bytes());
     }
     if let Some(params) = quic_transport_params {
-        exts.extend_from_slice(&EXT_QUIC_TRANSPORT_PARAMETERS.to_be_bytes());
-        put_len16(&mut exts, params.len())?;
-        exts.extend_from_slice(params);
+        put_extension(&mut exts, EXT_QUIC_TRANSPORT_PARAMETERS, params)?;
     }
     if server_name_ack {
-        exts.extend_from_slice(&EXT_SERVER_NAME.to_be_bytes());
-        exts.extend_from_slice(&[0, 0]);
+        put_extension(&mut exts, EXT_SERVER_NAME, &[])?;
     }
     Ok(exts)
 }
@@ -481,11 +468,13 @@ pub(super) fn build_new_session_ticket(hash_len: usize) -> io::Result<Vec<u8>> {
     message.extend_from_slice(&TICKET_LIFETIME_SECS.to_be_bytes());
     message.extend_from_slice(&age_add);
     message.push(0);
-    put_len16(&mut message, label.len())?;
-    message.extend_from_slice(&label);
+    put_vec16(&mut message, &label)?;
     message.extend_from_slice(&[0, 0]);
     Ok(message)
 }
+
+#[cfg(test)]
+mod message_tests;
 
 #[cfg(test)]
 mod tests {
@@ -496,6 +485,7 @@ mod tests {
     };
     use tokio::io::{AsyncReadExt, AsyncWriteExt, duplex};
 
+    use super::super::cert::SCHEME_ECDSA_P256_SHA256;
     use super::*;
     use crate::tls13::schedule::CT_CHANGE_CIPHER_SPEC;
     use crate::{ClientFingerprint, TlsConnector, TlsOptions, TrustStore};
@@ -571,7 +561,7 @@ mod tests {
             panic!("expected established JLS connection");
         };
         assert_eq!(&*accepted.user, "alice");
-        assert_eq!(accepted.stream.negotiated_alpn(), Some(b"h2".as_slice()));
+        assert_eq!(accepted.stream.alpn(), Some(b"h2".as_slice()));
 
         client.write_all(b"ping-jls").await.unwrap();
         client.flush().await.unwrap();
@@ -868,7 +858,7 @@ mod tests {
         let mut ch = raw_client_hello(
             "jls.test",
             (GROUP_X25519, key.compute_public_key().unwrap().as_ref()),
-            &[SIG_ECDSA_P256_SHA256],
+            &[SCHEME_ECDSA_P256_SHA256],
             true,
         );
         auth.seal(&mut ch).unwrap();
@@ -977,7 +967,7 @@ mod tests {
             let mut ch = raw_client_hello(
                 "jls.test",
                 (GROUP_X25519, key.compute_public_key().unwrap().as_ref()),
-                &[SIG_ECDSA_P256_SHA256],
+                &[SCHEME_ECDSA_P256_SHA256],
                 false,
             );
             auth.seal(&mut ch).unwrap();
@@ -1026,7 +1016,7 @@ mod tests {
                     GROUP_X25519,
                     secret_key.compute_public_key().unwrap().as_ref(),
                 ),
-                &[SIG_ECDSA_P256_SHA256],
+                &[SCHEME_ECDSA_P256_SHA256],
                 offer_psk_dhe,
             );
             auth.seal(&mut ch).unwrap();

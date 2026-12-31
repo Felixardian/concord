@@ -317,10 +317,7 @@ fn publish(options: &Options, built: &Built) -> Result<(), String> {
     let staged = staging.join(name);
     fs::copy(&built.core, &staged).map_err(at(&built.core))?;
     let bytes = fs::read(&staged).map_err(at(&staged))?;
-    let hash: String = Sha256::digest(&bytes)
-        .iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect();
+    let hash = hex::encode(Sha256::digest(&bytes));
     let destination = out.join(name);
     if !published(&destination, &staged, &bytes) {
         fs::rename(&staged, &destination).map_err(at(&destination))?;

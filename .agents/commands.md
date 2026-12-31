@@ -97,12 +97,11 @@ Size every run to the change; none of the steps below runs the full gate.
 
 ## The Full Gate
 
-`main` takes a commit only when the jobs of `.github/workflows/ci.yaml` pass; Test Scope says what a change runs before
-that. Those jobs are the gate's command list: each runs with `--locked` and fails if it changed a tracked file, and
+The jobs of `.github/workflows/ci.yaml` are the gate's command list; Test Scope says what a change runs itself, and what
+follows when a job fails. Each job runs with `--locked` and fails if it changed a tracked file, and
 `cargo xtask <command>` runs locally what a job runs as `cargo run --locked -p xtask -- <command>`. The weekly workflows
 beside it run what is too slow or too noisy for every change, and each can be started by hand; a `toolchain-drift.yaml`
-failure means bump `rust-toolchain.toml`, and `bench-smoke.yaml`'s numbers are not read. Run the clippy of every
-platform whose code the change touches.
+failure means bump `rust-toolchain.toml`, and `bench-smoke.yaml`'s numbers are not read.
 
 - `cargo test --workspace` also runs xtask's source checks, which `rules.md` describes where each rule lives; a
   failure says what to do. After adding or changing a tunable,

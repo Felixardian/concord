@@ -303,20 +303,16 @@ impl BoringConnector {
     ) -> io::Result<TlsConn> {
         let slot = LogSlot::default();
         let mut stream = self
-            .handshake(name, RecordIo::new(io), Some(slot.clone()))
+            .handshake(name, RecordIo::new(io), slot.clone())
             .await?;
         stream.flush().await?;
         let Some((keys, alpn)) = handoff(stream.ssl(), &slot)? else {
             return Ok(TlsConn::Boring(Box::new(stream)));
         };
-        let placeholder: BoxStream = Box::new(tokio::io::duplex(1).0);
-        let io = std::mem::replace(stream.get_mut(), RecordIo::new(placeholder));
-        Ok(TlsConn::Record(Box::new(RecordStream::new(
-            io,
+        Ok(TlsConn::Record(Box::new(take_record(
+            &mut stream,
             keys,
             alpn,
-            Vec::new(),
-            Vec::new(),
         ))))
     }
 
@@ -327,7 +323,7 @@ impl BoringConnector {
     ) -> io::Result<TlsConn> {
         let slot = LogSlot::default();
         let mut stream = self
-            .handshake(name, RecordIo::new(io), Some(slot.clone()))
+            .handshake(name, RecordIo::new(io), slot.clone())
             .await?;
         stream.flush().await?;
         Ok(TlsConn::Buffered(crate::buffered::BufferedTls::boring(
@@ -344,14 +340,14 @@ impl BoringConnector {
     where
         S: AsyncRead + tokio::io::AsyncWrite + Unpin + fmt::Debug,
     {
-        self.handshake(name, io, None).await
+        self.handshake(name, io, LogSlot::default()).await
     }
 
     async fn handshake<S>(
         &self,
         name: ServerName<'static>,
         io: S,
-        log: Option<LogSlot>,
+        log: LogSlot,
     ) -> io::Result<tokio_boring::SslStream<S>>
     where
         S: AsyncRead + tokio::io::AsyncWrite + Unpin + fmt::Debug,
@@ -362,9 +358,7 @@ impl BoringConnector {
             failure: Mutex::new(None),
         });
         ssl.set_ex_data(self.index, cx.clone());
-        if let Some(slot) = log {
-            ssl.set_ex_data(self.log, slot);
-        }
+        ssl.set_ex_data(self.log, log);
         if let ServerName::DnsName(dns) = &name {
             ssl.set_hostname(dns.as_ref()).map_err(io::Error::other)?;
         }
@@ -450,6 +444,17 @@ fn record_state(ssl: &SslRef, key_block: bool) -> RecordState {
         closed: !ssl.shutdown_state().is_empty(),
         key_block: key_block.then(|| ssl.key_block().ok()).flatten(),
     }
+}
+
+/// Moves the transport under BoringSSL's stream to the native record engine.
+pub(crate) fn take_record(
+    stream: &mut BoringStream,
+    keys: Keys,
+    alpn: Option<Vec<u8>>,
+) -> RecordStream {
+    let placeholder: BoxStream = Box::new(tokio::io::duplex(1).0);
+    let io = std::mem::replace(stream.get_mut(), RecordIo::new(placeholder));
+    RecordStream::new(io, keys, alpn, Vec::new(), Vec::new())
 }
 
 /// The record keys to carry on without BoringSSL; None keeps BoringSSL's stream.

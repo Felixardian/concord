@@ -113,10 +113,11 @@ Concord already takes these from the references; keep them unless the reference 
   (`stack_go_tcp_input.go:1281-1297`, `stack_go_dial.go:124-137`), ACKs leave at the end of a pass until 256 KiB was
   received and then wait for a reply or the 25 ms tick below `min(2 * mss, receive_capacity / 2)`
   (`stack_go_tcp_input.go:36-37`, `:884`, `stack_go_conn.go:368-374`), receive starts at 64 KiB and grows to 4 MiB,
-  transmit is fixed at 2 MiB (`stack_go_profile_default.go:10`), with unsent read-ahead still capped separately
-  (`netstack::stream::UNSENT_LIMIT`, tracked in the tunables ratchet) while `Attachment::download` stays separate from
-  `run_output`, and a full 16384-flow table evicts dead/TIME_WAIT flows before SYN-RECEIVED flows
-  (`stack_go_tcp_input.go:208-232`) with no separate half-open cap.
+  transmit is fixed at 2 MiB (`stack_go_profile_default.go:10`), a writer stores past what the peer's window and the
+  congestion window admit by as much again and at least 64 KiB (`stack_go_tcp_output.go:425-453`, sing-tun `95b95fdb`), with a cap
+  sing-tun does not have (`netstack::stream::UNSENT_LIMIT`, tracked in the tunables ratchet) while
+  `Attachment::download` stays separate from `run_output`, and a full 16384-flow table evicts dead/TIME_WAIT flows
+  before SYN-RECEIVED flows (`stack_go_tcp_input.go:208-232`) with no separate half-open cap.
 
 - [language-neutral] **TUN TCP receive acceptance** follows sing-tun `611d83b7`: a segment is taken only where it
   overlaps `[RCV.NXT, edge)`, a closed window takes a zero-length segment at RCV.NXT only

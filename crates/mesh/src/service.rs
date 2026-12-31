@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use arc_swap::ArcSwap;
 use async_trait::async_trait;
-use concord_common::mesh::{MeshControl, MeshPing, MeshStatus, TAILSCALE};
+use concord_common::mesh::{MeshControl, MeshLoginBy, MeshPing, MeshStatus, TAILSCALE};
 use concord_common::sync::lock;
 use concord_common::{IpVersion, Outbound, OutboundInfo, OutboundKind, Tasks};
 use concord_config::mesh::TailscaleMesh;
@@ -14,7 +14,7 @@ use concord_platform::Platform;
 use concord_proxy::stack::TcpBufferCeilings;
 use tokio::sync::{Mutex as AsyncMutex, OwnedMutexGuard, watch};
 
-use crate::launch::{Attempt, AttemptExit, Launch};
+use crate::launch::{Attempt, AttemptExit};
 use crate::outbound::TailscaleOutbound;
 use crate::probe::Probes;
 use crate::remembered::DirTable;
@@ -25,7 +25,7 @@ use crate::slot::{
     StartLease, StartRequest, TailnetSlot,
 };
 use crate::slot_view::bump_watch;
-use crate::tunnel::Start;
+use crate::tunnel::{Bridge, Start};
 
 #[cfg(any(test, feature = "test-support"))]
 #[path = "service_active.rs"]
@@ -35,13 +35,11 @@ mod stage;
 
 static NEXT_MESH_ID: AtomicU64 = AtomicU64::new(1);
 
-const START_REFUSED: &str = "start refused";
-
 /// mihomo's `applyPrefs` timeout; a dial waits no longer than this, or than its own deadline.
 pub(crate) const START_TIMEOUT: Duration = Duration::from_secs(30);
 
 pub(crate) type NodeStarter =
-    Arc<dyn Fn(Start, StartConfig, Tasks) -> Option<Arc<Launch>> + Send + Sync>;
+    Arc<dyn Fn(Start, StartConfig, Tasks) -> Option<Arc<Bridge>> + Send + Sync>;
 
 struct CurrentState {
     epoch: u64,
@@ -56,7 +54,6 @@ struct Inner {
     /// The commit right: a plan holds it until it is applied or dropped, so the candidate it
     /// admitted stays current with the epoch it was staged at.
     commit_right: Arc<AsyncMutex<()>>,
-    next_id: AtomicU64,
     active: ArcSwap<TailnetSlot>,
     changes: watch::Sender<u64>,
     receipts: DirReceipts,
@@ -70,7 +67,7 @@ pub struct Mesh {
     tasks: Tasks,
     starter: NodeStarter,
     tcp_buffers: Option<TcpBufferCeilings>,
-    inner: Arc<Inner>,
+    inner: Inner,
 }
 
 pub struct Candidate {
@@ -119,13 +116,18 @@ impl Mesh {
         let id = NEXT_MESH_ID.fetch_add(1, Ordering::Relaxed);
         let receipts = DirReceipts::default();
         let changes = watch::Sender::new(0);
-        let active = TailnetSlot::stopped(receipts.clone(), tasks.clone(), changes.clone());
+        let active = TailnetSlot::stopped(
+            platform.clone(),
+            receipts.clone(),
+            tasks.clone(),
+            changes.clone(),
+        );
         Arc::new(Mesh {
             platform,
             tasks,
             starter,
             tcp_buffers,
-            inner: Arc::new(Inner {
+            inner: Inner {
                 id,
                 current: Mutex::new(CurrentState {
                     epoch: 0,
@@ -133,11 +135,10 @@ impl Mesh {
                     dirs: DirTable::default(),
                 }),
                 commit_right: Arc::new(AsyncMutex::new(())),
-                next_id: AtomicU64::new(1),
                 active: ArcSwap::from_pointee(active),
                 changes,
                 receipts,
-            }),
+            },
         })
     }
 
@@ -202,6 +203,7 @@ impl Mesh {
         let slot = spec.as_ref().map_or_else(
             || {
                 TailnetSlot::stopped(
+                    self.platform.clone(),
                     self.inner.receipts.clone(),
                     self.tasks.clone(),
                     self.inner.changes.clone(),
@@ -242,9 +244,7 @@ impl Mesh {
         let current = self.lock_current();
         let slot = spec.slot();
         let lease = spec.lease_flag();
-        if target == CommitTarget::Running
-            && slot.keep_running(Some(lease), &spec.env, &spec.sock_opts)
-        {
+        if target == CommitTarget::Running && slot.keep_running(Some(lease), &spec.env) {
             slot.set_inbound(Some(inbound));
             self.commit_active(current, Some(spec), []);
             return Committed::Applied;
@@ -287,14 +287,14 @@ impl Mesh {
             return Committed::Applied;
         };
         let slot = spec.slot();
-        if slot.keep_running(None, &spec.env, &spec.sock_opts) {
+        if slot.keep_running(None, &spec.env) {
             return Committed::Applied;
         }
         let closed = slot.close(Close::Stopped);
         if slot.is_sealed_terminal() {
             drop(current);
             closed.run();
-            return Committed::AppliedWithFault(START_REFUSED);
+            return Committed::AppliedWithFault;
         }
         self.spawn_start_locked(current, spec, StartLease::Current, [closed])
     }
@@ -307,10 +307,8 @@ impl Mesh {
         lease: StartLease<'_>,
         deferreds: impl IntoIterator<Item = SlotDeferred>,
     ) -> Committed {
-        let id = self.inner.next_id.fetch_add(1, Ordering::Relaxed);
-        let gen_env =
-            GenerationEnv::new(spec.env.clone(), spec.sock_opts.clone()).within(self.tcp_buffers);
-        let (mut attempt, node_tasks) = Attempt::new(id, &self.tasks);
+        let gen_env = GenerationEnv::new(spec.env.clone()).within(self.tcp_buffers);
+        let (mut attempt, node_tasks) = Attempt::new(&self.tasks);
         let start = SlotEvent::Start(StartRequest {
             attempt: attempt.clone(),
             gen_env: gen_env.clone(),
@@ -321,7 +319,7 @@ impl Mesh {
         let ApplyResult::Started { generation } = start_res else {
             drop(current);
             deferreds.for_each(SlotDeferred::run);
-            return Committed::AppliedWithFault(START_REFUSED);
+            return Committed::AppliedWithFault;
         };
         attempt.generation = generation;
         self.commit_active(current, Some(spec.clone()), deferreds);
@@ -351,7 +349,7 @@ impl Mesh {
         if let Some(spec) = &mut self.lock_current().spec {
             spec.env.tcp_concurrent = tcp_concurrent;
             spec.env.ipv6 = ipv6;
-            spec.slot().swap_env(&spec.env, &spec.sock_opts);
+            spec.slot().swap_env(&spec.env);
         }
     }
 
@@ -378,7 +376,6 @@ impl Mesh {
             slot,
             dialer_proxy: (!config.dialer_proxy.is_empty())
                 .then(|| Arc::from(config.dialer_proxy.as_str())),
-            platform: self.platform.clone(),
             info: OutboundInfo {
                 name: Arc::from(TAILSCALE),
                 kind: OutboundKind::Tailscale,
@@ -434,9 +431,9 @@ impl MeshControl for Mesh {
         }
     }
 
-    async fn login(&self) -> io::Result<()> {
+    async fn login(&self, by: MeshLoginBy) -> io::Result<()> {
         let launch = self.inner.active.load().awaiting_login()?;
-        launch.login().await
+        launch.login(by).await
     }
 
     async fn ping(&self, peer: IpAddr, deadline: tokio::time::Instant) -> io::Result<MeshPing> {
@@ -453,7 +450,7 @@ mod tests {
     use std::sync::atomic::{AtomicBool, AtomicUsize};
 
     use concord_common::mesh::{MeshClaims, MeshLogin, MeshPath, MeshState, NameClaim};
-    use concord_common::{Address, DialCx, Initiator, PacketBuf, SockOpts};
+    use concord_common::{Address, DialCx, Initiator, PacketBuf};
     use concord_proxy::stack::DirectRx;
     use concord_tailscale::Traffic;
     use serde_json::json;
@@ -532,9 +529,7 @@ mod tests {
             .stage(&config, &state_dir, &custom_root_cas, remembered)
             .await
             .unwrap();
-        staged
-            .token
-            .into_spec(test_env(), SockOpts::default(), test_host())
+        staged.token.into_spec(test_env(), test_host())
     }
 
     #[tokio::test]
@@ -569,9 +564,7 @@ mod tests {
             )
             .await
             .unwrap();
-        let spec = staged
-            .token
-            .into_spec(test_env(), SockOpts::default(), test_host());
+        let spec = staged.token.into_spec(test_env(), test_host());
         (spec, staged.outbound)
     }
 
@@ -635,7 +628,7 @@ mod tests {
             let (offered, mut scales) = tokio::sync::mpsc::unbounded_channel();
             let starter: NodeStarter = Arc::new(move |start, _, tasks| {
                 let offered = offered.clone();
-                let launch = Launch::spawn_with(start, &tasks, |_| {
+                let launch = Bridge::spawn_with(start, &tasks, |_| {
                     let state = TestState::default();
                     *lock(&state.on_send) = Some(Box::new(move |packet| {
                         if let Some(scale) = offered_scale(packet) {
@@ -644,8 +637,8 @@ mod tests {
                     }));
                     TestNode::new(Arc::new(state)).ready()
                 })?;
-                launch.bridge.runs_on(&["100.64.0.1"]);
-                launch.bridge.shows(
+                launch.runs_on(&["100.64.0.1"]);
+                launch.shows(
                         r#"{"state":"Running","self":{"id":"s","addrs":["100.64.0.1"]},"peers":[{"id":"a","name":"phone","addrs":["100.64.0.2"]}]}"#,
                     );
                 Some(launch)
@@ -678,10 +671,10 @@ mod tests {
         let (started, mut nodes) = tokio::sync::mpsc::unbounded_channel();
         let starter: NodeStarter = Arc::new(move |start, _, tasks| {
             let _ = started.send(start.gen_env.env.clone());
-            let launch = Launch::spawn_with(start, &tasks, |_| {
+            let launch = Bridge::spawn_with(start, &tasks, |_| {
                 TestNode::new(Arc::new(TestState::default())).ready()
             })?;
-            launch.bridge.runs_on(&["100.64.0.1"]);
+            launch.runs_on(&["100.64.0.1"]);
             Some(launch)
         });
         let tracked = crate::testing::Tracked::new();
@@ -718,10 +711,8 @@ mod tests {
             None,
         );
         let a = sample_spec(&mesh, false).await;
-        let opts = SockOpts {
-            routing_mark: Some(42),
-            ..SockOpts::default()
-        };
+        let mut env = test_env();
+        env.sock_opts.routing_mark = Some(42);
         let staged_b = mesh
             .stage(
                 &base_config(false),
@@ -731,7 +722,7 @@ mod tests {
             )
             .await
             .unwrap();
-        let b = staged_b.token.into_spec(test_env(), opts, test_host());
+        let b = staged_b.token.into_spec(env, test_host());
         assert_eq!(a.identity(), b.identity());
         let c = stage_spec(
             &mesh,
@@ -853,7 +844,7 @@ mod tests {
         let init_netmap = no_exit.clone();
         let starter: NodeStarter = Arc::new(move |start, _, tasks| {
             let (sp, bs, nm) = (sp.clone(), bs.clone(), init_netmap.clone());
-            let launch = Launch::spawn_with(start, &tasks, |_| {
+            let launch = Bridge::spawn_with(start, &tasks, |_| {
                 let state = TestState::default();
                 *lock(&state.on_send) = Some(Box::new(move |_| {
                     sp.fetch_add(1, Ordering::SeqCst);
@@ -863,9 +854,9 @@ mod tests {
                 }));
                 TestNode::new(Arc::new(state)).ready()
             })?;
-            launch.bridge.runs_on(&["100.64.0.1"]);
-            launch.bridge.shows(&nm);
-            *lock(&bs) = Some(launch.bridge.clone());
+            launch.runs_on(&["100.64.0.1"]);
+            launch.shows(&nm);
+            *lock(&bs) = Some(launch.clone());
             Some(launch)
         });
 
@@ -1036,7 +1027,7 @@ mod tests {
                 drop_release: None,
                 dropped: dr,
             };
-            Launch::spawn_with(start, &tasks, |_| stub_node(&tasks, node))
+            Bridge::spawn_with(start, &tasks, |_| stub_node(&tasks, node))
         });
         let mesh = Mesh::with_starter(test_platform(), tracked.tasks.clone(), starter, None);
         let spec = sample_spec(&mesh, true).await;
@@ -1056,7 +1047,7 @@ mod tests {
         let generation = slot.view().generation;
 
         let mut updated = sample_spec(&mesh, true).await;
-        updated.sock_opts.routing_mark = Some(99);
+        updated.env.sock_opts.routing_mark = Some(99);
         assert_eq!(
             mesh.commit(updated, CommitTarget::Running).await,
             Ok(Committed::Applied)
@@ -1077,8 +1068,8 @@ mod tests {
     async fn stage_publishes_remembered_suffixes_without_disturbing_active_tailnet() {
         let tracked = crate::testing::Tracked::new();
         let starter: NodeStarter = Arc::new(|start, _, tasks| {
-            let launch = Launch::spawn_with(start, &tasks, |_| TestNode::idle().ready())?;
-            launch.bridge.ended("the start fails".into());
+            let launch = Bridge::spawn_with(start, &tasks, |_| TestNode::idle().ready())?;
+            launch.ended("the start fails".into());
             Some(launch)
         });
         let mesh = Mesh::with_starter(test_platform(), tracked.tasks.clone(), starter, None);
@@ -1107,9 +1098,7 @@ mod tests {
         tokio::task::yield_now().await;
         assert!(!waiter.is_finished());
 
-        let spec = staged
-            .token
-            .into_spec(test_env(), SockOpts::default(), test_host());
+        let spec = staged.token.into_spec(test_env(), test_host());
         assert_eq!(
             mesh.commit(spec, CommitTarget::Running).await,
             Ok(Committed::Applied)
@@ -1144,7 +1133,7 @@ mod tests {
                 drop_release: (n == 0).then_some(gt),
                 dropped: dr,
             };
-            Launch::spawn_with(start, &tasks, |_| stub_node(&tasks, node))
+            Bridge::spawn_with(start, &tasks, |_| stub_node(&tasks, node))
         });
         let mesh = Mesh::with_starter(test_platform(), tracked.tasks.clone(), starter, None);
         let spec1 = sample_spec(&mesh, false).await;
@@ -1228,8 +1217,8 @@ mod tests {
                 drop_release: (n == 0).then_some(dg),
                 dropped: dr,
             };
-            let launch = Launch::spawn_with(start, &tasks, |_| stub_node(&tasks, node))?;
-            launch.bridge.runs_on(&["100.64.0.1"]);
+            let launch = Bridge::spawn_with(start, &tasks, |_| stub_node(&tasks, node))?;
+            launch.runs_on(&["100.64.0.1"]);
             Some(launch)
         });
         let mesh = Mesh::with_starter(test_platform(), tracked.tasks.clone(), starter, None);
@@ -1325,7 +1314,7 @@ mod tests {
                 drop_release: (n == 0).then_some(gt),
                 dropped: dr,
             };
-            Launch::spawn_with(start, &tasks, |_| stub_node(&tasks, node))
+            Bridge::spawn_with(start, &tasks, |_| stub_node(&tasks, node))
         });
         let mesh = Mesh::with_starter(test_platform(), tracked.tasks.clone(), starter, None);
 
@@ -1470,7 +1459,7 @@ mod tests {
                 drop_release: None,
                 dropped: Arc::new(AtomicUsize::new(0)),
             };
-            Launch::spawn_with(start, &tasks, |_| stub_node(&tasks, node))
+            Bridge::spawn_with(start, &tasks, |_| stub_node(&tasks, node))
         });
         let mesh = Mesh::with_starter(test_platform(), tracked.tasks.clone(), starter, None);
         (mesh, spawned)
@@ -1567,7 +1556,7 @@ mod tests {
                 drop_release: None,
                 dropped: dr,
             };
-            Launch::spawn_with(start, &tasks, |_| stub_node(&tasks, node))
+            Bridge::spawn_with(start, &tasks, |_| stub_node(&tasks, node))
         });
         let mesh = Mesh::with_starter(test_platform(), tracked.tasks.clone(), starter, None);
 
@@ -1673,10 +1662,7 @@ mod tests {
 
         mesh.stop().await;
         slot_b.retire();
-        assert_eq!(
-            mesh.start_current().await,
-            Committed::AppliedWithFault(START_REFUSED)
-        );
+        assert_eq!(mesh.start_current().await, Committed::AppliedWithFault);
         assert!(!mesh.running());
         assert_eq!(spawned.load(Ordering::SeqCst), 2);
         assert_eq!(dropped.load(Ordering::SeqCst), 2);
@@ -1691,7 +1677,7 @@ mod tests {
                 drop_release: None,
                 dropped: Arc::new(AtomicUsize::new(0)),
             };
-            Launch::spawn_with(start, &tasks, |_| stub_node(&tasks, node))
+            Bridge::spawn_with(start, &tasks, |_| stub_node(&tasks, node))
         });
         let mesh1 = Mesh::with_starter(
             test_platform(),
@@ -1771,7 +1757,7 @@ mod tests {
                 drop_release: None,
                 dropped: Arc::new(AtomicUsize::new(0)),
             };
-            Launch::spawn_with(start, &tasks, |_| stub_node(&tasks, node))
+            Bridge::spawn_with(start, &tasks, |_| stub_node(&tasks, node))
         });
         let mesh = Mesh::with_starter(test_platform(), tracked.tasks.clone(), starter, None);
 
@@ -1879,7 +1865,7 @@ mod tests {
         );
         assert_eq!(
             mesh.start_current().await,
-            Committed::AppliedWithFault(START_REFUSED),
+            Committed::AppliedWithFault,
             "start_current must reject Sealed slot"
         );
 
@@ -1933,7 +1919,7 @@ mod tests {
             Some("tailscale start cancelled")
         );
         let live = AtomicBool::new(true);
-        assert!(!slot.keep_running(Some(&live), &test_env(), &SockOpts::default()));
+        assert!(!slot.keep_running(Some(&live), &test_env()));
         tokio::time::timeout(Duration::from_secs(2), mesh.stop())
             .await
             .expect("mesh.stop() spun on receipt after pre-poll cancel");
@@ -1953,12 +1939,12 @@ mod tests {
         let node_dropped = Arc::new(AtomicBool::new(false));
         let dropped_for_starter = node_dropped.clone();
         // Simulates synchronous `Node::start` returning a live node AFTER parent `Tasks` was
-        // cancelled mid-start (so `Launch::spawn_with`'s supervisor is dropped pre-poll AND
+        // cancelled mid-start (so `Bridge::spawn_with`'s supervisor is dropped pre-poll AND
         // `run_start` observes `task.cancel.is_cancelled()`).
         let starter: NodeStarter = Arc::new(move |start, _, tasks| {
             let parent_token = parent_token.clone();
             let dropped = dropped_for_starter.clone();
-            Launch::spawn_with(start, &tasks, |_| {
+            Bridge::spawn_with(start, &tasks, |_| {
                 parent_token.cancel();
                 TestNode::guarded(&tasks, DropFlag(dropped)).ready()
             })
@@ -2042,7 +2028,7 @@ mod tests {
 
         let tracked = crate::testing::Tracked::new();
         let starter: NodeStarter = Arc::new(|start, _, tasks| {
-            Launch::spawn_with(start, &tasks, |_| TestNode::idle().ready())
+            Bridge::spawn_with(start, &tasks, |_| TestNode::idle().ready())
         });
         let mesh = Mesh::with_starter(test_platform(), tracked.tasks.clone(), starter, None);
         let written_notify = Arc::new(tokio::sync::Notify::new());
@@ -2067,9 +2053,7 @@ mod tests {
             )
             .await
             .unwrap();
-        let spec = staged
-            .token
-            .into_spec(test_env(), SockOpts::default(), test_host());
+        let spec = staged.token.into_spec(test_env(), test_host());
         let slot = spec.slot().clone();
         *lock(&spy.slot) = Some(slot.clone());
         assert_eq!(spy.reads.load(Ordering::SeqCst), 1);
@@ -2126,7 +2110,7 @@ mod tests {
 
         let tracked = crate::testing::Tracked::new();
         let starter: NodeStarter = Arc::new(|start, _, tasks| {
-            Launch::spawn_with(start, &tasks, |_| TestNode::idle().ready())
+            Bridge::spawn_with(start, &tasks, |_| TestNode::idle().ready())
         });
         let mesh = Mesh::with_starter(test_platform(), tracked.tasks.clone(), starter, None);
 
@@ -2138,9 +2122,7 @@ mod tests {
             .await
             .unwrap();
         let outbound_a = staged_a.outbound;
-        let spec_a = staged_a
-            .token
-            .into_spec(test_env(), SockOpts::default(), test_host());
+        let spec_a = staged_a.token.into_spec(test_env(), test_host());
         assert_eq!(
             mesh.commit(spec_a, CommitTarget::Running).await,
             Ok(Committed::Applied)
@@ -2162,9 +2144,7 @@ mod tests {
             .unwrap();
         let claims_c = staged_c.claims;
         let outbound_c = staged_c.outbound;
-        let spec_c = staged_c
-            .token
-            .into_spec(test_env(), SockOpts::default(), test_host());
+        let spec_c = staged_c.token.into_spec(test_env(), test_host());
         let slot_c = spec_c.slot().clone();
         let mut changes = slot_c.watch();
         assert_eq!(
@@ -2277,7 +2257,7 @@ mod tests {
             if cancel.is_cancelled() {
                 return None;
             }
-            Launch::spawn_with(start, &tasks, |_| {
+            Bridge::spawn_with(start, &tasks, |_| {
                 on_start();
                 let state = Arc::new(TestState::default());
                 TestNode::holding(state, &tasks, Box::new(OnStop(on_stop))).ready()
@@ -2326,7 +2306,7 @@ mod tests {
             &start1_rx
         ));
 
-        // Release the start of node 1: `Launch::spawn_with` installs node 1 into the attempt's sole
+        // Release the start of node 1: `Bridge::spawn_with` installs node 1 into the attempt's sole
         // `NodeSlot`, so `start1_rx` stays Pending while its stop is blocked and
         // slot2 remains parked on that exact receipt.
         let _ = start1_release_tx.send(());
@@ -2424,8 +2404,8 @@ mod tests {
             receipts.clone(),
             tracked.tasks.clone(),
         );
-        let gen_env = GenerationEnv::new(test_env(), SockOpts::default());
-        let (mut attempt, node_tasks) = Attempt::new(1, &tracked.tasks);
+        let gen_env = GenerationEnv::new(test_env());
+        let (mut attempt, node_tasks) = Attempt::new(&tracked.tasks);
         let ApplyResult::Started { generation, .. } = slot.apply(SlotEvent::Start(StartRequest {
             attempt: attempt.clone(),
             gen_env: gen_env.clone(),
@@ -2438,7 +2418,6 @@ mod tests {
         let exit = AttemptExit::for_start(slot.clone(), attempt.clone());
 
         let start = Start {
-            name: Arc::from("Tailscale"),
             gen_env,
             slot: slot.clone(),
             attempt: attempt.clone(),
@@ -2451,17 +2430,13 @@ mod tests {
             dropped: dropped.clone(),
         };
         let launch =
-            Launch::spawn_with(start, &node_tasks, |_| stub_node(&node_tasks, node)).unwrap();
+            Bridge::spawn_with(start, &node_tasks, |_| stub_node(&node_tasks, node)).unwrap();
         let attempt_rx = attempt.receipt.clone();
 
         // Cancel `attempt.stop` while `slot` is STILL `Starting` and BEFORE `supervise` is polled
         // on this current-thread runtime, then execute `RegisterLaunch`.
         attempt.stop.cancel();
-        let res = slot.apply(SlotEvent::RegisterLaunch {
-            id: 1,
-            generation,
-            launch,
-        });
+        let res = slot.apply(SlotEvent::RegisterLaunch { generation, launch });
         assert!(
             matches!(res, ApplyResult::Applied),
             "expected accepted RegisterLaunch while slot is Starting, got {res:?}"
@@ -2545,7 +2520,7 @@ mod tests {
 
         let tracked = crate::testing::Tracked::new();
         let starter: NodeStarter = Arc::new(|start, _, tasks| {
-            Launch::spawn_with(start, &tasks, |_| TestNode::idle().ready())
+            Bridge::spawn_with(start, &tasks, |_| TestNode::idle().ready())
         });
         let mesh = Mesh::with_starter(test_platform(), tracked.tasks.clone(), starter, None);
         let mut written = mesh.stage_probes().told::<bool>(Point::SuffixWritten);
@@ -2718,9 +2693,7 @@ mod tests {
             NameClaim::Unsettled,
             "slot2 must immediately see slot1's latest snapshot before slot2's first netmap"
         );
-        let spec2 = staged2
-            .token
-            .into_spec(test_env(), SockOpts::default(), test_host());
+        let spec2 = staged2.token.into_spec(test_env(), test_host());
         let slot2 = spec2.slot().clone();
         assert_eq!(
             mesh.commit(spec2, CommitTarget::Running).await,
@@ -2846,7 +2819,7 @@ mod tests {
 
         let tasks = Tasks::current(Default::default(), Default::default());
         let starter: NodeStarter = Arc::new(|start, _, tasks| {
-            Launch::spawn_with(start, &tasks, |_| TestNode::idle().ready())
+            Bridge::spawn_with(start, &tasks, |_| TestNode::idle().ready())
         });
         let mesh = Mesh::with_starter(test_platform(), tasks, starter, None);
         let mut written = mesh.stage_probes().told::<bool>(Point::SuffixWritten);
@@ -2918,9 +2891,7 @@ mod tests {
         assert_eq!(staged_c.claims.name("db.old-disk.example"), NameClaim::No);
 
         // (d) Candidate C bound store + epoch, then Clear commits -> C commit is StaleCandidate.
-        let spec_c = staged_c
-            .token
-            .into_spec(test_env(), SockOpts::default(), test_host());
+        let spec_c = staged_c.token.into_spec(test_env(), test_host());
         assert_eq!(mesh.prepare_clear().await.apply(), Committed::Applied);
         assert_eq!(mesh.commit(spec_c, CommitTarget::Running).await, Err(Stale));
 
@@ -3062,7 +3033,7 @@ mod tests {
 
         let tasks = Tasks::current(Default::default(), Default::default());
         let starter: NodeStarter = Arc::new(|start, _, tasks| {
-            Launch::spawn_with(start, &tasks, |_| TestNode::idle().ready())
+            Bridge::spawn_with(start, &tasks, |_| TestNode::idle().ready())
         });
         let mesh = Mesh::with_starter(test_platform(), tasks, starter, None);
         let mut written = mesh.stage_probes().told::<bool>(Point::SuffixWritten);
@@ -3192,13 +3163,13 @@ mod tests {
                 let bridges = bridges.clone();
                 let stalls_tx = stalls_tx.clone();
                 let earlier = starts.fetch_add(1, Ordering::SeqCst);
-                let launch = crate::launch::Launch::spawn_with(start, &tasks, |bridge| {
+                let launch = crate::tunnel::Bridge::spawn_with(start, &tasks, |bridge| {
                     if matches!(earlier, 1 | 2) {
                         let _ = stalls_tx.send(bridge.probes.stall(Point::Supervise));
                     }
                     TestNode::idle().ready()
                 })?;
-                lock(&bridges).push(launch.bridge.clone());
+                lock(&bridges).push(launch.clone());
                 Some(launch)
             })
         };
@@ -3279,7 +3250,7 @@ mod tests {
         b_b1.ended("boom-1".into());
         assert_eq!(
             mesh.start_current().await,
-            Committed::AppliedWithFault(START_REFUSED),
+            Committed::AppliedWithFault,
             "start_current must not bypass Sealed when the node of an unclosed slot has failed"
         );
         assert_eq!(starts.load(Ordering::SeqCst), 2);
@@ -3363,10 +3334,7 @@ mod tests {
         .await
         .unwrap();
         drop(spec_c_drop);
-        assert_eq!(
-            mesh.start_current().await,
-            Committed::AppliedWithFault(START_REFUSED)
-        );
+        assert_eq!(mesh.start_current().await, Committed::AppliedWithFault);
         assert_eq!(starts.load(Ordering::SeqCst), 4);
         assert_eq!(slot_b.failed_reason().as_deref(), Some("boom-3"));
         assert_eq!(slot_b.view().judge_name("solo.a.test"), NameVerdict::Refuse);
@@ -3413,7 +3381,7 @@ mod tests {
         let bridges_cb = bridges.clone();
         let starter: NodeStarter = Arc::new(move |start, _, tasks| {
             let bridges_cb = bridges_cb.clone();
-            let launch = Launch::spawn_with(start, &tasks, |_| {
+            let launch = Bridge::spawn_with(start, &tasks, |_| {
                 let state = Arc::new(TestState::default());
                 *lock(&state.on_ask) = Some(Box::new(|ask| match ask {
                     Ask::Traffic(reply) => {
@@ -3428,7 +3396,7 @@ mod tests {
                 }));
                 TestNode::new(state).ready()
             })?;
-            lock(&bridges_cb).push(launch.bridge.clone());
+            lock(&bridges_cb).push(launch.clone());
             Some(launch)
         });
 
@@ -3440,7 +3408,7 @@ mod tests {
             io::ErrorKind::NotConnected
         );
         assert_eq!(
-            mesh.login().await.unwrap_err().kind(),
+            mesh.login(MeshLoginBy::Link).await.unwrap_err().kind(),
             io::ErrorKind::NotConnected
         );
 
@@ -3485,7 +3453,7 @@ mod tests {
         })
         .await
         .unwrap();
-        mesh.login().await.unwrap();
+        mesh.login(MeshLoginBy::Link).await.unwrap();
 
         // NeedsLogin and NeedsApproval must reject runtime controls (Blocking 3).
         assert_eq!(
@@ -3630,7 +3598,7 @@ mod tests {
         assert_eq!(pong.latency, Duration::from_micros(12_500));
         assert_eq!(pong.path, MeshPath::Direct("198.51.100.1:41641".into()));
         assert_eq!(
-            mesh.login().await.unwrap_err().kind(),
+            mesh.login(MeshLoginBy::Link).await.unwrap_err().kind(),
             io::ErrorKind::NotConnected
         );
         mesh.logout().await.unwrap();
@@ -3713,7 +3681,7 @@ mod tests {
         let (reqs_cb, mode_cb) = (seen_reqs.clone(), reply_mode.clone());
         let starter: NodeStarter = Arc::new(move |start, _, tasks| {
             let (reqs_cb, mode_cb) = (reqs_cb.clone(), mode_cb.clone());
-            let launch = Launch::spawn_with(start, &tasks, |_| {
+            let launch = Bridge::spawn_with(start, &tasks, |_| {
                 let state = Arc::new(TestState::default());
                 let unanswered = Mutex::new(Vec::new());
                 *lock(&state.on_ask) = Some(Box::new(move |ask| {
@@ -3733,9 +3701,7 @@ mod tests {
                 }));
                 TestNode::new(state).ready()
             })?;
-            launch
-                .bridge
-                .shows(r#"{"state":"Running","self":{"id":"s"}}"#);
+            launch.shows(r#"{"state":"Running","self":{"id":"s"}}"#);
             Some(launch)
         });
 
@@ -3799,7 +3765,7 @@ mod tests {
         let tc_cb = traffic_calls.clone();
         let starter: NodeStarter = Arc::new(move |start, _, tasks| {
             let tc_cb = tc_cb.clone();
-            let launch = Launch::spawn_with(start, &tasks, |_bridge| {
+            let launch = Bridge::spawn_with(start, &tasks, |_bridge| {
                 let state = Arc::new(TestState::default());
                 let unanswered = Mutex::new(Vec::new());
                 *lock(&state.on_ask) = Some(Box::new(move |ask| {
@@ -3810,7 +3776,7 @@ mod tests {
                 }));
                 TestNode::new(state).ready()
             })?;
-            launch.bridge.shows(
+            launch.shows(
                 &json!({
                     "state": "Running",
                     "tailnet": "hang.test",
@@ -3889,13 +3855,13 @@ mod tests {
         let bridges_cb = bridges.clone();
         let starter: NodeStarter = Arc::new(move |start, _, tasks| {
             lock(&permits).recv_timeout(Duration::from_secs(5)).ok()?;
-            let launch = Launch::spawn_with(start, &tasks, |_| {
+            let launch = Bridge::spawn_with(start, &tasks, |_| {
                 TestNode::new(Arc::new(TestState::default())).ready()
             })?;
             if starts.fetch_add(1, Ordering::SeqCst) == 0 {
-                launch.bridge.ended("the first start fails".into());
+                launch.ended("the first start fails".into());
             } else {
-                lock(&bridges_cb).push(launch.bridge.clone());
+                lock(&bridges_cb).push(launch.clone());
             }
             Some(launch)
         });
@@ -3948,7 +3914,7 @@ mod tests {
         let (fails_cb, done_cb) = (fails.clone(), completed.clone());
         let starter: NodeStarter = Arc::new(move |start, _, tasks| {
             let (fails_cb, done_cb) = (fails_cb.clone(), done_cb.clone());
-            let launch = Launch::spawn_with(start, &tasks, |_| {
+            let launch = Bridge::spawn_with(start, &tasks, |_| {
                 let state = Arc::new(TestState::default());
                 *lock(&state.on_ask) = Some(Box::new(move |ask| {
                     if let Ask::Traffic(reply) = ask {
@@ -3962,7 +3928,7 @@ mod tests {
                 }));
                 TestNode::new(state).ready()
             })?;
-            launch.bridge.shows(
+            launch.shows(
                 &json!({
                     "state": "Running",
                     "tailnet": "lockfree.test",
@@ -4039,7 +4005,6 @@ mod tests {
             let generation = slot.start_for_unit();
             mesh.inner.active.store(slot.clone());
             let ended = slot.apply(SlotEvent::Fail {
-                attempt_id: 1,
                 generation,
                 reason: ExitReason::NodeFailed("node failed".into()),
             });
@@ -4055,7 +4020,7 @@ mod tests {
                         .await
                         .unwrap_err(),
                     mesh.logout().await.unwrap_err(),
-                    mesh.login().await.unwrap_err(),
+                    mesh.login(MeshLoginBy::Link).await.unwrap_err(),
                 ] {
                     assert_eq!(err.kind(), io::ErrorKind::NotConnected);
                     assert_eq!(err.to_string(), "node failed");
@@ -4072,7 +4037,7 @@ mod tests {
         let bridge_cb = bridge_holder.clone();
         let starter: NodeStarter = Arc::new(move |start, _, tasks| {
             let bridge_cb = bridge_cb.clone();
-            let launch = Launch::spawn_with(start, &tasks, |_| {
+            let launch = Bridge::spawn_with(start, &tasks, |_| {
                 let state = Arc::new(TestState::default());
                 *lock(&state.on_ask) = Some(Box::new(|ask| match ask {
                     Ask::Ping(_, reply) => {
@@ -4085,7 +4050,7 @@ mod tests {
                 }));
                 TestNode::new(state).ready()
             })?;
-            *lock(&bridge_cb) = Some(launch.bridge.clone());
+            *lock(&bridge_cb) = Some(launch.clone());
             Some(launch)
         });
 

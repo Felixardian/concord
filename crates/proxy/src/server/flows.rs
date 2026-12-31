@@ -540,6 +540,7 @@ mod tests {
             }],
             Arc::default(),
             Arc::default(),
+            Arc::default(),
         ));
         let vmess_cfg = Arc::new(VmessCfg::new(
             uuid,
@@ -638,11 +639,14 @@ mod tests {
         // --- 2. Real VLESS inbound: ordinary TCP v1.mux.cool rejected, normal TCP & UoT allowed ---
         let vless_handler = Arc::new(MatrixHandler::default());
         let vless_cx = inbound_cx(vless_handler.clone());
-        let vless_srv = Arc::new(Vless::new(&[VlessUser {
-            username: "u".into(),
-            uuid: uuid.into(),
-            flow: String::new(),
-        }]));
+        let vless_srv = Arc::new(Vless::new(
+            &[VlessUser {
+                username: "u".into(),
+                uuid: uuid.into(),
+                flow: String::new(),
+            }],
+            Arc::default(),
+        ));
         let open_vless = |dst: Address| {
             let (srv, cx) = (vless_srv.clone(), vless_cx.clone());
             async move {
@@ -678,10 +682,13 @@ mod tests {
         //        inside sing-mux: nested sing-mux, v1.mux.cool, UoT v2/legacy all rejected) ---
         let trojan_handler = Arc::new(MatrixHandler::default());
         let trojan_cx = inbound_cx(trojan_handler.clone());
-        let trojan_srv = Arc::new(Trojan::new(&[TrojanUser {
-            username: "t".into(),
-            password: "pw".into(),
-        }]));
+        let trojan_srv = Arc::new(Trojan::new(
+            &[TrojanUser {
+                username: "t".into(),
+                password: "pw".into(),
+            }],
+            Arc::default(),
+        ));
         let open_trojan = move |dst: Address| {
             let (srv, cx) = (trojan_srv.clone(), trojan_cx.clone());
             async move {

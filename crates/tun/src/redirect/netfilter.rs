@@ -237,37 +237,29 @@ impl Netfilter {
 }
 
 /// How a dump ended, if this datagram ends it.
-fn dump_end(mut bytes: &[u8], each: &mut dyn FnMut(&[u8])) -> Option<io::Result<()>> {
-    while let Some(header) = bytes.first_chunk::<20>() {
-        let [a, b, c, d, e, f, .., g, h, i, j] = *header;
-        if matches!(u16::from_ne_bytes([e, f]), NLMSG_DONE | NLMSG_ERROR) {
-            return Some(match i32::from_ne_bytes([g, h, i, j]) {
+fn dump_end(bytes: &[u8], each: &mut dyn FnMut(&[u8])) -> Option<io::Result<()>> {
+    for (kind, message) in wire::messages(bytes) {
+        if matches!(kind, NLMSG_DONE | NLMSG_ERROR) {
+            return Some(match error_code(message)? {
                 0 => Ok(()),
                 code => Err(io::Error::from_raw_os_error(-code)),
             });
         }
-        let length = u32::from_ne_bytes([a, b, c, d]) as usize;
-        each(bytes.get(16..length).unwrap_or_default());
-        bytes = bytes.get(length.next_multiple_of(4).max(20)..)?;
+        each(message);
     }
     None
 }
 
 /// The error codes of the acknowledgements in one datagram, zero for success.
-fn answers(mut bytes: &[u8]) -> Vec<i32> {
-    let mut codes = Vec::new();
-    while let Some(header) = bytes.first_chunk::<20>() {
-        let [a, b, c, d, e, f, .., g, h, i, j] = *header;
-        let length = u32::from_ne_bytes([a, b, c, d]) as usize;
-        if u16::from_ne_bytes([e, f]) == NLMSG_ERROR {
-            codes.push(i32::from_ne_bytes([g, h, i, j]));
-        }
-        let Some(rest) = bytes.get(length.next_multiple_of(4).max(20)..) else {
-            break;
-        };
-        bytes = rest;
-    }
-    codes
+fn answers(bytes: &[u8]) -> Vec<i32> {
+    wire::messages(bytes)
+        .filter(|(kind, _)| *kind == NLMSG_ERROR)
+        .filter_map(|(_, message)| error_code(message))
+        .collect()
+}
+
+fn error_code(message: &[u8]) -> Option<i32> {
+    message.first_chunk().map(|code| i32::from_ne_bytes(*code))
 }
 
 #[cfg(test)]

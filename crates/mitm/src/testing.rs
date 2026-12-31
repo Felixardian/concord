@@ -1,20 +1,20 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
-use std::sync::atomic::{AtomicU16, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU16, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 
 use async_trait::async_trait;
 use bytes::Bytes;
 use concord_common::intercept::{
-    ConnInterceptor, ConnMark, ConnTag, DialFailure, HeldConn, InterceptFlow, Offer, Reject, Route,
+    ConnInterceptor, ConnTag, DialFailure, HeldConn, InterceptFlow, Offer, Reject, Route,
     RouteDecision, RoutePlan, RuleLabel, Upstream, UpstreamDialer, UpstreamRequest,
 };
 use concord_common::sync::lock;
 use concord_common::{
-    Address, BoxStream, ConnStep, ConnTiming, CoreEvent, EventSink, FlowMeta, InboundInfo,
-    InboundKind, Network, ScriptNotification,
+    Address, BoxStream, ConnStep, ConnTiming, CoreEvent, Decryption, EventSink, FlowMeta,
+    InboundInfo, InboundKind, Network, ScriptNotification,
 };
 use concord_platform::HomeDir;
 use concord_tls::TrustStore;
@@ -64,9 +64,16 @@ fn test_conn(id: String, seq: usize) -> Arc<ConnTag> {
     })
 }
 
+impl crate::engine::Core {
+    pub(crate) fn match_tcp(&self, flow: &InterceptFlow) -> bool {
+        self.covers(flow) == Ok(true)
+    }
+}
+
 pub(crate) struct TestHeld {
     conn: Arc<ConnTag>,
-    pub mark: Mutex<Option<ConnMark>>,
+    pub mark: Mutex<Option<Option<Decryption>>>,
+    pub no_request: AtomicBool,
     pub steps: Mutex<Vec<ConnStep>>,
 }
 
@@ -75,8 +82,12 @@ impl HeldConn for TestHeld {
         &self.conn
     }
 
-    fn release(&self, mark: ConnMark) {
-        *lock(&self.mark) = Some(mark);
+    fn release(&self, decryption: Option<Decryption>) {
+        lock(&self.mark).get_or_insert(decryption);
+    }
+
+    fn no_request(&self) {
+        self.no_request.store(true, Ordering::SeqCst);
     }
 
     fn mark(&self, step: ConnStep) {
@@ -167,7 +178,7 @@ impl TestDialer {
             .collect()
     }
 
-    pub fn marks(&self) -> Vec<Option<ConnMark>> {
+    pub fn marks(&self) -> Vec<Option<Option<Decryption>>> {
         lock(&self.held)
             .iter()
             .map(|held| *lock(&held.mark))
@@ -215,6 +226,7 @@ impl RoutePlan for TestPlan {
             let held = Arc::new(TestHeld {
                 conn: conn.clone(),
                 mark: Mutex::new(None),
+                no_request: AtomicBool::new(false),
                 steps: Mutex::default(),
             });
             lock(&dialer.held).push(held.clone());
@@ -533,18 +545,14 @@ pub(crate) fn rig_within(
     origin: SocketAddr,
     runtime: Option<Arc<dyn ScriptRuntime>>,
     ceilings: Option<HostCeilings>,
-    memory: Option<u64>,
+    memory: Option<crate::MemoryLine>,
 ) -> Rig {
     let home = tempfile::tempdir().unwrap();
     let dialer = TestDialer::new(origin);
     let notices = Arc::new(Notices::default());
     let env = MitmEnv {
         ceilings,
-        memory: memory.map(|below| crate::MemoryLine {
-            below,
-            armed: below,
-            reached: Box::new(|| {}),
-        }),
+        memory,
         home: Arc::new(HomeDir::new(home.path())),
         dialer: dialer.clone(),
         clock: Arc::new(UtcClock),
@@ -759,8 +767,7 @@ pub(crate) async fn post_undeclared(rig: &Rig, encoding: &str, body: Bytes) -> i
     collected.map(drop).map_err(io::Error::other)
 }
 
-/// Takes all but `free` bytes of the body pool, once the handshakes before gave theirs
-/// back. A pool small enough to be filled by a test body cannot hold a ClientHello.
+/// Takes all but `free` bytes of the body pool, once nothing else holds any.
 pub(crate) async fn leave_free(
     pool: &Arc<crate::body_pool::BodyPool>,
     free: usize,

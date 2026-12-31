@@ -5,15 +5,16 @@
 )]
 
 use bytes::BytesMut;
+use concord_common::plugin::ShadowTlsVersion;
 use concord_config::proxy::ProxyKind;
-use concord_config::{Capabilities, ProxyParse, parse_proxy};
+use concord_config::{Capabilities, parse_proxy};
 use concord_tls::TrustStore;
 use serde_json::{Value, json};
 
 use super::codec::Encode;
 use super::frame::{Opener, Scheme, Sealer};
 use super::testing::open_frame;
-use crate::ctx::BuildCtx;
+use crate::ctx::{BuildCtx, BuildError};
 
 fn round_trip(scheme: Scheme) {
     let mut sealer = Sealer::new(scheme, b"psk");
@@ -84,11 +85,7 @@ pub(super) fn build(extra: Value) -> Result<(), crate::ctx::BuildError> {
     if let (Some(base), Some(more)) = (proxy.as_object_mut(), extra.as_object()) {
         base.extend(more.clone());
     }
-    let ProxyParse::Ok(def) =
-        parse_proxy(proxy.as_object().unwrap(), &Capabilities::full()).unwrap()
-    else {
-        unreachable!()
-    };
+    let def = parse_proxy(proxy.as_object().unwrap(), &Capabilities::full()).unwrap();
     let ProxyKind::Snell(opts) = &def.kind else {
         unreachable!()
     };
@@ -112,10 +109,10 @@ fn options_follow_the_go_adapter() {
     assert!(build(json!({"version": 6})).is_err());
     assert!(build(json!({"version": 6, "psk": "snell-v6-test-psk-0123456789"})).is_ok());
     assert!(build(json!({"version": 7})).is_err());
-    let unsupported = build(json!({"obfs-opts": {"mode": "restls"}}))
-        .err()
-        .unwrap();
-    assert!(unsupported.is_unsupported());
+    assert!(matches!(
+        build(json!({"obfs-opts": {"mode": "restls"}})),
+        Err(BuildError::Unavailable(_))
+    ));
     for version in [1, 4, 6] {
         assert!(
             build(
@@ -131,12 +128,10 @@ fn options_follow_the_go_adapter() {
             "mode": "shadow-tls", "host": "a.test", "password": "p", "version": version}});
         assert!(build(shadow).is_ok(), "shadow-tls v{version}");
     }
-    assert!(
-        !build(json!({"obfs-opts": {"mode": "bogus"}}))
-            .err()
-            .unwrap()
-            .is_unsupported()
-    );
+    assert!(matches!(
+        build(json!({"obfs-opts": {"mode": "bogus"}})),
+        Err(BuildError::Invalid(_))
+    ));
 }
 
 #[test]
@@ -145,30 +140,29 @@ fn shadow_tls_options_are_read_as_the_ss_plugin_reads_them() {
         "psk": "p", "client-fingerprint": "chrome",
         "obfs-opts": {"mode": "shadow-tls", "host": "a.test", "password": "pw",
             "skip-cert-verify": true, "alpn": ["h2"]}});
-    let ProxyParse::Ok(def) =
-        parse_proxy(proxy.as_object().unwrap(), &Capabilities::full()).unwrap()
-    else {
-        unreachable!()
-    };
+    let def = parse_proxy(proxy.as_object().unwrap(), &Capabilities::full()).unwrap();
     let ProxyKind::Snell(opts) = &def.kind else {
         unreachable!()
     };
     let tls = opts.shadow_tls.as_ref().unwrap();
     assert_eq!(
         (tls.host.as_str(), tls.password.as_str(), tls.version),
-        ("a.test", "pw", 2)
+        ("a.test", "pw", ShadowTlsVersion::V2)
     );
     assert!(tls.skip_cert_verify);
     assert_eq!(tls.alpn, ["h2"]);
 
     let wrong = json!({"name": "s", "type": "snell", "server": "h", "port": 1, "psk": "p",
         "obfs-opts": {"mode": "shadow-tls", "host": "a.test", "version": 4}});
-    let Ok(ProxyParse::Quarantined { reason, .. }) =
-        parse_proxy(wrong.as_object().unwrap(), &Capabilities::full())
-    else {
-        panic!("a shadow-tls version mihomo checks only when dialing sets the node aside");
+    let def = parse_proxy(wrong.as_object().unwrap(), &Capabilities::full()).unwrap();
+    let ProxyKind::Unavailable(why) = def.kind else {
+        panic!("mihomo checks a shadow-tls version only when dialing");
     };
-    assert!(reason.contains("shadow-tls version error"), "{reason}");
+    assert!(
+        why.reason.contains("shadow-tls version error"),
+        "{}",
+        why.reason
+    );
 }
 
 async fn read_after_close_with(scheme: Scheme, wire: Vec<u8>) -> std::io::Result<Vec<u8>> {

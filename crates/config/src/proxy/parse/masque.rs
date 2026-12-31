@@ -1,9 +1,8 @@
 use super::super::ProxyKind;
 use super::super::types::{ConnectIpOpts, ConnectIpVersion, MasqueNetwork, MasqueOpts, TlsOpts};
 use super::tls::certificates;
-use super::{Fail, R, quarantine};
+use super::{R, ip_stack, reject, remote_dns, unavailable};
 use crate::congestion::{bbr_profile, congestion_controller};
-use crate::error::ConfigError;
 use crate::lenient::Fields;
 
 const CONNECT_IP_KEYS: [&str; 4] = ["username", "password", "path", "headers"];
@@ -27,7 +26,7 @@ pub(super) fn kind(f: &mut Fields<'_>) -> R<ProxyKind> {
             Ok(ProxyKind::Masque(Box::new(cloudflare(f)?)))
         }
         "connect-ip" => Ok(ProxyKind::ConnectIp(Box::new(connect_ip(f)?))),
-        other => quarantine(format!("unknown masque protocol '{other}'")),
+        other => unavailable(format!("unknown masque protocol '{other}'")),
     }
 }
 
@@ -44,8 +43,9 @@ fn connect_ip(f: &mut Fields<'_>) -> R<ConnectIpOpts> {
         "h3" => Some(ConnectIpVersion::H3),
         "h2" => Some(ConnectIpVersion::H2),
         "h1" => Some(ConnectIpVersion::H1),
-        other => return quarantine(format!("unknown network '{other}' for connect-ip")),
+        other => return reject(format!("unknown network '{other}' for connect-ip")),
     };
+    let (remote_dns_resolve, dns) = remote_dns(f)?;
     Ok(ConnectIpOpts {
         server: f.req_string("server")?,
         port: f.req_u16("port")?,
@@ -61,25 +61,17 @@ fn connect_ip(f: &mut Fields<'_>) -> R<ConnectIpOpts> {
         network,
         mtu: f.u32("mtu")?,
         ip_stack_congestion_controller: ip_stack(f)?,
-        remote_dns_resolve: f.boolean("remote-dns-resolve")?,
-        dns: f.strings("dns")?,
-    })
-}
-
-fn ip_stack(f: &mut Fields<'_>) -> R<String> {
-    Ok(match f.sub("ip-stack")? {
-        Some(mut stack) => stack.string("congestion-controller")?,
-        None => String::new(),
+        remote_dns_resolve,
+        dns,
     })
 }
 
 fn cloudflare(f: &mut Fields<'_>) -> R<MasqueOpts> {
     let handshake_timeout = f.i64("handshake-timeout")?;
     if handshake_timeout < 0 {
-        return Err(Fail::Hard(ConfigError::new(
-            "masque handshake timeout must be non-negative",
-        )));
+        return reject("masque handshake timeout must be non-negative");
     }
+    let (remote_dns_resolve, dns) = remote_dns(f)?;
     let out = MasqueOpts {
         server: f.req_string("server")?,
         port: f.req_u16("port")?,
@@ -100,8 +92,8 @@ fn cloudflare(f: &mut Fields<'_>) -> R<MasqueOpts> {
         congestion_controller: congestion_controller(f)?,
         cwnd: f.u32("cwnd")?,
         bbr_profile: bbr_profile(f)?,
-        remote_dns_resolve: f.boolean("remote-dns-resolve")?,
-        dns: f.strings("dns")?,
+        remote_dns_resolve,
+        dns,
         ip_stack_congestion_controller: ip_stack(f)?,
     };
     // mihomo accepts this placeholder but pins the endpoint key instead of its name.

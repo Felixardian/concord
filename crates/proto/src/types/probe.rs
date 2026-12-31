@@ -173,7 +173,7 @@ dto! {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub enum MitmStatus {
     #[serde(rename = "1xx")]
     Informational,
@@ -195,7 +195,7 @@ pub enum MitmStatus {
 
 /// What a response holds, read from its `Content-Type`; `other` also takes a response
 /// without one and a request not answered yet.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "lowercase")]
 pub enum MitmKind {
     Json,
@@ -210,41 +210,16 @@ pub enum MitmKind {
 }
 
 dto! {
-    /// An empty list or an absent field lets every exchange through; a list keeps the
-    /// exchanges that match any of its items.
+    /// An empty `hosts` or an absent `text` only leaves its own part open: with both given,
+    /// an exchange has to match both.
     #[derive(Default)]
     pub struct MitmFilter {
-        #[serde(default, skip_serializing_if = "Vec::is_empty")]
-        pub statuses: Vec<MitmStatus>,
-        /// Compared without case.
-        #[serde(default, skip_serializing_if = "Vec::is_empty")]
-        pub methods: Vec<String>,
-        #[serde(default, skip_serializing_if = "Vec::is_empty")]
-        pub kinds: Vec<MitmKind>,
-        /// The URL's host, without its port, compared whole and without case.
+        /// The URL's host, without its port, compared whole and without case; any of them.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         pub hosts: Vec<String>,
-        /// The `process` of the exchange's connection as `connection.watch` lists it,
-        /// compared without case; `""` for none.
-        #[serde(default, skip_serializing_if = "Vec::is_empty")]
-        pub apps: Vec<String>,
-        /// Whether a rewrite, a local map or a script acted on it.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        pub rewritten: Option<bool>,
-        /// Took at least this long, in milliseconds; an exchange still in progress by how
-        /// long it had waited when the query ran, so a client counts its running time from
-        /// `start` itself.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        pub slow_ms: Option<i64>,
         /// Found without case in the URL, method, content type, error or app.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pub text: Option<String>,
-        /// Started at or after, in Unix milliseconds.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        pub from: Option<i64>,
-        /// Started before, in Unix milliseconds.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        pub to: Option<i64>,
     }
 
     /// The capture across connections, newest first. Ids only grow and the oldest
@@ -253,9 +228,9 @@ dto! {
     /// `before`. To follow it, pass the `version` of the first page of a pass as `since`
     /// with no `before`; when that answer has a `next`, keep the same `since` and pass
     /// `next` as `before` until no `next` comes, then start the next pass from the first
-    /// page's `version`. `matched`, `facets` and `rate` count every held match whatever
-    /// `before` and `since` say. A value out of range, `from` after `to`, or a filter
-    /// list or `text` over its limit is refused as invalid params.
+    /// page's `version`. `matched` counts every held match whatever `before` and `since`
+    /// say. A value out of range, or a host or `text` over its limit, is refused as invalid
+    /// params.
     #[derive(Default)]
     pub struct MitmQueryParams {
         #[serde(default)]
@@ -271,13 +246,6 @@ dto! {
         /// changing the version.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pub since: Option<u64>,
-        /// Also count the held exchanges by status, method, kind and app.
-        #[serde(default)]
-        pub facets: bool,
-        /// Also count the matches by the second they started in, from this time on
-        /// (Unix milliseconds).
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        pub rate_from: Option<i64>,
     }
 }
 
@@ -307,13 +275,6 @@ pub struct MitmQueryAnswer {
     /// Changed since `since` and no longer matching, so a client drops them.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub unmatched: Vec<i64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub facets: Option<MitmFacets>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub rate: Option<Vec<MitmRateBucket>>,
-    /// Of the finished matches, in milliseconds.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub median_duration: Option<i64>,
 }
 
 /// One exchange as `mitm.query` and `mitm.exchanges` list it.
@@ -441,29 +402,6 @@ pub struct MitmApp {
     pub process_path: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub uid: Option<u32>,
-}
-
-/// Each dimension counts the matches of every other part of the filter, so a view can
-/// offer the other values of a dimension it already narrowed.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-pub struct MitmFacets {
-    /// Keyed as `MitmStatus` names them.
-    pub status: BTreeMap<String, u64>,
-    /// Keyed in upper case.
-    pub method: BTreeMap<String, u64>,
-    /// Keyed as `MitmKind` names them.
-    pub kind: BTreeMap<String, u64>,
-    /// Keyed by process; `""` holds the exchanges of no known app.
-    pub app: BTreeMap<String, u64>,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-pub struct MitmRateBucket {
-    /// The second's start, in Unix milliseconds.
-    pub t: i64,
-    pub requests: u64,
-    /// Failed, or answered 4xx or 5xx.
-    pub errors: u64,
 }
 
 fn is_false(value: &bool) -> bool {

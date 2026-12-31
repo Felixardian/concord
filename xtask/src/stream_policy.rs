@@ -5,7 +5,7 @@
 use std::collections::BTreeSet;
 use std::path::Path;
 
-use crate::sources::{self, Source};
+use crate::sources::{self, Quoted, Source, is_ident, quoted};
 
 const TRAIT_FILE: &str = "crates/common/src/stream.rs";
 const SOURCE_ROOTS: &[&str] = &["crates", "bins", "tools"];
@@ -32,116 +32,16 @@ pub(crate) fn check(root: &Path) -> Result<(), String> {
 /// Replaces comments and the contents of string and char literals with spaces, keeping line
 /// breaks, so braces and names inside them do not count.
 fn blank(source: &str) -> String {
-    let chars: Vec<char> = source.chars().collect();
     let mut out = String::with_capacity(source.len());
-    let mut i = 0;
-    let keep = |c: char| if c == '\n' { '\n' } else { ' ' };
-    while let Some(&c) = chars.get(i) {
-        let next = chars.get(i + 1).copied();
-        if c == '/' && next == Some('/') {
-            while let Some(&c) = chars.get(i).filter(|&&c| c != '\n') {
-                out.push(keep(c));
-                i += 1;
-            }
-        } else if c == '/' && next == Some('*') {
-            let mut depth = 0;
-            while let Some(&c) = chars.get(i) {
-                let next = chars.get(i + 1).copied();
-                if c == '/' && next == Some('*') {
-                    depth += 1;
-                    out.push_str("  ");
-                    i += 2;
-                } else if c == '*' && next == Some('/') {
-                    depth -= 1;
-                    out.push_str("  ");
-                    i += 2;
-                    if depth == 0 {
-                        break;
-                    }
-                } else {
-                    out.push(keep(c));
-                    i += 1;
-                }
-            }
-        } else if let Some(hashes) = raw_string_start(&chars, i) {
-            let prefix = chars.iter().skip(i).take_while(|&&c| c != '"').count() + 1;
-            out.extend(std::iter::repeat_n(' ', prefix));
-            i += prefix;
-            while let Some(&c) = chars.get(i) {
-                let closes =
-                    c == '"' && (1..=hashes).all(|offset| chars.get(i + offset) == Some(&'#'));
-                if closes {
-                    out.extend(std::iter::repeat_n(' ', hashes + 1));
-                    i += hashes + 1;
-                    break;
-                }
-                out.push(keep(c));
-                i += 1;
-            }
-        } else if c == '"' {
-            out.push(' ');
-            i += 1;
-            while let Some(&c) = chars.get(i) {
-                out.push(keep(c));
-                i += 1;
-                if c == '\\' {
-                    if let Some(&escaped) = chars.get(i) {
-                        out.push(keep(escaped));
-                        i += 1;
-                    }
-                } else if c == '"' {
-                    break;
-                }
-            }
-        } else if c == '\'' && is_char_literal(&chars, i) {
-            out.push(' ');
-            i += 1;
-            while let Some(&c) = chars.get(i) {
-                out.push(' ');
-                i += 1;
-                if c == '\\' {
-                    out.push(' ');
-                    i += 1;
-                } else if c == '\'' {
-                    break;
-                }
-            }
-        } else {
-            out.push(c);
-            i += 1;
-        }
+    let mut at = 0;
+    for Quoted { whole, .. } in quoted(source) {
+        out.push_str(&source[at..whole.start]);
+        let hidden = source[whole.clone()].chars();
+        out.extend(hidden.map(|c| if c == '\n' { '\n' } else { ' ' }));
+        at = whole.end;
     }
+    out.push_str(&source[at..]);
     out
-}
-
-fn raw_string_start(chars: &[char], i: usize) -> Option<usize> {
-    let before = i.checked_sub(1).and_then(|j| chars.get(j)).copied();
-    if before.is_some_and(is_ident) {
-        return None;
-    }
-    let mut j = i;
-    if chars.get(j) == Some(&'b') || chars.get(j) == Some(&'c') {
-        j += 1;
-    }
-    if chars.get(j) != Some(&'r') {
-        return None;
-    }
-    j += 1;
-    let hashes = chars.iter().skip(j).take_while(|&&c| c == '#').count();
-    (chars.get(j + hashes) == Some(&'"')).then_some(hashes)
-}
-
-/// A quote starts a char literal when it is `'\…'` or `'x'`; otherwise it is a lifetime.
-fn is_char_literal(chars: &[char], i: usize) -> bool {
-    match chars.get(i + 1) {
-        Some('\\') => true,
-        Some(_) => chars.get(i + 2) == Some(&'\''),
-        None => false,
-    }
-}
-
-fn is_ident(c: char) -> bool {
-    c.is_alphanumeric() || c == '_'
 }
 
 /// Drops whitespace except between two identifier characters, so a call reads the same however

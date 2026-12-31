@@ -1,18 +1,15 @@
 //! What only this crate's own tests use.
 
-use std::net::SocketAddr;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
-use async_trait::async_trait;
 use concord_common::mesh::{InboundPorts, MeshLogin};
 use concord_common::sync::lock;
 use concord_common::{
-    BoxStream, FlowHandler, FlowKey, FlowMeta, ProcessInfo, RawSocket, Tasks, UdpAssoc, UdpFlow,
-    UdpPayload, UdpReply,
+    BoxStream, FlowHandler, FlowMeta, Tasks, UdpAssoc, UdpFlow, UdpPayload, UdpReply,
 };
-use concord_platform::{HomeDir, InterfaceInfo, Platform, Protection};
+use concord_platform::{HomeDir, Platform};
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
 
@@ -49,29 +46,8 @@ impl Tracked {
     }
 }
 
-struct TestPlatform;
-
-#[async_trait]
-impl Platform for TestPlatform {
-    fn protect(&self, _socket: RawSocket) -> Protection {
-        Protection::Protected
-    }
-
-    async fn find_owner(&self, _flow: &FlowKey) -> Option<ProcessInfo> {
-        None
-    }
-
-    fn default_interface(&self) -> Option<InterfaceInfo> {
-        None
-    }
-
-    fn system_dns(&self) -> Option<Vec<SocketAddr>> {
-        Some(Vec::new())
-    }
-}
-
 pub(crate) fn test_platform() -> Arc<dyn Platform> {
-    Arc::new(TestPlatform)
+    Arc::<super::TestPlatform>::default()
 }
 
 pub(crate) fn test_host() -> NodeHost {

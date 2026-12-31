@@ -1,4 +1,5 @@
 use std::io;
+use std::sync::Arc;
 
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
@@ -12,10 +13,11 @@ use super::protocol::{
 use super::stream::{Decode, Encode};
 use crate::util::invalid_data;
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub(super) enum ChainKind {
     A,
-    B,
+    /// With the two size tables the node's key gives.
+    B(Arc<(Vec<usize>, Vec<usize>)>),
 }
 
 #[derive(Clone)]
@@ -194,7 +196,6 @@ pub(super) fn rc4_for(user_key: &[u8], hash: &[u8]) -> Rc4 {
 /// One direction of a chain connection: its running hash, length generator, counter and keystream.
 pub(super) struct Half {
     kind: ChainKind,
-    sizes: Option<(Vec<usize>, Vec<usize>)>,
     overhead: usize,
     user_key: Vec<u8>,
     hash: [u8; 16],
@@ -208,13 +209,11 @@ impl Half {
         kind: ChainKind,
         overhead: usize,
         user_key: &[u8],
-        sizes: Option<(Vec<usize>, Vec<usize>)>,
         hash: [u8; 16],
         rc4: Rc4,
     ) -> Self {
         Half {
             kind,
-            sizes,
             overhead,
             user_key: user_key.to_vec(),
             hash,
@@ -231,11 +230,11 @@ impl Half {
     }
 
     fn rand_len(&mut self, length: usize) -> usize {
-        match (self.kind, &self.sizes) {
-            (ChainKind::B, Some(sizes)) => {
+        match &self.kind {
+            ChainKind::A => rand_len_a(length, &self.hash, &mut self.rng),
+            ChainKind::B(sizes) => {
                 rand_len_b(sizes, self.overhead, length, &self.hash, &mut self.rng)
             }
-            _ => rand_len_a(length, &self.hash, &mut self.rng),
         }
     }
 }
@@ -253,15 +252,14 @@ pub(super) struct ChainDecoder {
 }
 
 pub(super) fn codecs(
-    kind: ChainKind,
+    kind: &ChainKind,
     base: &Base,
     user: &UserData,
-    sizes: Option<(Vec<usize>, Vec<usize>)>,
     session: &Session,
 ) -> (ChainEncoder, ChainDecoder) {
     let salt = match kind {
         ChainKind::A => "auth_chain_a",
-        ChainKind::B => "auth_chain_b",
+        ChainKind::B(_) => "auth_chain_b",
     };
     let mut head = Vec::new();
     rand_bytes(&mut head, 4);
@@ -279,7 +277,7 @@ pub(super) fn codecs(
     let server_hash = hmac_md5(&user.key, head.get(12..).unwrap_or_default());
     head.extend_from_slice(server_hash.get(..4).unwrap_or_default());
     let rc4 = rc4_for(&user.key, &client_hash);
-    let half = |hash, rc4| Half::new(kind, base.overhead, &user.key, sizes.clone(), hash, rc4);
+    let half = |hash, rc4| Half::new(kind.clone(), base.overhead, &user.key, hash, rc4);
     let encoder = ChainEncoder {
         head,
         half: half(client_hash, rc4.clone()),

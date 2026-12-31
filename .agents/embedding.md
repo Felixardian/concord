@@ -65,13 +65,18 @@ functions above, those of its `listen` feature (In Another Process Of The App) a
 
 | Function | Purpose |
 |---|---|
-| `concord_start(options)` | Build the core, once per process. `ConcordIosOptions` sets the runtime's worker threads (2 by default) and the memory watchdog's limit and safety margin (50 MiB, at which iOS kills the extension, and 6 MiB by default); a zero field or a null pointer keeps the default |
-| `concord_memory_pressure(level)` | Pass on the extension's memory pressure source, as `core.setPressure` takes it: 0 none, 2 warning, 3 critical |
+| `concord_start(options)` | Build the core, once per process. `ConcordIosOptions` sets the runtime's worker threads (2 by default) and the memory watchdog's limit and safety margin (50 MiB, at which iOS kills the extension, and 5 MiB by default); a zero field or a null pointer keeps the default |
+| `concord_memory_pressure(level)` | Pass on the extension's memory pressure source, as `core.setPressure` takes it: 0 none, 1 warning, 2 and up critical |
 
 There is no `protect` callback: an extension's own sockets never enter its tunnel. The system resolver is the tunnel's
 while it is up, so the host sends the network's DNS servers with `network.update`. As the device goes to sleep the host
 calls `network.closeIdle`, which closes the proxy connections nothing uses. Lines that cannot reach a session's
 `log.watch` go to unified logging.
+
+iOS sends what a tunnel does not take over the network below it, so a tunnel with IPv4 alone lets apps go around it over
+IPv6. A host that offers such a tunnel gives the system an IPv6 address and routes all the same and sets `refuseIpv6` in
+`tun.start`: the core then answers TCP with a reset and UDP with port unreachable at once, so that apps can go on over
+IPv4. An app that does not connect its UDP socket is not told of the answer and waits for its own timeout.
 
 MITM and scripts run in the extension under the limits of the iOS host profile (`docs/usage.md`, MITM In An iOS Packet
 Tunnel). Build the library with `cargo build --release --target aarch64-apple-ios -p concord-ios`. It allocates with

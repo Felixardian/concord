@@ -923,13 +923,9 @@ async fn splitting_during_shutdown_keeps_the_pending_close_and_reader() {
 }
 
 #[tokio::test]
-async fn reality_record_owner_keeps_cached_plaintext_and_key_update_on_late_split() {
-    let (client, mut server, splits) = observed(None, true, false).await;
-    let crate::TlsConn::Record(record) = client else {
-        panic!("aligned TLS must own its records");
-    };
-    let mut client =
-        crate::TlsConn::Tls13(Box::new(crate::tls13::stream::Tls13Stream::new(*record)));
+async fn record_owner_keeps_cached_plaintext_and_key_update_on_late_split() {
+    let (mut client, mut server, splits) = observed(None, true, false).await;
+    assert!(matches!(client, crate::TlsConn::Record(_)));
     server.get_mut().1.refresh_traffic_keys().unwrap();
     let expected = vec![43; 32768];
     server.write_all(&expected).await.unwrap();

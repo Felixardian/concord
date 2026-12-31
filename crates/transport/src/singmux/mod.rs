@@ -240,8 +240,7 @@ impl SingMuxClient {
     ) -> io::Result<Arc<dyn MuxSession>> {
         let conn = scope.scoped((self.dial)(mux_destination())).await?;
         let conn = until_closed(conn, &self.tasks, resets.clone());
-        let version = u8::from(self.opts.padding);
-        let request = encode_request(version, self.opts.protocol.id(), self.opts.padding);
+        let request = encode_request(self.opts.protocol.id(), self.opts.padding);
         let mut conn: BoxStream = protocol_conn(conn, request);
         if self.opts.padding {
             conn = padding_conn(conn);

@@ -21,18 +21,20 @@ pub(super) fn dial(
     reuse: Option<&XhttpReuse>,
 ) -> Result<QuicDialFn, BuildError> {
     if !tls.enabled {
-        return Err(BuildError::invalid("xhttp HTTP/3 requires TLS"));
+        return Err(BuildError::unavailable("xhttp HTTP/3 requires TLS"));
     }
     if tls.shadow_tls.is_some() {
-        return Err(BuildError::invalid(
+        return Err(BuildError::unavailable(
             "xhttp HTTP/3 does not support ShadowTLS",
         ));
     }
     if tls.jls.is_some() {
-        return Err(BuildError::invalid("xhttp HTTP/3 does not support JLS"));
+        return Err(BuildError::unavailable("xhttp HTTP/3 does not support JLS"));
     }
     if tls.is_reality() {
-        return Err(BuildError::invalid("xhttp HTTP/3 does not support REALITY"));
+        return Err(BuildError::unavailable(
+            "xhttp HTTP/3 does not support REALITY",
+        ));
     }
     let sni = tls.server_name_or(server).to_string();
     let options = tls_options(
@@ -50,7 +52,7 @@ pub(super) fn dial(
         server_name: Some(sni),
         crypto: quic_crypto(&options, ctx.trust.clone(), &["h3"])?,
         transport: {
-            let mut transport = H3Settings::new(reuse).transport()?;
+            let mut transport = transport(reuse)?;
             concord_quic::limit_windows(&mut transport, ctx.quic_windows);
             LinkTransport::Fixed(Arc::new(transport))
         },
@@ -77,45 +79,28 @@ pub(super) fn dial(
 const IDLE_TIMEOUT: Duration = Duration::from_secs(300);
 const KEEP_ALIVE: Duration = Duration::from_secs(10);
 
-#[derive(Debug, PartialEq, Eq)]
-struct H3Settings {
-    idle: Duration,
-    keep_alive: Option<Duration>,
-    server_bidi: u32,
-    datagram_buffer: Option<usize>,
+fn transport(reuse: Option<&XhttpReuse>) -> Result<quinn::TransportConfig, BuildError> {
+    let idle = IDLE_TIMEOUT
+        .try_into()
+        .map_err(|err| BuildError::invalid(format!("xhttp idle timeout: {err}")))?;
+    let mut transport = transport_config();
+    transport
+        .max_concurrent_bidi_streams(0u32.into())
+        .max_idle_timeout(Some(idle))
+        .keep_alive_interval(keep_alive(reuse))
+        .datagram_receive_buffer_size(None);
+    Ok(transport)
 }
 
-impl H3Settings {
-    fn new(reuse: Option<&XhttpReuse>) -> Self {
-        Self {
-            idle: IDLE_TIMEOUT,
-            keep_alive: XhttpReuse::keep_alive(reuse, KEEP_ALIVE)
-                .map(|period| period.min(IDLE_TIMEOUT / 2)),
-            server_bidi: 0,
-            datagram_buffer: None,
-        }
-    }
-
-    fn transport(self) -> Result<quinn::TransportConfig, BuildError> {
-        let idle = self
-            .idle
-            .try_into()
-            .map_err(|err| BuildError::invalid(format!("xhttp idle timeout: {err}")))?;
-        let mut transport = transport_config();
-        transport
-            .max_concurrent_bidi_streams(self.server_bidi.into())
-            .max_idle_timeout(Some(idle))
-            .keep_alive_interval(self.keep_alive)
-            .datagram_receive_buffer_size(self.datagram_buffer);
-        Ok(transport)
-    }
+fn keep_alive(reuse: Option<&XhttpReuse>) -> Option<Duration> {
+    XhttpReuse::keep_alive(reuse, KEEP_ALIVE).map(|period| period.min(IDLE_TIMEOUT / 2))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use concord_common::{BoxStream, CoreError, DialCx, Initiator, NodeDialer, PacketSession};
-    use concord_config::{Capabilities, ProxyParse, parse_proxy};
+    use concord_config::{Capabilities, parse_proxy};
     use serde_json::{Value, json};
 
     fn outbound(extra: Value) -> Result<Arc<dyn concord_common::Outbound>, BuildError> {
@@ -126,12 +111,8 @@ mod tests {
             .as_object_mut()
             .unwrap()
             .extend(extra.as_object().unwrap().clone());
-        let ProxyParse::Ok(def) =
-            parse_proxy(value.as_object().unwrap(), &Capabilities::full()).unwrap()
-        else {
-            panic!("quarantined");
-        };
-        crate::build_outbound(
+        let def = parse_proxy(value.as_object().unwrap(), &Capabilities::full()).unwrap();
+        crate::build::build_usable(
             &def,
             &BuildCtx::new(
                 concord_tls::TrustStore::new(b"", vec![]),
@@ -168,21 +149,13 @@ mod tests {
     }
 
     #[test]
-    fn xhttp_h3_quic_settings_match_reference() {
+    fn xhttp_h3_keep_alive_matches_reference() {
         for (period, seconds) in [(0, Some(10)), (37, Some(37)), (400, Some(150)), (-1, None)] {
             let reuse = XhttpReuse {
                 h_keep_alive_period: period,
                 ..Default::default()
             };
-            assert_eq!(
-                H3Settings::new(Some(&reuse)),
-                H3Settings {
-                    idle: Duration::from_secs(300),
-                    keep_alive: seconds.map(Duration::from_secs),
-                    server_bidi: 0,
-                    datagram_buffer: None,
-                }
-            );
+            assert_eq!(keep_alive(Some(&reuse)), seconds.map(Duration::from_secs));
         }
     }
 

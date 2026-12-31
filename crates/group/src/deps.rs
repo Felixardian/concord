@@ -2,6 +2,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use concord_common::{DialEnv, EventSink, NodeDialer, Outbound, Tasks};
+use concord_config::ConfigError;
 use concord_config::builtin::Builtin;
 use concord_config::proxy::ProxyDef;
 use concord_platform::HomeDir;
@@ -31,19 +32,6 @@ pub struct NoDefaults;
 
 impl TestDefaults for NoDefaults {}
 
-pub struct BuildFailure {
-    pub message: String,
-}
-
-pub enum Built {
-    Node(Arc<dyn Outbound>),
-    Quarantined {
-        name: String,
-        kind: String,
-        reason: String,
-    },
-}
-
 /// The one place the group crate touches how a proxy mapping becomes an outbound.
 pub trait NodeFactory: Send + Sync {
     fn builtin(&self, which: Builtin) -> Arc<dyn Outbound>;
@@ -51,15 +39,15 @@ pub trait NodeFactory: Send + Sync {
     /// Called once with the environment the built nodes will be dialed in.
     fn attach(&self, _env: &concord_common::DialEnv) {}
 
-    fn build_def(&self, def: &ProxyDef) -> Result<Arc<dyn Outbound>, BuildFailure>;
+    /// Fails for one that refuses the whole profile; a node that only cannot be used is built.
+    fn build_def(&self, def: &ProxyDef) -> Result<Arc<dyn Outbound>, ConfigError>;
 
-    /// A mapping out of a provider, which may be a type this core drops. `parsed` sees the
-    /// definition when the config crate reads one.
+    /// A mapping out of a provider. `parsed` sees its definition before the node is built.
     fn build_map(
         &self,
         map: &Map<String, Value>,
         parsed: &mut dyn FnMut(&mut ProxyDef),
-    ) -> Result<Built, String>;
+    ) -> Result<Arc<dyn Outbound>, ConfigError>;
 }
 
 pub type EnvFactory = Arc<dyn Fn(Arc<dyn NodeDialer>) -> DialEnv + Send + Sync>;

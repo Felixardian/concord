@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::error::Error as _;
 use std::future::Future;
 use std::io;
 use std::pin::Pin;
@@ -9,10 +10,10 @@ use std::time::Duration;
 use async_trait::async_trait;
 use concord_common::HttpFacts;
 use concord_common::intercept::{
-    ConnMark, ConnTag, HeldConn, InterceptFlow, Route, RuleLabel, UpstreamRequest,
+    ConnTag, HeldConn, InterceptFlow, Route, RuleLabel, UpstreamRequest,
 };
 use concord_common::sync::lock;
-use concord_common::{BoxStream, Tasks};
+use concord_common::{BoxStream, Decryption, Tasks, Undecrypted};
 use hyper::client::conn::{http1 as client1, http2 as client2};
 use hyper::server::conn::{http1 as server1, http2 as server2};
 use hyper::service::service_fn;
@@ -124,6 +125,12 @@ struct Activity {
     done: Notify,
 }
 
+impl Activity {
+    fn never_began(&self) -> bool {
+        self.inflight.load(Ordering::Acquire) == 0 && lock(&self.last).is_none()
+    }
+}
+
 pub(crate) struct ActivityGuard(Arc<Activity>);
 
 impl Drop for ActivityGuard {
@@ -198,11 +205,15 @@ impl Session {
         lock(&self.relays).push(self.tasks.spawn(relay));
     }
 
+    fn is_own_server(&self, host: &str, port: u16) -> bool {
+        port == self.flow.port && host.eq_ignore_ascii_case(&self.host)
+    }
+
     /// The client connection's flow for the server it came for, so that it is
     /// routed as it would be undecrypted, and a copy pointed at any other
     /// address a rewrite sends a request to.
     pub fn upstream_flow(&self, host: &str, port: u16) -> InterceptFlow {
-        if port == self.flow.port && host.eq_ignore_ascii_case(&self.host) {
+        if self.is_own_server(host, port) {
             return self.flow.clone();
         }
         self.flow.retarget(host, port)
@@ -210,10 +221,7 @@ impl Session {
 
     /// The connection `connect` opened, when a request to `host` and `port` would go out on it.
     pub(crate) fn opened_for(&self, host: &str, port: u16) -> Option<u64> {
-        if self.per_request.load(Ordering::Relaxed)
-            || port != self.flow.port
-            || !host.eq_ignore_ascii_case(&self.host)
-        {
+        if self.per_request.load(Ordering::Relaxed) || !self.is_own_server(host, port) {
             return None;
         }
         lock(&self.opened).as_ref().map(|conn| conn.seq)
@@ -221,23 +229,24 @@ impl Session {
 
     /// Lists the connection `connect` opened as one requests are decrypted on.
     pub fn decrypted(&self) {
-        self.mark(ConnMark::Decrypted);
-    }
-
-    /// Lists it as one whose client refused the certificate.
-    pub fn refused(&self) {
-        self.mark(ConnMark::Refused);
-    }
-
-    fn mark(&self, mark: ConnMark) {
-        if let Some(held) = lock(&self.held).take() {
-            held.release(mark);
+        if let Some(held) = lock(&self.held).as_ref() {
+            held.release(Some(Decryption::Decrypted));
         }
     }
 
+    pub fn failed(&self, why: Undecrypted) {
+        self.let_go(Some(Decryption::Failed(why)));
+    }
+
     pub fn release(&self) {
+        self.let_go(None);
+    }
+
+    fn let_go(&self, decryption: Option<Decryption>) {
         *lock(&self.ready) = None;
-        self.mark(ConnMark::Plain);
+        if let Some(held) = lock(&self.held).take() {
+            held.release(decryption);
+        }
     }
 
     fn tls_client(
@@ -255,8 +264,7 @@ impl Session {
     /// could leave it elsewhere, or it goes to a server a rewrite chose.
     pub fn routes_apart(&self, host: &str, port: u16) -> bool {
         self.per_request.load(Ordering::Relaxed)
-            || (port != self.flow.port || !host.eq_ignore_ascii_case(&self.host))
-                && self.core.shared.dialer.reads_http(&self.flow)
+            || !self.is_own_server(host, port) && self.core.shared.dialer.reads_http(&self.flow)
     }
 
     /// Shows `chain` on the exchange and lists a connection that never opened, closed at once.
@@ -325,8 +333,7 @@ impl Session {
         let ready = slot.as_ref()?;
         let negotiated_h2 = ready.tls.get_ref().1.alpn_protocol() == Some(ALPN_H2.as_bytes());
         let fits = key.https
-            && key.port == self.flow.port
-            && key.host.eq_ignore_ascii_case(&self.host)
+            && self.is_own_server(&key.host, key.port)
             && key
                 .route
                 .as_ref()
@@ -432,10 +439,10 @@ impl Session {
     {
         let sender = if h2 {
             let mut builder = client2::Builder::new(self.tasks.clone());
-            if let Some(windows) = self.core.shared.upstream_windows {
+            if let Some(http) = self.core.shared.http {
                 builder
-                    .initial_stream_window_size(windows.stream())
-                    .initial_connection_window_size(windows.connection());
+                    .initial_stream_window_size(http.upstream_windows.stream())
+                    .initial_connection_window_size(http.upstream_windows.connection());
             }
             let (sender, conn) = builder
                 .handshake(TokioIo::new(io))
@@ -446,8 +453,12 @@ impl Session {
             });
             Sender::H2(sender)
         } else {
-            let (sender, conn) = client1::Builder::new()
-                .title_case_headers(true)
+            let mut builder = client1::Builder::new();
+            builder.title_case_headers(true);
+            if let Some(http) = self.core.shared.http {
+                builder.max_buf_size(http.http1_buffer);
+            }
+            let (sender, conn) = builder
                 .handshake(TokioIo::new(io))
                 .await
                 .map_err(io::Error::other)?;
@@ -465,7 +476,7 @@ impl Session {
         S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
     {
         self.carry(io, h2).await;
-        self.finish();
+        self.finish(false);
     }
 
     /// [`serve`](Self::serve), also ended, relays included, once the CA it decrypts under is
@@ -478,8 +489,8 @@ impl Session {
     ) where
         S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
     {
-        self.carry(io, h2).with_cancellation_token(retired).await;
-        self.finish();
+        let carried = self.carry(io, h2).with_cancellation_token(retired).await;
+        self.finish(carried.is_none());
     }
 
     /// Drives the connection, then waits for the hijacked ones (WebSockets) still being relayed.
@@ -498,17 +509,29 @@ impl Session {
         let idle = idle_watch(self.activity.clone());
         let replaced = &self.core.replaced;
         if h2 {
-            let conn = server2::Builder::new(self.tasks.clone())
-                .timer(TokioTimer::new())
-                .serve_connection(TokioIo::new(io), service);
+            let mut builder = server2::Builder::new(self.tasks.clone());
+            builder.timer(TokioTimer::new());
+            if let Some(http) = self.core.shared.http {
+                builder
+                    .initial_stream_window_size(http.client_windows.stream())
+                    .initial_connection_window_size(http.client_windows.connection())
+                    .max_concurrent_streams(http.client_streams)
+                    .max_send_buf_size(http.client_send_buffer);
+            }
+            let conn = builder.serve_connection(TokioIo::new(io), service);
             tokio::pin!(conn);
             drive(conn, |conn| conn.graceful_shutdown(), idle, replaced).await;
         } else {
-            let conn = server1::Builder::new()
+            let mut builder = server1::Builder::new();
+            builder
                 // hyper's head timer also runs while a kept-alive connection waits for its next
                 // request; `idle_watch` bounds both, as for h2, since a partial head is no activity.
                 .header_read_timeout(None)
-                .title_case_headers(true)
+                .title_case_headers(true);
+            if let Some(http) = self.core.shared.http {
+                builder.max_buf_size(http.http1_buffer);
+            }
+            let conn = builder
                 .serve_connection(TokioIo::new(io), service)
                 .with_upgrades();
             tokio::pin!(conn);
@@ -520,7 +543,14 @@ impl Session {
         }
     }
 
-    fn finish(&self) {
+    fn finish(&self, retired: bool) {
+        let ended_here = retired || self.core.replaced.is_cancelled() || self.ended.is_cancelled();
+        if !ended_here
+            && self.activity.never_began()
+            && let Some(held) = lock(&self.held).as_ref()
+        {
+            held.no_request();
+        }
         self.ended.cancel();
         lock(&self.pool).clear();
         self.release();
@@ -551,7 +581,9 @@ async fn drive<C>(
 
 fn log_end(result: Result<(), hyper::Error>) {
     if let Err(err) = result {
-        tracing::debug!("[MITM] client connection ended: {err}");
+        let cause = err.source().map(|cause| format!(": {cause}"));
+        let cause = cause.unwrap_or_default();
+        tracing::debug!("[MITM] client connection ended: {err}{cause}");
     }
 }
 

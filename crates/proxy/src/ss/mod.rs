@@ -7,11 +7,10 @@ use std::io;
 use std::sync::Arc;
 
 use async_trait::async_trait;
+use concord_common::plugin::SimpleObfsMode;
 use concord_common::{Address, BoxStream, DialCx, Outbound, OutboundInfo, PacketSession, Stream};
 use concord_config::proxy::{ProxyDef, SsOpts, SsPlugin, TlsOpts};
-use concord_transport::{
-    Layer, ObfsMode, ObfsOptions, TransportStack, V2rayPluginOptions, WsOptions,
-};
+use concord_transport::{Layer, ObfsOptions, TransportStack, V2rayPluginOptions, WsOptions};
 use shadowsocks::context::SharedContext;
 use shadowsocks::crypto::CipherKind;
 
@@ -115,11 +114,8 @@ fn plugin_link(def: &ProxyDef, opts: &SsOpts, ctx: &BuildCtx) -> Result<Link, Bu
     let layers = match &opts.plugin {
         None => Vec::new(),
         Some(SsPlugin::Obfs { mode, host }) => {
-            let mode = match mode.as_str() {
-                "tls" => ObfsMode::Tls,
-                "http" => ObfsMode::Http,
-                other => return Err(BuildError::invalid(format!("obfs mode error: {other}"))),
-            };
+            let mode = SimpleObfsMode::parse(mode)
+                .ok_or_else(|| BuildError::invalid(format!("obfs mode error: {mode}")))?;
             vec![Layer::SimpleObfs(ObfsOptions {
                 mode,
                 host: host.clone(),
@@ -244,12 +240,7 @@ pub(crate) fn build(
         None => keyed(opts, ctx)?,
     };
     let link = plugin_link(def, opts, ctx)?;
-    let info = link.egress.info(
-        def.kind.outbound_kind(),
-        &opts.server,
-        opts.port,
-        def.common.udp,
-    );
+    let info = link.egress.info(def, &opts.server, opts.port);
     let version = uot::version(
         opts.udp_over_tcp_version,
         uot::LEGACY_VERSION,
@@ -269,7 +260,7 @@ pub(crate) fn build(
 #[cfg(test)]
 mod tests {
     use concord_config::proxy::ProxyKind;
-    use concord_config::{Capabilities, ProxyParse, parse_proxy};
+    use concord_config::{Capabilities, parse_proxy};
     use concord_tls::TrustStore;
     use serde_json::json;
 
@@ -283,7 +274,7 @@ mod tests {
         let Some(map) = node.as_object() else {
             unreachable!()
         };
-        let Ok(ProxyParse::Ok(def)) = parse_proxy(map, &Capabilities::full()) else {
+        let Ok(def) = parse_proxy(map, &Capabilities::full()) else {
             panic!("{cipher} did not parse");
         };
         let ProxyKind::Ss(opts) = &def.kind else {

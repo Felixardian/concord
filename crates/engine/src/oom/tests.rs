@@ -8,7 +8,7 @@ use concord_common::{
     Address, BoxStream, CoreOptions, DialCx, EventSink, HostResolver, IpVersion, Outbound,
     OutboundInfo, OutboundKind, PacketSession, Tasks,
 };
-use concord_group::{BuildFailure, Built, Builtin, GroupDeps, NodeFactory, Outbounds, RouteMoved};
+use concord_group::{Builtin, GroupDeps, NodeFactory, Outbounds, RouteMoved};
 use concord_platform::Platform;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
@@ -153,17 +153,15 @@ impl NodeFactory for SpyFactory {
     fn build_def(
         &self,
         _: &concord_config::proxy::ProxyDef,
-    ) -> Result<Arc<dyn Outbound>, BuildFailure> {
-        Err(BuildFailure {
-            message: "unused".into(),
-        })
+    ) -> Result<Arc<dyn Outbound>, concord_config::ConfigError> {
+        Err(concord_config::ConfigError::new("unused"))
     }
     fn build_map(
         &self,
         _: &serde_json::Map<String, serde_json::Value>,
         _: &mut dyn FnMut(&mut concord_config::proxy::ProxyDef),
-    ) -> Result<Built, String> {
-        Err("unused".into())
+    ) -> Result<Arc<dyn Outbound>, concord_config::ConfigError> {
+        Err(concord_config::ConfigError::new("unused"))
     }
 }
 

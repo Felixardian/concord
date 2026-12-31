@@ -143,10 +143,6 @@ impl Resolver {
         &self.hosts
     }
 
-    pub fn fake_ip_enabled(&self) -> bool {
-        self.enhancer.fake_ip_enabled()
-    }
-
     pub fn mapping_enabled(&self) -> bool {
         self.enhancer.mode != DnsMode::Normal
     }
@@ -355,11 +351,10 @@ impl Resolver {
             return found;
         }
         let group = self.group_for(initiator);
-        match version {
-            IpVersion::Ipv4 => group.lookup_v4(host, initiator).await,
-            IpVersion::Ipv6 => group.lookup_v6(host, initiator).await,
-            _ if self.dial.ipv6() => group.lookup_dual(host, initiator).await,
-            _ => group.lookup_v4(host, initiator).await,
+        match families(version, self.dial.ipv6()) {
+            (true, true) => group.lookup_dual(host, initiator).await,
+            (false, _) => group.lookup_v6(host, initiator).await,
+            (true, false) => group.lookup_v4(host, initiator).await,
         }
     }
 }
@@ -389,10 +384,15 @@ impl Resolver {
         {
             return None;
         }
-        let v4 = version != IpVersion::Ipv6;
-        let v6 = version == IpVersion::Ipv6 || (version != IpVersion::Ipv4 && ipv6);
+        let (v4, v6) = families(version, ipv6);
         self.group_for(initiator).cached_ips(host, v4, v6)
     }
+}
+
+/// Whether a lookup asks for A and for AAAA records.
+pub(crate) fn families(version: IpVersion, ipv6: bool) -> (bool, bool) {
+    let v6 = version == IpVersion::Ipv6 || (version != IpVersion::Ipv4 && ipv6);
+    (version != IpVersion::Ipv6, v6)
 }
 
 fn local(

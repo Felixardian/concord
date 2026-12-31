@@ -219,24 +219,29 @@ fn a_message_for_no_session_is_refused() {
     assert_eq!(unsafe { concord_send(u64::MAX, std::ptr::null(), 0) }, 0);
 }
 
+/// Held by a test that counts the subscriptions on the bus every session shares.
+static SUBSCRIBING: Mutex<()> = Mutex::new(());
+
 #[test]
 fn a_receiver_that_reports_the_host_gone_ends_the_session_and_its_subscriptions() {
+    let _alone = lock(&SUBSCRIBING);
     let host = open();
     host.hello();
     let watch = host.call(2, "route.watch", json!({}));
     assert!(watch["result"]["sub"].is_u64(), "{watch}");
     let bus = world().bus.clone();
-    assert_eq!(bus.topic_counts()[2], 1);
+    assert_eq!(bus.subscribers(), 1);
 
     host.alive.store(false, Ordering::SeqCst);
     assert!(host.send(&json!({"jsonrpc": "2.0", "id": 3, "method": "core.hello"})));
-    until(|| bus.topic_counts() == [0; 5]);
+    until(|| bus.subscribers() == 0);
     until(|| host.released.load(Ordering::SeqCst) == 1);
     until(|| !host.send(&json!({"id": 4})));
 }
 
 #[test]
 fn each_session_has_its_own_subscriptions() {
+    let _alone = lock(&SUBSCRIBING);
     let first = open();
     let second = open();
     first.hello();
@@ -244,12 +249,12 @@ fn each_session_has_its_own_subscriptions() {
     first.call(2, "log.watch", json!({}));
     second.call(2, "log.watch", json!({}));
     let bus = world().bus.clone();
-    assert_eq!(bus.topic_counts()[0], 2);
+    assert_eq!(bus.subscribers(), 2);
 
     concord_close(first.session);
-    until(|| bus.topic_counts()[0] == 1);
+    until(|| bus.subscribers() == 1);
     concord_close(second.session);
-    until(|| bus.topic_counts()[0] == 0);
+    until(|| bus.subscribers() == 0);
 }
 
 #[cfg(unix)]

@@ -3,22 +3,18 @@ use std::io;
 use concord_common::budget::BudgetExceeded;
 use concord_download::FetchError;
 
+use crate::resource::Fault;
+
 #[derive(Debug, thiserror::Error)]
 pub enum GroupError {
     #[error("{0}")]
     Config(#[from] concord_config::ConfigError),
     #[error("loop is detected in ProxyGroup, please check following ProxyGroups: {0:?}")]
     Cycle(Vec<String>),
-    #[error("{group}: `use` or `proxies` missing")]
-    MissingMembers { group: String },
     #[error("{group}: '{name}' not found")]
     NotFound { group: String, name: String },
     #[error("{0} cannot be dialed")]
     CannotDial(String),
-    #[error("{group}: empty fallback proxy '{name}' not found")]
-    EmptyFallback { group: String, name: String },
-    #[error("proxy group {0}: the duplicate name")]
-    Duplicate(String),
     #[error("parse proxy provider {provider} error: {message}")]
     Provider { provider: String, message: String },
 }
@@ -68,5 +64,15 @@ impl ProviderError {
             .and_then(|status| status.canonical_reason())
             .unwrap_or("");
         ProviderError::Status(format!("{code} {reason}").trim_end().to_string())
+    }
+}
+
+impl From<Fault> for ProviderError {
+    fn from(fault: Fault) -> Self {
+        match fault {
+            Fault::Io(err) => ProviderError::from_io(err),
+            Fault::Fetch(err) => ProviderError::Fetch(err),
+            Fault::Status(code) => ProviderError::status(code),
+        }
     }
 }

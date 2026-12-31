@@ -165,7 +165,7 @@ async fn aggregated_module_fetch_over_64_mib_emits_failed_keeps_old_file_and_cle
         .await
         .unwrap();
     let post = prepared.commit(None);
-    service.finish_post_commit(post).await;
+    post.finish().await;
 
     let wait_idle = || async {
         tracker.close();

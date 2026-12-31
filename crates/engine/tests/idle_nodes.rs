@@ -18,7 +18,7 @@ use concord_common::{
     Address, BoxStream, CoreEvent, CoreOptions, DialCx, DialEnv, EventSink, HostResolver,
     Initiator, IpVersion, LookupIps, NodeDialer, Outbound, PacketSession, SockOpts,
 };
-use concord_config::{Capabilities, ProxyParse, parse_proxy};
+use concord_config::{Capabilities, parse_proxy};
 use concord_engine::{Engine, EngineConfig, SetupRequest};
 use concord_net::Sockets;
 use concord_platform::NativePlatform;
@@ -190,11 +190,7 @@ async fn build(
     node["name"] = "node".into();
     node["server"] = "127.0.0.1".into();
     node["port"] = front.before(port).await.into();
-    let ProxyParse::Ok(def) =
-        parse_proxy(node.as_object().unwrap(), &Capabilities::full()).unwrap()
-    else {
-        panic!("{node} was skipped")
-    };
+    let def = parse_proxy(node.as_object().unwrap(), &Capabilities::full()).unwrap();
     let pem = std::fs::read(home.join("server.crt")).unwrap();
     let tasks = concord_common::Tasks::current(Default::default(), Default::default());
     let ctx = BuildCtx::new(TrustStore::new(&pem, Vec::new()), tasks);

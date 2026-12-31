@@ -6,12 +6,6 @@ inputs:
   target:
     description: The Rust target, such as aarch64-linux-android
     required: true
-  clang:
-    description: The NDK clang prefix for it, such as armv7a-linux-androideabi
-    required: true
-  abi:
-    description: The Android ABI for CMake, such as arm64-v8a
-    required: true
 
 runs:
   using: composite
@@ -29,17 +23,22 @@ runs:
       env:
         API: 24
         TARGET: ${{ inputs.target }}
-        CLANG: ${{ inputs.clang }}
-        ABI: ${{ inputs.abi }}
       run: |
+        # The clang prefix and the CMake ABI FlClash's `cargoCore` gives each target.
+        case "$TARGET" in
+          aarch64-linux-android) prefix=$TARGET abi=arm64-v8a ;;
+          armv7-linux-androideabi) prefix=armv7a-linux-androideabi abi=armeabi-v7a ;;
+          x86_64-linux-android) prefix=$TARGET abi=x86_64 ;;
+          *) echo "no Android ABI for $TARGET" >&2; exit 1 ;;
+        esac
         ndk=$ANDROID_NDK_ROOT
         host=$(ls -d "$ndk"/toolchains/llvm/prebuilt/*/)
-        clang=${host}bin/$CLANG$API-clang
+        clang=${host}bin/$prefix$API-clang
         under=${TARGET//-/_}
         upper=${under^^}
         toolchain=$RUNNER_TEMP/android.toolchain.cmake
         printf 'set(ANDROID_ABI "%s")\nset(ANDROID_PLATFORM "android-%s")\ninclude("%s")\n' \
-          "$ABI" "$API" "$ndk/build/cmake/android.toolchain.cmake" > "$toolchain"
+          "$abi" "$API" "$ndk/build/cmake/android.toolchain.cmake" > "$toolchain"
         {
           echo "ANDROID_NDK_HOME=$ndk"
           echo "CC_$under=$clang"
@@ -47,6 +46,6 @@ runs:
           echo "AR_$under=${host}bin/llvm-ar"
           echo "CARGO_TARGET_${upper}_LINKER=$clang"
           echo "CMAKE_TOOLCHAIN_FILE_$under=$toolchain"
-          echo "BINDGEN_EXTRA_CLANG_ARGS_$under=--sysroot=${host}sysroot --target=$CLANG$API"
+          echo "BINDGEN_EXTRA_CLANG_ARGS_$under=--sysroot=${host}sysroot --target=$prefix$API"
           echo "BORING_BSSL_RUST_CPPLIB=c++_static"
         } >> "$GITHUB_ENV"

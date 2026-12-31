@@ -83,6 +83,9 @@ pub fn node(info: &NodeInfo, state: Option<&ProxyState>) -> Value {
     let dialer_proxy = info.dialer_proxy.as_deref();
     let mut map = base(&info.name, &info.kind, provider, dialer_proxy, state);
     map.insert("id".into(), json!(""));
+    if let Some(reason) = &info.unavailable {
+        map.insert("unavailable".into(), json!(reason));
+    }
     Value::Object(map)
 }
 

@@ -13,7 +13,7 @@ use concord_engine::{Engine, EngineConfig};
 use concord_ipc::{
     AuthError, FramedChannel, FramedReader, FramedWriter, Token, dial, initiate, respond,
 };
-use concord_message::{Incoming, MessageChannel, MessageReader, MessageWriter, ServerConfig};
+use concord_message::{Incoming, MessageChannel, MessageReader, MessageWriter};
 use concord_platform::NativePlatform;
 use concord_rpc::Server;
 use concord_test_support::port_to_bind_later;
@@ -107,7 +107,7 @@ struct Core {
     dir: tempfile::TempDir,
 }
 
-async fn connect(limit: Option<u64>) -> Core {
+async fn connect() -> Core {
     let dir = tempfile::tempdir().unwrap();
     let socket = dir.path().join("host.sock");
     let listener = UnixListener::bind(&socket).unwrap();
@@ -123,18 +123,9 @@ async fn connect(limit: Option<u64>) -> Core {
     let serving = tokio::spawn(async move {
         let mut connection = dial(&address).await.unwrap();
         initiate(&mut connection, &token(TOKEN)).await.unwrap();
-        let channel = match limit {
-            Some(limit) => FramedChannel::with_limit(connection, limit),
-            None => FramedChannel::new(connection),
-        };
-        let server = Server::with_config(
-            control,
-            ServerConfig {
-                max_message: limit.unwrap_or(concord_proto::MAX_MESSAGE),
-                max_reply: limit.unwrap_or(concord_proto::MAX_REPLY),
-            },
-        );
-        server.serve(channel).await;
+        Server::new(control)
+            .serve(FramedChannel::new(connection))
+            .await;
     });
     let (mut stream, _) = listener.accept().await.unwrap();
     respond(&mut stream, &token(TOKEN)).await.unwrap();
@@ -167,7 +158,7 @@ async fn a_real_engine_runs_from_hello_to_a_closed_connection_over_the_socket() 
         bus,
         serving,
         dir,
-    } = connect(None).await;
+    } = connect().await;
     let home = dir.path().join("home");
     std::fs::create_dir_all(&home).unwrap();
     let proxy = port_to_bind_later();
@@ -292,24 +283,8 @@ async fn a_real_engine_runs_from_hello_to_a_closed_connection_over_the_socket() 
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_message_above_the_limit_is_answered_with_payload_too_large_and_the_stream_stays_in_step()
-{
-    let Core { mut peer, .. } = connect(Some(1024 * 1024)).await;
-    let big = vec![b'x'; 2 * 1024 * 1024];
-    peer.writer.send(big).await.ok().unwrap();
-
-    let answer = peer.message().await;
-
-    assert_eq!(answer["id"], Value::Null, "{answer}");
-    assert_eq!(answer["error"]["data"]["kind"], "payload_too_large");
-    assert_eq!(answer["error"]["data"]["limit"], 1024 * 1024);
-    let after = peer.ok("core.stats", Value::Null).await;
-    assert!(after["rss"].as_u64().unwrap() > 0);
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_slow_reader_does_not_lose_or_reorder_responses() {
-    let Core { mut peer, .. } = connect(None).await;
+    let Core { mut peer, .. } = connect().await;
     let mut ids = Vec::new();
     for _ in 0..200 {
         ids.push(peer.request("core.stats", Value::Null).await);

@@ -49,7 +49,7 @@ const GEOX_INERT: &[&str] = &["geoip"];
 
 /// How mihomo's stacks run: which stack, gVisor's goroutines per channel, the most it hands the
 /// kernel in one GSO write, and which darwin syscalls move packets. Concord has one stack of its
-/// own.
+/// own, so a value is only checked.
 const TUN_INERT: &[&str] = &[
     "stack",
     "gso-max-size",

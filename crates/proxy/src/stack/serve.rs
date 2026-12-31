@@ -45,9 +45,7 @@ impl Stack {
         if inner.udp.contains_key(&port) {
             return Err(io::Error::from(io::ErrorKind::AddrInUse));
         }
-        inner.udp.insert(port, UdpSlot::default());
-        drop(inner);
-        Ok(self.udp_port(port))
+        Ok(self.udp_port(&mut inner, port))
     }
 
     pub(crate) fn serve_udp(

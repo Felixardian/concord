@@ -121,14 +121,14 @@ async fn mitm_rebuild_inherits_arbiter_pressure_without_resurrecting_or_downgrad
     let dir3 = tempfile::tempdir().unwrap();
     let fx = EngineFixture::new_async().await;
     fx.engine.set_pressure(3);
-    assert_eq!(fx.engine.mitm().pressure(), 3);
+    assert_eq!(fx.engine.mitm().pressure(), 2);
 
     fx.engine.set_pressure(1);
     fx.engine
         .init_async(dir2.path().to_str().unwrap(), 0)
         .await
         .unwrap();
-    assert_eq!(fx.engine.mitm().pressure(), 3);
+    assert_eq!(fx.engine.mitm().pressure(), 2);
 
     tokio::time::pause();
     tokio::time::advance(Duration::from_secs(61)).await;
@@ -161,7 +161,7 @@ async fn manual_release_drains_pools_without_resetting_outbounds() {
 }
 
 #[tokio::test]
-async fn a_decrypted_connection_past_the_line_has_an_unarmed_watchdog_sample_at_once() {
+async fn a_connection_past_the_line_is_relayed_and_has_an_unarmed_watchdog_sample_at_once() {
     use concord_common::intercept::{InterceptFlow, Offer};
 
     let _guard = PROCESS_PRESSURE_LOCK.lock().await;
@@ -179,7 +179,7 @@ async fn a_decrypted_connection_past_the_line_has_an_unarmed_watchdog_sample_at_
     let source = ControllableSource::new(false, sample(10 * MIB, None));
     let (watchdog, tracker) = fx.watchdog(source.clone());
     let wake = fx.engine.memory.pressure().wake().clone();
-    let decrypt = async || {
+    let connect = async || {
         let flow = InterceptFlow::to_dst(
             concord_common::FlowMeta {
                 network: concord_common::Network::Tcp,
@@ -194,13 +194,13 @@ async fn a_decrypted_connection_past_the_line_has_an_unarmed_watchdog_sample_at_
         let (_client, stream) = tokio::io::duplex(64);
         let request = b"GET / HTTP/1.1\r\nHost: example.test\r\n\r\n";
         let offer = interceptor.offer(&flow, Box::new(stream), request.to_vec());
-        assert!(matches!(offer.await, Offer::Serve(_)));
+        assert!(matches!(offer.await, Offer::Declined { .. }));
     };
 
     watchdog.apply(Some(limit(100 * MIB)));
     source.wait_for_next_sample(0).await;
     *lock(&source.current) = sample(92 * MIB, None);
-    decrypt().await;
+    connect().await;
     wait_for_pressure(MemoryPressure::Warning).await;
 
     let arbiter = fx.engine.memory.pressure();
@@ -210,7 +210,7 @@ async fn a_decrypted_connection_past_the_line_has_an_unarmed_watchdog_sample_at_
     arbiter.with_watchdog_action(&armed, |levels| {
         arbiter.write_watchdog_locked(levels, MemoryPressure::Warning);
     });
-    decrypt().await;
+    connect().await;
     assert!(poll_once(&mut Box::pin(wake.notified())).await.is_pending());
     arbiter.retire_watchdog(&armed);
     fx.engine.shutdown().await;

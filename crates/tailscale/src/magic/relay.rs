@@ -205,26 +205,22 @@ fn backoff(failures: u32) -> Duration {
     step.min(BACKOFF_CAP).mul_f64(rand::random_range(0.5..1.5))
 }
 
-/// TLS to the first node of `region` that takes a connection, that node's index and port, and
-/// whether it is over IPv6.
+/// TLS to the first node of `region` that takes a connection, that node's index, and whether it
+/// is over IPv6.
 async fn reach(
     env: &dyn Env,
     region: &Region,
     prefer_v6: bool,
-) -> io::Result<(BoxStream, usize, u16, bool)> {
+) -> io::Result<(BoxStream, usize, bool)> {
     let mut failed = None;
     for (index, node) in region.nodes.iter().enumerate() {
         if node.stun_only {
             continue;
         }
-        let port = match node.port {
-            0 => HTTPS_PORT,
-            port => port,
-        };
-        let dialed = timeout(DIAL_TIMEOUT, dial(env, node, port, prefer_v6)).await;
+        let dialed = timeout(DIAL_TIMEOUT, dial(env, node, prefer_v6)).await;
         match dialed.unwrap_or_else(|_| Err(io::ErrorKind::TimedOut.into())) {
             Ok((stream, v6)) => {
-                return Ok((secure(env.trust(), stream, node).await?, index, port, v6));
+                return Ok((secure(env.trust(), stream, node).await?, index, v6));
             }
             Err(err) => {
                 failed.get_or_insert(err);
@@ -235,29 +231,31 @@ async fn reach(
         .unwrap_or_else(|| io::Error::new(io::ErrorKind::NotFound, "the region has no relay node")))
 }
 
-fn host_of(region: &Region, index: usize, port: u16) -> String {
+fn host_of(region: &Region, index: usize) -> String {
     let node = region.nodes.get(index);
-    node.map_or_else(String::new, |node| authority(&node.host, port, HTTPS_PORT))
+    node.map_or_else(String::new, |node| {
+        authority(&node.host, node.port, HTTPS_PORT)
+    })
 }
 
 /// The relay protocol's stream to a node of `region`.
 async fn connect(env: &dyn Env, region: &Region, prefer_v6: bool) -> io::Result<BoxStream> {
-    let (stream, index, port, _) = reach(env, region, prefer_v6).await?;
+    let (stream, index, _) = reach(env, region, prefer_v6).await?;
     // For the server's statistics: the node this one would rather have had.
     let ideal = region.nodes.first().filter(|_| index > 0);
     let ideal = ideal.map(|first| first.name.as_str());
-    upgrade(stream, &host_of(region, index, port), ideal).await
+    upgrade(stream, &host_of(region, index), ideal).await
 }
 
 /// How long one small request takes on a connection already open, and whether that is over IPv6.
 pub(super) async fn measure(env: &dyn Env, region: &Region) -> io::Result<(Duration, bool)> {
     let measured = async {
-        let (stream, index, port, v6) = reach(env, region, false).await?;
+        let (stream, index, v6) = reach(env, region, false).await?;
         let (mut sender, connection) = http1::handshake(TokioIo::new(stream))
             .await
             .map_err(io::Error::other)?;
         let request = Request::get("/derp/latency-check")
-            .header(HOST, host_of(region, index, port))
+            .header(HOST, host_of(region, index))
             .body(Empty::<Bytes>::new())
             .map_err(io::Error::other)?;
         let started = Instant::now();
@@ -302,12 +300,8 @@ fn targets(node: &RelayNode, by_proxy: bool) -> Vec<(String, IpVersion)> {
     targets
 }
 
-async fn dial(
-    env: &dyn Env,
-    node: &RelayNode,
-    port: u16,
-    prefer_v6: bool,
-) -> io::Result<(BoxStream, bool)> {
+async fn dial(env: &dyn Env, node: &RelayNode, prefer_v6: bool) -> io::Result<(BoxStream, bool)> {
+    let port = node.port;
     let targets = targets(node, env.by_proxy());
     let ((first, v4), (second, v6)) = match targets.as_slice() {
         [] => {
@@ -880,13 +874,13 @@ mod tests {
         let mut node = node(port, String::new());
         node.host = "dual.test".into();
         node.v4 = None;
-        let dialed = timeout(DIAL_TIMEOUT, dial(&env, &node, port, false)).await;
+        let dialed = timeout(DIAL_TIMEOUT, dial(&env, &node, false)).await;
         assert!(dialed.unwrap().unwrap().1, "not over IPv6");
 
         // IPv6 has its turn alone where it is known to work.
         let hosts = |env: &TestEnv| env.dialed().len();
         let before = hosts(&env);
-        assert!(dial(&env, &node, port, true).await.is_ok());
+        assert!(dial(&env, &node, true).await.is_ok());
         assert_eq!(hosts(&env), before + 1);
     }
 

@@ -60,12 +60,12 @@ pub(crate) async fn dial_inner(
     inner: &Arc<Inner>,
     runtime: &Arc<Runtime>,
     own: Own<'_>,
-) -> io::Result<(BoxStream, Box<[Arc<str>]>)> {
-    let (stream, decision, _) = dial_own(inner, runtime, own).await?;
-    Ok((stream, decision.chain))
+) -> io::Result<BoxStream> {
+    let (stream, ..) = dial_own(inner, runtime, own).await?;
+    Ok(stream)
 }
 
-/// As `dial_inner`, with the connection's [Decision::reuse_key].
+/// As `dial_inner`, with the connection's chain and [Decision::reuse_key].
 pub(crate) async fn dial_probe(
     inner: &Arc<Inner>,
     runtime: &Arc<Runtime>,

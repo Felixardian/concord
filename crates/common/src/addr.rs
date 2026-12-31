@@ -65,13 +65,6 @@ impl Address {
             Address::Domain(host, _) => host.to_string(),
         }
     }
-
-    pub fn with_port(&self, port: u16) -> Self {
-        match self {
-            Address::Socket(addr) => Address::Socket(SocketAddr::new(addr.ip(), port)),
-            Address::Domain(host, _) => Address::Domain(host.clone(), port),
-        }
-    }
 }
 
 impl fmt::Display for Address {
@@ -260,6 +253,20 @@ pub fn is_lan(ip: IpAddr) -> bool {
     }
 }
 
+/// Whether the internet can hold `ip`: neither a LAN's, nor a carrier's (RFC 6598), nor the
+/// broadcast address.
+pub fn is_public(ip: IpAddr) -> bool {
+    let ip = unmap(ip);
+    !is_lan(ip)
+        && !matches!(ip, IpAddr::V4(ip) if matches!(ip.octets(), [100, 64..=127, ..] | [255, 255, 255, 255]))
+}
+
+pub fn mentions_public_ip(text: &str) -> bool {
+    text.split(|ch: char| !(ch == '.' || ch == ':' || ch.is_ascii_alphanumeric()))
+        .filter_map(|word| word.parse().ok())
+        .any(is_public)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -374,5 +381,44 @@ mod ip4p_tests {
         assert_eq!(target("[2001:1::1]:9"), None);
         assert_eq!(target("32.1.0.0:9"), None);
         assert_eq!(target("[::ffff:32.1.0.0]:9"), None);
+    }
+
+    #[test]
+    fn an_address_has_to_be_whole() {
+        let cases = [
+            ("fl=12f\nip=203.0.113.7\nts=1700000000.1", true),
+            (r#"{"ip":"2001:db8::7","country":"JP"}"#, true),
+            (r#"{"ip":"::ffff:203.0.113.7"}"#, true),
+            (r#"a::after{content:""}"#, false),
+            ("div::before,li::marker{color:#fff}", false),
+            ("::-webkit-scrollbar{width:0}", false),
+            (r#"<a href="http://127.0.0.1/login">"#, false),
+        ];
+        for (body, want) in cases {
+            assert_eq!(
+                mentions_public_ip(body),
+                want,
+                "mentions_public_ip({body:?})"
+            );
+        }
+    }
+
+    #[test]
+    fn local_addresses_do_not_count() {
+        for body in [
+            "ip=192.168.1.1",
+            r#"{"ip":"10.20.30.40"}"#,
+            "ip=172.16.0.9",
+            "ip=100.64.12.34",
+            "ip=100.127.255.254",
+            r#"{"ip":"fd00::1"}"#,
+            r#"{"ip":"::ffff:192.168.1.1"}"#,
+            "ip=169.254.1.1",
+            "ip=0.0.0.0",
+            "ip=255.255.255.255",
+        ] {
+            assert!(!mentions_public_ip(body), "mentions_public_ip({body:?})");
+        }
+        assert!(mentions_public_ip("ip=100.128.0.1"));
     }
 }

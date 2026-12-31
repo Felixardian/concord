@@ -5,6 +5,8 @@ use concord_common::ClockOffset;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::task::JoinHandle;
 
+use super::hello::parse_hello;
+use super::hello_utls::first_hello;
 use super::support::{Ca, Leaf, Seen, ServerSpec, echo_server, server_config};
 use crate::{ClientFingerprint, TlsConn, TlsConnector, TlsOptions, TrustStore};
 
@@ -70,20 +72,19 @@ async fn every_backend_handshakes_and_echoes_with_alpn() {
 #[tokio::test]
 async fn backend_choice_follows_the_options() {
     let ca = Ca::new();
-    let plain = TlsConnector::new(options(None, "a.test"), ca.trust()).unwrap();
-    assert_eq!(plain.fingerprint(), None);
-    let chrome = TlsConnector::new(
-        options(Some(ClientFingerprint::Chrome), "a.test"),
-        ca.trust(),
-    )
-    .unwrap();
-    assert_eq!(chrome.fingerprint(), Some(ClientFingerprint::Chrome));
-    let random = TlsConnector::new(
-        options(Some(ClientFingerprint::Random), "a.test"),
-        ca.trust(),
-    )
-    .unwrap();
-    assert!(random.fingerprint().is_some());
+    let ciphers = async |fingerprint| {
+        let connector = TlsConnector::new(options(fingerprint, "a.test"), ca.trust()).unwrap();
+        parse_hello("", &first_hello(connector).await).ciphers
+    };
+    let plain = ciphers(None).await;
+    let chrome = ciphers(Some(ClientFingerprint::Chrome)).await;
+    assert!(!plain.contains(&"GREASE".to_string()));
+    assert!(chrome.contains(&"GREASE".to_string()));
+    let picked = ClientFingerprint::Random.resolve_random();
+    assert_eq!(
+        ciphers(Some(ClientFingerprint::Random)).await,
+        ciphers(Some(picked)).await
+    );
 }
 
 #[tokio::test]

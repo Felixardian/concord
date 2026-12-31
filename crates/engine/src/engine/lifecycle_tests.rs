@@ -407,6 +407,7 @@ async fn a_declined_flow_replays_the_prefix_and_dials_with_its_original_runtime(
             Offer::Declined {
                 stream,
                 head: head.into(),
+                why: None,
             }
         }
 
@@ -1351,7 +1352,7 @@ async fn mitm_old_gen_download_finishing_inside_a_setup_never_reaches_the_new_pr
         .await
         .expect("Gen A finished its download and queued on the gate");
     let post = prep_b.commit(None);
-    engine.mitm().finish_post_commit(post).await;
+    post.finish().await;
     // Gen B's own fetch is held at the origin, so the next holder after Gen A, which queued
     // first, is this acquisition: whatever Gen A was let do is done when it returns.
     drop(gate.lock().await);

@@ -463,13 +463,36 @@ fn every_applied_key_changes_what_loads() {
     assert!(failures.is_empty(), "{failures:#?}");
 }
 
+/// mihomo decodes these before it uses any, so a value has to be of the key's type.
+fn tun_values(key: &str) -> &'static [&'static str] {
+    match key {
+        "stack" => &["gvisor", "System", "MIXED", "mips", "null"],
+        "inet6-address" => &["['fd00::1/126']"],
+        "loopback-address" => &["[10.7.0.1]"],
+        "include-android-user" => &["[10]"],
+        "iproute2-table-index"
+        | "iproute2-rule-index"
+        | "icmp-timeout"
+        | "file-descriptor"
+        | "gso-max-size"
+        | "processors-per-channel" => &["9", "'9'", "null"],
+        "dns-mode" => &["hijack"],
+        "endpoint-independent-nat" | "recvmsgx" | "sendmsgx" => &["true", "'false'", "null"],
+        _ => &["[a]"],
+    }
+}
+
 #[test]
 fn every_unsupported_key_is_warned() {
     let mut failures = Vec::new();
     for (section, tiers) in SECTIONS {
         for key in tiers.t2 {
             let path = path(section, key);
-            match loaded(&nested(&path, "true")) {
+            let value = match section {
+                "tun" => tun_values(key)[0],
+                _ => "true",
+            };
+            match loaded(&nested(&path, value)) {
                 Ok((_, warnings)) if warnings.contains(&(path.clone(), "unsupported_key")) => {}
                 other => failures.push(format!("{path}: not warned ({other:?})")),
             }
@@ -484,7 +507,7 @@ fn every_unsupported_key_is_warned() {
 }
 
 #[test]
-fn an_inert_key_takes_any_value_without_an_effect_or_a_warning() {
+fn an_inert_key_has_no_effect_and_no_warning() {
     let mut failures = Vec::new();
     for platform in Platform::ALL {
         let options = LoadOptions {
@@ -498,7 +521,11 @@ fn an_inert_key_takes_any_value_without_an_effect_or_a_warning() {
         for (section, tiers) in SECTIONS {
             for key in tiers.inert {
                 let path = path(section, key);
-                for value in ["true", "bogus", "1", "[a]", "{a: 1}", "null"] {
+                let values = match section {
+                    "tun" => tun_values(key),
+                    _ => &["true", "bogus", "1", "[a]", "{a: 1}", "null"],
+                };
+                for value in values {
                     match loaded_with(&nested(&path, value), &options) {
                         Ok((applied, warnings)) if applied == empty && warnings.is_empty() => {}
                         other => failures.push(format!("{path}: {value}, {platform:?}: {other:?}")),

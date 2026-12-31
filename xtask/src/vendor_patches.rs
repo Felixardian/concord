@@ -82,14 +82,10 @@ fn hash_tree(dir: &Path, prefix: &str, out: &mut BTreeMap<String, String>) -> Re
             hash_tree(&path, &format!("{relative}/"), out)?;
         } else {
             let bytes = std::fs::read(&path).map_err(|err| format!("{}: {err}", path.display()))?;
-            out.insert(relative, hex(&Sha256::digest(&bytes)));
+            out.insert(relative, hex::encode(Sha256::digest(&bytes)));
         }
     }
     Ok(())
-}
-
-fn hex(bytes: &[u8]) -> String {
-    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
 /// Paths changed, added or removed against the pinned package.

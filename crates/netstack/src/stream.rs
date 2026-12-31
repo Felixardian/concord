@@ -53,6 +53,8 @@ pub(crate) struct SharedState {
     pub send_cap: usize,
     /// Leading bytes of `send` that have gone out at least once.
     pub transmitted: usize,
+    /// Leading bytes of `send` the peer's window and the congestion window admit.
+    pub permitted: usize,
     pub write_closed: bool,
     /// In-order bytes the application has not read.
     pub recv: ByteQueue,
@@ -72,9 +74,11 @@ pub(crate) struct SharedState {
     write_waker: Option<Waker>,
 }
 
-/// Bytes taken ahead of what the connection sends: more would only wait in memory and
+/// The most taken ahead of what the connection sends: more would only wait in memory and
 /// leave the cache before going out.
 const UNSENT_LIMIT: usize = 512 * 1024;
+/// Taken past what the peer admits when it admits less than this, even nothing.
+const TRANSMIT_READ_AHEAD: usize = 64 * 1024;
 
 impl SharedState {
     pub fn window_update_due(&self) -> bool {
@@ -83,7 +87,8 @@ impl SharedState {
 
     pub fn send_room(&self) -> usize {
         let unsent = self.send.len().saturating_sub(self.transmitted);
-        self.send_cap
+        let end = self.permitted + self.permitted.max(TRANSMIT_READ_AHEAD);
+        end.min(self.send_cap)
             .saturating_sub(self.send.len())
             .min(UNSENT_LIMIT.saturating_sub(unsent))
     }

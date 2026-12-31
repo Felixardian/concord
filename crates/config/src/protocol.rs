@@ -1,5 +1,9 @@
 //! Protocol validation shared by listener and outbound builders.
 
+mod mieru;
+
+pub use mieru::TrafficPattern;
+
 /// mieru's `MaxUserNameLen`, which also bounds a password (`enfein/mieru/v3 v3.38.1`
 /// `apis/constant/user.go:19`, `pkg/appctl/appctlcommon/server.go:56-60`, `client.go:64-68`).
 const MAX_CREDENTIAL: usize = 64;

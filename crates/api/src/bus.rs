@@ -44,10 +44,6 @@ impl<S> Topic<S> {
         self.count.load(Ordering::Relaxed) > 0
     }
 
-    pub fn subscribers(&self) -> usize {
-        self.count.load(Ordering::Relaxed)
-    }
-
     pub fn join(self: &Arc<Self>, sub: &Arc<S>) -> Membership<S> {
         {
             let mut subs = lock(&self.subs);
@@ -540,16 +536,6 @@ impl EventBus {
             _counter_interest: counter_interest,
             _membership: membership,
         }
-    }
-
-    pub fn topic_counts(&self) -> [usize; 5] {
-        [
-            self.log.subscribers(),
-            self.dns.subscribers(),
-            self.route.subscribers(),
-            self.events.subscribers(),
-            self.conn.subscribers(),
-        ]
     }
 }
 

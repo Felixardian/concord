@@ -14,7 +14,7 @@ use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 
 use concord_common::{Address, DialCx, Initiator, Outbound};
-use concord_config::{Capabilities, ProxyParse, parse_proxy};
+use concord_config::{Capabilities, parse_proxy};
 use concord_tls::TrustStore;
 use concord_transport::RESET_DRAIN;
 use http::Response;
@@ -148,10 +148,7 @@ fn quic_node_in(port: u16, extra: serde_json::Value, ctx: &BuildCtx) -> Arc<dyn 
     raw.as_object_mut()
         .unwrap()
         .extend(extra.as_object().unwrap().clone());
-    let ProxyParse::Ok(def) = parse_proxy(raw.as_object().unwrap(), &Capabilities::full()).unwrap()
-    else {
-        panic!("naive was quarantined");
-    };
+    let def = parse_proxy(raw.as_object().unwrap(), &Capabilities::full()).unwrap();
     let concord_config::proxy::ProxyKind::Naive(opts) = &def.kind else {
         unreachable!()
     };

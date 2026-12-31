@@ -58,7 +58,7 @@ impl Engine {
                         path,
                     ),
                     None => {
-                        let path = home.join("config.yaml");
+                        let path = home.join(ops::PROFILE_FILE);
                         (home.read_bounded(&path, ops::PROFILE_FILE_LIMIT), path)
                     }
                 };

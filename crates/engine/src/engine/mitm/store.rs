@@ -324,7 +324,7 @@ impl PreparedApply {
 impl PostCommitWork {
     /// Writes the index, then fetches the files still missing. The profile is already in force
     /// and the index only caches what was fetched, so a failed write only warns.
-    pub(super) async fn finish(self) {
+    pub(crate) async fn finish(self) {
         let PostCommitWork {
             store,
             mitm,

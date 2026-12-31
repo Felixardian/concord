@@ -223,6 +223,7 @@ fn inherited() -> InheritedTun {
         mtu: None,
         address: vec!["172.19.0.1/30".into()],
         dns: Vec::new(),
+        refuse_ipv6: false,
         congestion_controller: None,
     }
 }
@@ -457,6 +458,14 @@ impl concord_platform::Platform for NamedServers {
 
     fn set_excluded_interfaces(&self, names: Vec<String>) {
         *lock(&self.excluded) = names;
+    }
+
+    fn is_local_ip(&self, ip: IpAddr) -> bool {
+        self.native.is_local_ip(ip)
+    }
+
+    fn local_prefixes(&self) -> Vec<(IpAddr, u8)> {
+        self.native.local_prefixes()
     }
 }
 

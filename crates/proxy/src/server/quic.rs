@@ -2,7 +2,7 @@
 //! hands the settings of new connections. The open ones end with the context they came in under.
 
 use std::future::poll_fn;
-use std::io;
+use std::io::{self, IoSliceMut};
 use std::net::{IpAddr, SocketAddr};
 use std::sync::{Arc, Weak};
 use std::time::Duration;
@@ -14,7 +14,7 @@ use concord_common::serve::{
 };
 use concord_quic::{ObfsSpec, Released};
 use quinn::crypto::rustls::QuicServerConfig;
-use quinn::udp::Transmit;
+use quinn::udp::{RecvMeta, Transmit};
 use quinn::{AsyncUdpSocket, Endpoint, Incoming, VarInt};
 use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
@@ -56,6 +56,35 @@ pub(super) async fn send_direct(
         io::ErrorKind::WouldBlock,
         "UDP socket remained unwritable",
     ))
+}
+
+/// Only a slot's last segment is shorter than its stride, so the stride holds; quinn skips an empty slot.
+pub(super) fn retain_segments(
+    bufs: &mut [IoSliceMut<'_>],
+    meta: &mut [RecvMeta],
+    mut keep: impl FnMut(&RecvMeta, &[u8]) -> bool,
+) -> usize {
+    let mut total = 0;
+    for (buf, meta) in bufs.iter_mut().zip(meta) {
+        let len = meta.len.min(buf.len());
+        let stride = meta.stride.max(1);
+        let mut kept = 0;
+        for start in (0..len).step_by(stride) {
+            let end = len.min(start + stride);
+            let Some(segment) = buf.get(start..end) else {
+                break;
+            };
+            if keep(meta, segment) {
+                if kept != start {
+                    buf.copy_within(start..end, kept);
+                }
+                kept += end - start;
+            }
+        }
+        meta.len = kept;
+        total += kept;
+    }
+    total
 }
 
 pub(super) trait QuicServer: Send + Sync + Sized + 'static {

@@ -96,6 +96,7 @@ impl<'a> Noted<'a> {
             | ProxyKind::Naive(_)
             | ProxyKind::EasyTier(_)
             | ProxyKind::Cns(_) => Noted::default(),
+            | ProxyKind::Unavailable(_) => Noted::default(),
         }
     }
 
@@ -159,6 +160,32 @@ fn udp_unavailable(def: &ProxyDef) -> Option<&'static str> {
         }
         _ => None,
     }
+}
+
+/// Mistakes mihomo connects with all the same.
+pub(crate) fn miswritten(def: &ProxyDef) -> Vec<&'static str> {
+    let mut out = Vec::new();
+    if let ProxyKind::Tuic(tuic) = &def.kind
+        && tuic.token.is_empty()
+    {
+        if uuid::Uuid::parse_str(&tuic.uuid).is_err() {
+            out.push("uuid is missing or malformed, so the node sends one of all zeros");
+        }
+        if tuic.password.is_empty() {
+            out.push("password is missing, so the node sends an empty one");
+        }
+    }
+    let noted = Noted::of(&def.kind);
+    if let Some(tls) = noted.tls
+        && tls.is_reality()
+        && !matches!(noted.transport, Some(Transport::Ws(_)))
+        && !(tls.certificate.is_empty() && tls.private_key.is_empty())
+    {
+        out.push(
+            "certificate and private-key are not used, as REALITY sends no client certificate",
+        );
+    }
+    out
 }
 
 /// What the node's options say that the app should show, beyond the keys it ignores and what makes
@@ -236,16 +263,15 @@ mod tests {
     use serde_json::{Value, json};
 
     use super::*;
-    use crate::proxy::{Capabilities, ProxyParse, parse_proxy};
+    use crate::proxy::{Capabilities, parse_proxy};
 
     fn warnings(value: Value) -> Vec<String> {
         let Value::Object(map) = value else {
             panic!("not a map")
         };
-        match parse_proxy(&map, &Capabilities::full()).unwrap() {
-            ProxyParse::Ok(def) => proxy_notes(&def),
-            ProxyParse::Quarantined { reason, .. } => panic!("{reason}"),
-        }
+        let def = parse_proxy(&map, &Capabilities::full()).unwrap();
+        assert!(!matches!(def.kind, ProxyKind::Unavailable(_)), "{def:?}");
+        proxy_notes(&def)
     }
 
     #[test]

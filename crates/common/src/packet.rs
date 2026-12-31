@@ -334,6 +334,12 @@ pub trait PacketSession: Send + Sync {
         0
     }
 
+    /// True when it refuses a send to anywhere but the address it was associated for, as the
+    /// sessions of a node whose `multi_destination_udp` is false do.
+    fn has_one_destination(&self) -> bool {
+        false
+    }
+
     fn close(&self) {}
 
     /// True when [`poll_send_batch`](Self::poll_send_batch) costs less than a

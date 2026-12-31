@@ -148,10 +148,7 @@ impl Outbound for EasyTier {
             },
         );
         if let Address::Domain(host, _) = hint {
-            session
-                .seed(host)
-                .await
-                .map_err(|err| context(err, "can't resolve ip"))?;
+            session.seed(host).await?;
         }
         Ok(Arc::new(session))
     }
@@ -231,7 +228,7 @@ pub(crate) fn build(
         opts.network_name.as_str()
     };
     let egress = Egress::new(&def.name, &def.common);
-    let info = egress.info(def.kind.outbound_kind(), server, 0, def.common.udp);
+    let info = egress.info(def, server, 0);
     Ok(Arc::new(EasyTier {
         info: OutboundInfo {
             addr: Arc::from(server),

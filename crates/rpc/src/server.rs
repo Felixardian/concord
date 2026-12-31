@@ -3,7 +3,7 @@ use std::sync::Arc;
 use concord_api::ControlService;
 use concord_message::{Call, MessageChannel, ServerConfig, Service, decode, encode};
 use concord_proto::types::{HelloParams, HelloResult, Limits};
-use concord_proto::{ApiError, Cap, Exec, METHODS, PROTOCOL_VERSION};
+use concord_proto::{ApiError, Cap, Exec, METHODS, PROTOCOL_VERSION, method};
 use serde_json::value::RawValue;
 
 use crate::dispatch::invoke;
@@ -47,16 +47,14 @@ impl<S: ControlService> Service for Methods<S> {
     const HELLO: &'static str = "core.hello";
 
     fn route(&self, name: &str, hello: &Hello) -> Result<Exec, ApiError> {
-        let Some(spec) = METHODS.iter().find(|spec| spec.name == name) else {
+        let Some(spec) = method(name) else {
             return Err(ApiError::unsupported_method(name));
         };
         match spec.capability {
             Cap::Mitm if !self.service.info().features.mitm => Err(
                 ApiError::unsupported_capability("mitm", "this core has no MITM"),
             ),
-            Cap::Debug if !(hello.debug && self.service.info().debug) => {
-                Err(ApiError::unsupported_method(name))
-            }
+            Cap::Debug if !hello.debug => Err(ApiError::unsupported_method(name)),
             Cap::None | Cap::Mitm | Cap::Debug => Ok(spec.exec),
         }
     }

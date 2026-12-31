@@ -8,12 +8,14 @@ use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE;
 use concord_common::BoxStream;
 use concord_common::layered::{InPlace, Layered, ReadLayer, WriteLayer};
+use concord_common::plugin::SimpleObfsMode;
 use rand::RngExt;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
 use crate::http_obfs::wrap_with;
-use crate::http1::HeaderMap;
+use crate::http1::{Framing, HeaderMap, write_request_head};
 use crate::outgoing::Outgoing;
+use crate::read_byte::{poll_fill, poll_within};
 
 const CHUNK: usize = 1 << 14;
 const SERVER_HELLO_PREFIX: usize = 105;
@@ -27,15 +29,9 @@ fn record_header(len: usize) -> [u8; 5] {
     [0x17, 0x03, 0x03, high, low]
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum ObfsMode {
-    Http,
-    Tls,
-}
-
 #[derive(Clone)]
 pub struct ObfsOptions {
-    pub mode: ObfsMode,
+    pub mode: SimpleObfsMode,
     /// The `host` plugin option, `bing.com` unless set.
     pub host: String,
     /// The node's port as text, which decides whether the `Host` header carries it.
@@ -56,12 +52,12 @@ impl std::fmt::Debug for ObfsOptions {
 
 pub(crate) fn wrap(io: BoxStream, opts: &ObfsOptions) -> BoxStream {
     match opts.mode {
-        ObfsMode::Http => {
+        SimpleObfsMode::Http => {
             let host = opts.host.clone();
             let port = opts.port.clone();
             wrap_with(io, Box::new(move |body| http_request(&host, &port, body)))
         }
-        ObfsMode::Tls => tls_obfs(io, opts.host.clone(), (opts.clock)()),
+        SimpleObfsMode::Tls => tls_obfs(io, opts.host.clone(), (opts.clock)()),
     }
 }
 
@@ -85,17 +81,9 @@ fn http_request(host: &str, port: &str, body: &[u8]) -> Vec<u8> {
     } else {
         format!("{host}:{port}")
     };
-    let user_agent = headers.get("User-Agent").unwrap_or_default().to_string();
     let mut out = Vec::with_capacity(body.len() + 256);
-    out.extend_from_slice(
-        format!(
-            "GET / HTTP/1.1\r\nHost: {authority}\r\nUser-Agent: {user_agent}\r\nContent-Length: {}\r\n",
-            body.len()
-        )
-        .as_bytes(),
-    );
-    headers.write_sorted(&mut out, &["User-Agent"]);
-    out.extend_from_slice(b"\r\n");
+    let framing = Framing::Length(body.len());
+    write_request_head(&mut out, "GET", "/", &authority, &headers, framing);
     out.extend_from_slice(body);
     out
 }
@@ -336,40 +324,18 @@ impl ReadLayer for TlsRead {
                     have,
                     then,
                 } => {
-                    let Some(window) = raw.get_mut(*have..) else {
-                        return Poll::Ready(Err(io::ErrorKind::InvalidData.into()));
-                    };
-                    let mut window = ReadBuf::new(window);
-                    ready!(Pin::new(&mut *io).poll_read(cx, &mut window))?;
-                    let got = window.filled().len();
-                    if got == 0 {
+                    if !ready!(poll_fill(io, cx, raw, have))? {
                         return Poll::Ready(Err(io::ErrorKind::UnexpectedEof.into()));
                     }
-                    *have += got;
-                    if *have == 2 {
-                        let len = usize::from(u16::from_be_bytes(*raw));
-                        self.0 = then.next(len);
-                    }
+                    let len = usize::from(u16::from_be_bytes(*raw));
+                    self.0 = then.next(len);
                 }
                 TlsReadState::Data { left, then } => {
                     if *left == 0 {
                         self.0 = then.next();
                         continue;
                     }
-                    let take = (*left).min(buf.remaining());
-                    if take == 0 {
-                        return Poll::Ready(Ok(()));
-                    }
-                    let target = buf.initialize_unfilled_to(take);
-                    let mut window = ReadBuf::new(target);
-                    ready!(Pin::new(&mut *io).poll_read(cx, &mut window))?;
-                    let got = window.filled().len();
-                    if got == 0 {
-                        return Poll::Ready(Err(io::ErrorKind::UnexpectedEof.into()));
-                    }
-                    buf.advance(got);
-                    *left -= got;
-                    return Poll::Ready(Ok(()));
+                    return poll_within(io, cx, buf, left);
                 }
             }
         }
@@ -470,7 +436,7 @@ mod tests {
         let mut conn = wrap(
             Box::new(client),
             &ObfsOptions {
-                mode: ObfsMode::Tls,
+                mode: SimpleObfsMode::Tls,
                 host: "bing.com".into(),
                 port: "443".into(),
                 clock: Arc::new(SystemTime::now),
@@ -518,7 +484,7 @@ mod tests {
         let mut conn = wrap(
             Box::new(client),
             &ObfsOptions {
-                mode: ObfsMode::Tls,
+                mode: SimpleObfsMode::Tls,
                 host: "bing.com".into(),
                 port: "443".into(),
                 clock: Arc::new(SystemTime::now),
@@ -547,7 +513,7 @@ mod tests {
         let mut conn = wrap(
             Box::new(client),
             &ObfsOptions {
-                mode: ObfsMode::Http,
+                mode: SimpleObfsMode::Http,
                 host: "bing.com".into(),
                 port: "8388".into(),
                 clock: Arc::new(SystemTime::now),
@@ -655,7 +621,7 @@ mod tests {
     fn an_owned_record_is_sent_from_the_relays_buffer_and_waits_untouched() {
         let gate = WireGate::default();
         let options = ObfsOptions {
-            mode: ObfsMode::Tls,
+            mode: SimpleObfsMode::Tls,
             host: "bing.com".into(),
             port: "443".into(),
             clock: Arc::new(SystemTime::now),

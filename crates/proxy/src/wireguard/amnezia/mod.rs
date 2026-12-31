@@ -112,8 +112,9 @@ fn default_headers() -> [Span; 4] {
     [Span::one(1), Span::one(2), Span::one(3), Span::one(4)]
 }
 
+/// mihomo hands these options to the device as it first connects.
 fn invalid(message: impl Into<String>) -> BuildError {
-    BuildError::invalid(format!("amnezia-wg-option: {}", message.into()))
+    BuildError::unavailable(format!("amnezia-wg-option: {}", message.into()))
 }
 
 impl Settings {
@@ -273,7 +274,11 @@ impl Settings {
         if !opts.header_protection_key.is_empty() {
             let raw = STANDARD
                 .decode(opts.header_protection_key.trim())
-                .map_err(|err| invalid(format!("decode header protection key: {err}")))?;
+                .map_err(|err| {
+                    BuildError::invalid(format!(
+                        "amnezia-wg-option: decode header-protection-key: {err}"
+                    ))
+                })?;
             let key = <[u8; 32]>::try_from(raw.as_slice())
                 .map_err(|_| invalid("header-protection-key should be 32 bytes"))?;
             if self.pad.iter().any(|pad| *pad < NONCE) {

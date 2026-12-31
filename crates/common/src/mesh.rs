@@ -66,7 +66,8 @@ pub use claims::{
 };
 #[cfg(feature = "io")]
 pub use control::{
-    CONTROL_TIMEOUT, MeshControl, MeshLogin, MeshPath, MeshPeer, MeshPing, MeshState, MeshStatus,
+    CONTROL_TIMEOUT, MeshControl, MeshLogin, MeshLoginBy, MeshPath, MeshPeer, MeshPing, MeshState,
+    MeshStatus,
 };
 
 /// A file a network keeps what it remembers in. The engine gives one that reads and replaces
@@ -267,7 +268,16 @@ mod control {
         pub tx: u64,
     }
 
-    /// Where an interactive login stands.
+    /// What the user signs in with.
+    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+    pub enum MeshLoginBy {
+        #[default]
+        Link,
+        /// The configured auth key, even one a logout set aside.
+        AuthKey,
+    }
+
+    /// Where a login stands.
     #[derive(Clone, Default, PartialEq, Eq)]
     pub enum MeshLogin {
         #[default]
@@ -275,7 +285,7 @@ mod control {
         Fetching,
         /// The link the user has to open.
         Ready(String),
-        /// Why there is no link. Nothing asks again until the host calls `MeshControl::login`.
+        /// Why. A bad key, a refusal or a browser login ends one by `AuthKey`; all else is retried.
         Failed(String),
     }
 
@@ -324,9 +334,9 @@ mod control {
 
         async fn logout(&self) -> io::Result<()>;
 
-        /// Asks for a new login link, which arrives through `status`. `Unsupported` for a
-        /// network that has no interactive login.
-        async fn login(&self) -> io::Result<()> {
+        /// Starts a login anew; its link or its failure arrives through `status`. `Unsupported`
+        /// for a network that has no interactive login.
+        async fn login(&self, _by: MeshLoginBy) -> io::Result<()> {
             Err(io::Error::new(
                 io::ErrorKind::Unsupported,
                 "this network has no interactive login",

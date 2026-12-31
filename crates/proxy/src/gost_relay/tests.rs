@@ -9,7 +9,7 @@ use super::*;
 use crate::dgram::{Decoded, Decoder, Encoder};
 use crate::testing::{LoopbackHop, test_env_with};
 use concord_common::{CoreError, Initiator, PacketBuf, recv_packet, send_packet};
-use concord_config::{Capabilities, ProxyParse, parse_proxy};
+use concord_config::{Capabilities, parse_proxy};
 use concord_tls::TrustStore;
 use serde_json::json;
 use tokio::io::{AsyncReadExt, AsyncWriteExt, duplex};
@@ -217,11 +217,7 @@ async fn gost_relay_outbound_handshakes_before_payload_and_binds_udp_through_dia
         });
         let config = json!({"name":"relay", "type":"gost-relay", "server":"127.0.0.1", "port":port,
             "forward":forward, "mux":mux, "tls":tls, "sni":"localhost", "skip-cert-verify":true, "username":"u", "password":"p", "udp":true, "dialer-proxy":"hop"});
-        let ProxyParse::Ok(def) =
-            parse_proxy(config.as_object().unwrap(), &Capabilities::full()).unwrap()
-        else {
-            panic!("quarantined")
-        };
+        let def = parse_proxy(config.as_object().unwrap(), &Capabilities::full()).unwrap();
         let ctx = BuildCtx::new(
             TrustStore::new(b"", Vec::new()),
             crate::testing::test_tasks(),
@@ -233,6 +229,7 @@ async fn gost_relay_outbound_handshakes_before_payload_and_binds_udp_through_dia
         if udp {
             let hint = Address::new("localhost", 53);
             let session = opened(outbound.associate(&cx, &hint)).await;
+            assert!(session.has_one_destination());
             let mut packet = PacketBuf::with_headroom(session.headroom());
             packet.extend_from_slice(b"hi");
             send_packet(session.as_ref(), &mut packet, &target)
@@ -382,11 +379,7 @@ async fn gost_relay_runs_over_websocket_with_smux_inside() {
         if let Some(sni) = sni {
             config["sni"] = json!(sni);
         }
-        let ProxyParse::Ok(def) =
-            parse_proxy(config.as_object().unwrap(), &Capabilities::full()).unwrap()
-        else {
-            panic!("quarantined")
-        };
+        let def = parse_proxy(config.as_object().unwrap(), &Capabilities::full()).unwrap();
         let ctx = BuildCtx::new(
             TrustStore::new(b"", Vec::new()),
             crate::testing::test_tasks(),

@@ -21,6 +21,7 @@ use concord_proto::types::*;
 use concord_proto::{ApiError, ErrorData};
 use concord_test_support::{free_port, port_to_bind_later};
 use futures_util::StreamExt;
+use futures_util::stream::BoxStream;
 use serde_json::{Value, json};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream, UdpSocket};
@@ -458,7 +459,7 @@ async fn an_apply_leaves_a_config_that_loads_alone() {
     let general = control.config_general(Empty {}).await.unwrap();
     assert_eq!(general.mode, TunnelMode::Global);
     let rules = control
-        .rule_list(ListParams::default())
+        .rule_list(RuleListParams::default())
         .await
         .unwrap()
         .rules;
@@ -1039,7 +1040,7 @@ async fn a_client_that_asks_for_whole_lists_gets_the_answers_it_always_got() {
     let rig = Rig::new().await;
     rig.write_config(LISTS);
     rig.apply().await.unwrap();
-    let whole = || serde_json::from_str::<ListParams>("{}").unwrap();
+    let whole = || serde_json::from_str::<RuleListParams>("{}").unwrap();
 
     let rules = rig.control.rule_list(whole()).await.unwrap();
     assert_eq!(
@@ -1082,6 +1083,7 @@ async fn part_of_a_list_says_how_much_more_there_is_and_where_a_rule_stands() {
         limit,
     };
     let rules = async |of| {
+        let of = RuleListParams { of, offset: None };
         let list = rig.control.rule_list(of).await.unwrap();
         let rules = list.rules.into_iter();
         let rules = rules.map(|rule| (rule.index, rule.payload));
@@ -1098,6 +1100,13 @@ async fn part_of_a_list_says_how_much_more_there_is_and_where_a_rule_stands() {
         (vec![first], Some(1))
     );
     assert_eq!(rules(of(None, Some(0))).await, (vec![], Some(5)));
+    let list = rig.control.rule_list(RuleListParams {
+        of: of(None, Some(2)),
+        offset: Some(2),
+    });
+    let list = list.await.unwrap();
+    let indexes: Vec<_> = list.rules.iter().map(|rule| rule.index).collect();
+    assert_eq!((indexes, list.more), (vec![Some(2), Some(3)], Some(1)));
 
     let list = rig.control.proxy_groups(ProxyGroupsParams {
         members: of(Some("Tokyo"), Some(1)),
@@ -1421,7 +1430,7 @@ async fn a_pick_moves_the_route_and_the_watchers_hear_about_it_only_while_they_w
         .await
         .unwrap();
     assert_eq!(
-        rig.bus.topic_counts()[2],
+        rig.bus.subscribers(),
         2,
         "two subscribers on the route topic"
     );
@@ -1445,7 +1454,6 @@ async fn a_pick_moves_the_route_and_the_watchers_hear_about_it_only_while_they_w
 
     drop(route);
     drop(proxies);
-    assert_eq!(rig.bus.topic_counts()[2], 0);
     assert_eq!(rig.bus.subscribers(), 0);
     rig.finish().await;
 }
@@ -2876,7 +2884,11 @@ async fn a_connection_names_the_position_of_the_rule_that_decided_it() {
         );
         streams.push(stream);
     }
-    let rules = rig.control.rule_list(ListParams::default()).await.unwrap();
+    let rules = rig
+        .control
+        .rule_list(RuleListParams::default())
+        .await
+        .unwrap();
     assert_eq!(
         rules.rules[1].kind, "DstPort",
         "the index points into rule.list"
@@ -3038,28 +3050,32 @@ async fn a_smart_redial_that_fails_through_every_member_is_watched_as_one_failur
     rig.finish().await;
 }
 
-fn run_delays(rig: &Rig, names: &[&str], url: &str, timeout: u64) -> EventStream<DelayRunEvent> {
+fn run_delays(
+    rig: &Rig,
+    names: &[&str],
+    url: &str,
+    timeout: u64,
+) -> BoxStream<'static, (String, i32)> {
     let named = |name: &&str| (name.to_string(), DelayTarget::Named);
     let targets = names.iter().map(named).collect();
     let url = Some(url.to_owned());
     rig.control
-        .delay_run_of(targets, url, StatusRanges::default(), timeout, None)
+        .delay_run_of(targets, url, StatusRanges::default(), timeout, names.len())
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_delay_run_reports_each_proxy_then_done_and_stops_when_dropped() {
+async fn a_delay_run_reports_each_proxy_then_ends_and_stops_when_dropped() {
     let rig = Rig::new().await;
     rig.write_config("rules:\n  - MATCH,DIRECT\n");
     rig.apply().await.unwrap();
 
     let mut events = run_delays(&rig, &["DIRECT", "REJECT"], "http://127.0.0.1:1/x", 1000);
     let mut seen = Vec::new();
-    while let DelayRunEvent::Result { name, .. } = next(&mut events).await {
+    while let Some((name, _)) = timeout(PATIENCE, events.next()).await.unwrap() {
         seen.push(name);
     }
     seen.sort();
     assert_eq!(seen, ["DIRECT", "REJECT"]);
-    assert!(events.next().await.is_none());
 
     let stuck = hanging_server().await;
     let closed = Arc::new(AtomicBool::new(false));
@@ -3158,11 +3174,9 @@ async fn after_a_shutdown_a_started_core_serves_its_port_and_finishes_a_delay_ru
     assert_eq!(&echoed, b"again");
 
     let mut events = run_delays(&rig, &["DIRECT"], "http://127.0.0.1:1/x", 1000);
-    assert!(matches!(
-        next(&mut events).await,
-        DelayRunEvent::Result { .. }
-    ));
-    assert!(matches!(next(&mut events).await, DelayRunEvent::Done));
+    let (name, _) = timeout(PATIENCE, events.next()).await.unwrap().unwrap();
+    assert_eq!(name, "DIRECT");
+    assert!(timeout(PATIENCE, events.next()).await.unwrap().is_none());
     rig.finish().await;
 }
 
@@ -3248,18 +3262,12 @@ async fn the_capture_query_answers_in_its_typed_shape_and_refuses_a_page_of_none
     let rig = Rig::new().await;
     let answer = rig
         .control
-        .mitm_query(MitmQueryParams {
-            facets: true,
-            rate_from: Some(0),
-            ..MitmQueryParams::default()
-        })
+        .mitm_query(MitmQueryParams::default())
         .await
         .unwrap();
     assert!(!answer.capturing);
     assert!(answer.exchanges.is_empty() && answer.next.is_none());
     assert_eq!((answer.held, answer.matched), (0, 0));
-    assert_eq!(answer.facets, Some(MitmFacets::default()));
-    assert_eq!(answer.rate, Some(Vec::new()));
     let refused = rig
         .control
         .mitm_query(MitmQueryParams {
@@ -3299,6 +3307,7 @@ async fn a_service_with_a_capability_it_lacks_answers_unsupported() {
             mtu: None,
             address: vec![],
             dns: vec![],
+            refuse_ipv6: false,
             congestion_controller: None,
         })
         .await
@@ -3327,6 +3336,7 @@ async fn failed_fd_replacements_clear_the_old_tun_fault_in_events_and_new_snapsh
         mtu: None,
         address: vec![address.to_owned()],
         dns: vec![],
+        refuse_ipv6: false,
         congestion_controller: None,
     };
     let state = || rig.control.engine_state(EngineStateParams::default());
@@ -3378,6 +3388,7 @@ async fn an_inherited_tun_that_cannot_start_tells_the_host_why() {
             mtu: None,
             address: vec!["nonsense".to_string()],
             dns: vec![],
+            refuse_ipv6: false,
             congestion_controller: None,
         })
         .await

@@ -11,9 +11,11 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use bytes::Bytes;
-use concord_common::{Address, DialCx, Initiator, Outbound, PacketBuf, send_packet};
+use concord_common::{
+    Address, CoreError, DialCx, Initiator, Outbound, PacketBuf, PacketSession, send_packet,
+};
 use concord_config::proxy::ProxyKind;
-use concord_config::{Capabilities, ProxyParse, parse_proxy};
+use concord_config::{Capabilities, parse_proxy};
 use concord_quic::{ObfsSpec, wrap_socket};
 use concord_test_support::{tcp_echo, udp_echo};
 use concord_tls::TrustStore;
@@ -24,7 +26,7 @@ use tokio::net::UdpSocket;
 use tokio::sync::Notify;
 
 use super::wire::{UdpHeader, parse_udp, put_udp_header, udp_header_len};
-use crate::ctx::BuildCtx;
+use crate::ctx::{BuildCtx, BuildError};
 use crate::testing::{
     HeldLookup, echo_once, lets_go_when_idle, quic_server, recv_in_place, test_env,
 };
@@ -35,6 +37,8 @@ struct Behavior {
     refuse: Option<&'static str>,
     obfs: Option<ObfsSpec>,
     accepted: Arc<AtomicUsize>,
+    /// Every UDP session gets number 1, and the first ends as soon as it is granted.
+    reuses_session: bool,
 }
 
 impl Default for Behavior {
@@ -44,6 +48,7 @@ impl Default for Behavior {
             refuse: None,
             obfs: None,
             accepted: Arc::default(),
+            reuses_session: false,
         }
     }
 }
@@ -106,7 +111,9 @@ async fn session(conn: quinn::Connection, behavior: Behavior) {
     let mut next_session = 0u32;
     while let Ok((send, recv)) = conn.accept_bi().await {
         let (conn, sessions, behavior) = (conn.clone(), sessions.clone(), behavior.clone());
-        next_session += 1;
+        if !behavior.reuses_session || next_session == 0 {
+            next_session += 1;
+        }
         tokio::spawn(request(conn, send, recv, behavior, sessions, next_session));
     }
 }
@@ -137,8 +144,12 @@ async fn request(
     }
     if udp {
         let socket = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
-        sessions.lock().await.insert(id, socket.clone());
+        let earlier = sessions.lock().await.insert(id, socket.clone());
         send.write_all(&respond(true, id, "")).await.unwrap();
+        if behavior.reuses_session && earlier.is_none() {
+            let _ = send.finish();
+            return;
+        }
         let replier = tokio::spawn(async move {
             let mut buf = vec![0u8; 65536];
             while let Ok((n, from)) = socket.recv_from(&mut buf).await {
@@ -232,11 +243,7 @@ fn client(port: u16, extra: Value) -> Result<Arc<dyn Outbound>, crate::ctx::Buil
     if let (Some(base), Some(more)) = (proxy.as_object_mut(), extra.as_object()) {
         base.extend(more.clone());
     }
-    let ProxyParse::Ok(def) =
-        parse_proxy(proxy.as_object().unwrap(), &Capabilities::full()).unwrap()
-    else {
-        panic!("the proxy was quarantined");
-    };
+    let def = parse_proxy(proxy.as_object().unwrap(), &Capabilities::full()).unwrap();
     let ProxyKind::Hysteria(opts) = &def.kind else {
         unreachable!()
     };
@@ -284,14 +291,18 @@ async fn echo_udp(outbound: &dyn Outbound, target: SocketAddr) {
     let env = test_env();
     let cx = DialCx::new(&env, Initiator::Direct, None);
     let session = outbound.associate(&cx, &dst(target)).await.unwrap();
+    echo_over(&*session, target).await;
+}
+
+async fn echo_over(session: &dyn PacketSession, target: SocketAddr) {
     for size in [10usize, 1100, 3000] {
         let data: Vec<u8> = (0..size).map(|i| (i % 249) as u8).collect();
         let mut packet = PacketBuf::with_headroom(session.headroom());
         packet.extend_from_slice(&data);
-        send_packet(&*session, &mut packet, &dst(target))
+        send_packet(session, &mut packet, &dst(target))
             .await
             .unwrap();
-        let (got, from) = tokio::time::timeout(Duration::from_secs(10), recv_in_place(&*session))
+        let (got, from) = tokio::time::timeout(Duration::from_secs(10), recv_in_place(session))
             .await
             .unwrap();
         assert_eq!(got, data, "{size} bytes");
@@ -315,6 +326,27 @@ async fn tcp_and_udp_cross_the_wire() {
 }
 
 #[tokio::test]
+async fn an_ended_session_leaves_the_next_one_of_its_number_alone() {
+    let behavior = Behavior {
+        reuses_session: true,
+        ..Behavior::default()
+    };
+    let (port, _server) = running(behavior).await;
+    let target = udp_echo().await;
+    let outbound = client(port, json!({})).unwrap();
+    let env = test_env();
+    let cx = DialCx::new(&env, Initiator::Direct, None);
+    let ended = outbound.associate(&cx, &dst(target)).await.unwrap();
+    let over = std::future::poll_fn(|cx| ended.poll_lend(cx, &mut |_, _, _| Ok(())));
+    let over = tokio::time::timeout(Duration::from_secs(10), over).await;
+    assert!(over.unwrap().is_err());
+    let next = outbound.associate(&cx, &dst(target)).await.unwrap();
+    ended.close();
+    drop(ended);
+    echo_over(&*next, target).await;
+}
+
+#[tokio::test]
 async fn fast_open_reads_the_answer_late() {
     let (port, _server) = running(Behavior::default()).await;
     let tcp = tcp_echo().await;
@@ -330,20 +362,16 @@ async fn a_refused_request_is_reported() {
     };
     let (port, _server) = running(behavior).await;
     let tcp = tcp_echo().await;
-    let err = echo_tcp(&*client(port, json!({})).unwrap(), tcp)
-        .await
-        .unwrap_err();
-    assert!(
-        err.to_string().contains("connection rejected: nope"),
-        "{err}"
-    );
-    let err = echo_tcp(&*client(port, json!({"fast-open": true})).unwrap(), tcp)
-        .await
-        .unwrap_err();
-    assert!(
-        err.to_string().contains("connection rejected: nope"),
-        "{err}"
-    );
+    for fast_open in [false, true] {
+        let outbound = client(port, json!({"fast-open": fast_open})).unwrap();
+        let err = echo_tcp(&*outbound, tcp).await.unwrap_err();
+        assert!(
+            err.to_string().contains("connection rejected: nope"),
+            "{err}"
+        );
+        let refused = matches!(CoreError::of(&err), Some(CoreError::TargetRefused(_)));
+        assert!(refused, "fast-open {fast_open}: {err:?}");
+    }
 }
 
 #[tokio::test]
@@ -525,20 +553,16 @@ fn options_follow_the_go_adapter() {
     assert!(ok(json!({"ports": "1000-1010", "hop-interval": 3})).is_ok());
     assert!(ok(json!({"ports": "70000"})).is_err());
     let faketcp = ok(json!({"protocol": "faketcp"})).err().unwrap();
-    assert!(faketcp.is_unsupported());
+    assert!(matches!(faketcp, BuildError::Unavailable(_)));
     let faketcp = ok(json!({"obfs-protocol": "faketcp"})).err().unwrap();
-    assert!(faketcp.is_unsupported());
+    assert!(matches!(faketcp, BuildError::Unavailable(_)));
 }
 
 #[test]
 fn the_speed_options_override_the_rate_strings() {
     let proxy = json!({"name": "h", "type": "hysteria", "server": "x", "port": 1,
         "up": "10", "down": "20", "up-speed": 30});
-    let ProxyParse::Ok(def) =
-        parse_proxy(proxy.as_object().unwrap(), &Capabilities::full()).unwrap()
-    else {
-        unreachable!()
-    };
+    let def = parse_proxy(proxy.as_object().unwrap(), &Capabilities::full()).unwrap();
     let ProxyKind::Hysteria(opts) = &def.kind else {
         unreachable!()
     };

@@ -44,7 +44,7 @@ const MAX_SETTINGS: usize = 100;
 /// mihomo's `http.Server{IdleTimeout}` for these carriers (`listener/sing_vmess/server.go:96`,
 /// `listener/sing_vless/server.go:86`, `listener/trojan/server.go:82`), which Go's HTTP/2
 /// server runs from the last stream's close (`server.go:804-806`, `:1590-1595`).
-pub const IDLE: Duration = Duration::from_secs(30);
+pub(crate) const IDLE: Duration = Duration::from_secs(30);
 /// Go's `defaultMaxStreams` (`server.go:61`), the SETTINGS a Go server advertises.
 const MAX_STREAMS: u32 = 250;
 /// The HTTP/2 server receive buffers of metacubex/http `v0.1.8`, which mihomo's gun and ws

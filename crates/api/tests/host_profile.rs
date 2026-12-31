@@ -56,6 +56,7 @@ async fn a_host_owned_tun_takes_no_device_name() {
                 mtu: None,
                 address: vec![],
                 dns: vec![],
+                refuse_ipv6: false,
                 congestion_controller: None,
             })
             .await

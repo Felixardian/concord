@@ -16,7 +16,7 @@ use concord_common::tls_wire::{
 };
 use tokio::io::{AsyncRead, AsyncReadExt};
 
-use crate::tls13::wire::{Cursor, parse_alpn_list, parse_psk_offer, u16_list_chunks};
+use crate::tls13::wire::{Cursor, parse_alpn_list, parse_psk_binders, u16_list_chunks};
 
 const FIRST_IMPOSSIBLE_VERSION: u16 = 0x1000;
 
@@ -228,7 +228,7 @@ impl<'a> ParsedClientHello<'a> {
 
     /// The binder bodies, which JLS authentication zeroes.
     fn parse_psk_binders(&mut self, data: &'a [u8], base_ptr: usize) -> Option<()> {
-        for binder in parse_psk_offer(data)?.1 {
+        for binder in parse_psk_binders(data)? {
             let binder = binder?;
             let start = (binder.as_ptr() as usize).checked_sub(base_ptr)?;
             self.psk_binder_ranges.push(start..start + binder.len());

@@ -114,6 +114,11 @@ impl Clients {
             origin_leaf: authority.origin_leaf.as_slice().into(),
         })
     }
+
+    #[cfg(target_os = "linux")]
+    pub fn h1(&self) -> Arc<rustls::ClientConfig> {
+        self.h1.clone()
+    }
 }
 
 /// Writes the CA, and the script `mitm-script` runs, where the core looks for them.

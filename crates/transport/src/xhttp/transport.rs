@@ -435,7 +435,8 @@ impl ReuseManager {
                     0
                 },
                 unreusable_at: (self.h_max_reusable_secs.max() > 0)
-                    .then(|| now + Duration::from_secs(self.h_max_reusable_secs.rand() as u64)),
+                    .then(|| Duration::from_secs(self.h_max_reusable_secs.rand() as u64))
+                    .and_then(|limit| now.checked_add(limit)),
                 closed: AtomicBool::new(false),
             });
             entries.push(&entry);
@@ -689,6 +690,16 @@ mod tests {
         assert!(!Arc::ptr_eq(&lease.transport, &expired.transport));
         assert_eq!(made.load(Ordering::SeqCst), 2);
         assert!(!expired.closed.load(Ordering::SeqCst));
+    }
+
+    #[tokio::test]
+    async fn a_reuse_limit_past_what_the_clock_can_tell_is_no_limit() {
+        let (manager, _) = manager(XhttpReuse {
+            h_max_reusable_secs: usize::MAX.to_string(),
+            ..XhttpReuse::default()
+        });
+        let lease = manager.lease(1);
+        assert_eq!(lease.entry.as_ref().unwrap().unreusable_at, None);
     }
 
     #[tokio::test]

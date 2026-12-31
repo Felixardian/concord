@@ -1,5 +1,6 @@
 //! The groups and nodes a profile has, as the core shows them and as an app can while no core runs it.
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 
@@ -9,17 +10,19 @@ use concord_common::{OutboundKind, TestUrl};
 use crate::builtin::{Builtin, GLOBAL};
 use crate::error::Result;
 use crate::group::{GroupDef, GroupKind};
-use crate::members::{Candidate, Emptiness, Selection, selected};
+use crate::members::{Candidate, Selection, selected};
 use crate::provider::{ProxyProviderDef, ProxySource, parse_provider_content_bounded};
-use crate::proxy::{Capabilities, ProxyDef, ProxyKind, ProxyParse, parse_proxy};
+use crate::proxy::{Capabilities, ProxyDef, ProxyKind, parse_proxy};
 use crate::{Map, Profile};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct NodeView {
     pub name: Arc<str>,
-    pub kind: &'static str,
+    pub kind: Cow<'static, str>,
     pub provider: Option<Arc<str>>,
     pub dialer_proxy: Option<Arc<str>>,
+    /// Why it cannot be used.
+    pub unavailable: Option<Arc<str>>,
 }
 
 /// `now` is `None` where no single member is known to be used, and `all` where a load balancer
@@ -89,15 +92,9 @@ impl ProxyViews {
 #[derive(Clone)]
 struct Listed {
     name: Arc<str>,
-    kind: Kind,
+    kind: Cow<'static, str>,
     dialer_proxy: Option<Arc<str>>,
-}
-
-#[derive(Clone)]
-enum Kind {
-    Live(&'static str),
-    /// One the core drops, as the profile spells it.
-    Dropped(Arc<str>),
+    unavailable: Option<Arc<str>>,
 }
 
 impl Candidate for Listed {
@@ -106,38 +103,40 @@ impl Candidate for Listed {
     }
 
     fn type_name(&self) -> &str {
-        match &self.kind {
-            Kind::Live(kind) => kind,
-            Kind::Dropped(kind) => kind,
-        }
+        &self.kind
     }
 }
 
 impl Listed {
-    fn live(name: &str, kind: &'static str) -> Listed {
+    fn new(name: &str, kind: &'static str) -> Listed {
         Listed {
             name: name.into(),
-            kind: Kind::Live(kind),
+            kind: kind.into(),
             dialer_proxy: None,
+            unavailable: None,
         }
     }
 
     fn builtin(node: Builtin) -> Listed {
-        Listed::live(node.name(), node.kind().wire_name())
+        Listed::new(node.name(), node.kind().wire_name())
     }
 
     fn node(def: &ProxyDef) -> Listed {
+        if let ProxyKind::Unavailable(why) = &def.kind {
+            return Listed {
+                name: def.name.as_str().into(),
+                kind: why.type_name.clone(),
+                dialer_proxy: None,
+                unavailable: Some(why.reason.clone()),
+            };
+        }
         let dialer = def.common.dialer_proxy.as_str();
         // The running node has no `underlay` to report, though it dials through the proxy.
         let is_reported = def.uses_dialer() && !matches!(def.kind, ProxyKind::EasyTier(_));
         Listed {
             dialer_proxy: (is_reported && !dialer.is_empty()).then(|| dialer.into()),
-            ..Listed::live(&def.name, def.kind.outbound_kind().wire_name())
+            ..Listed::new(&def.name, def.kind.outbound_kind().wire_name())
         }
-    }
-
-    fn is_live(&self) -> bool {
-        matches!(self.kind, Kind::Live(_))
     }
 }
 
@@ -180,8 +179,8 @@ impl Listing {
         let mut providers = Vec::with_capacity(profile.proxy_providers.len());
         for def in &profile.proxy_providers {
             let (items, loaded) = nodes_of(def, options.capabilities, &content);
-            let live = items.iter().filter(|item| item.is_live());
-            let count = live.map(|item| &item.name).collect::<HashSet<_>>().len();
+            let names = items.iter().map(|item| &item.name);
+            let count = names.collect::<HashSet<_>>().len();
             contents.push(ProviderContent { count, loaded });
             providers.push(Provider {
                 name: def.name.as_str().into(),
@@ -199,15 +198,14 @@ impl Listing {
         let mut taken: HashSet<_> = table.nodes.keys().copied().collect();
         let mut from_providers = Vec::new();
         for Provider { name, items } in &providers {
-            let (live, dropped): (Vec<_>, Vec<_>) = items.iter().partition(|item| item.is_live());
-            for item in live.into_iter().chain(dropped) {
+            for item in items {
                 if taken.insert(&item.name) {
-                    from_providers.extend(node_view(item, Some(name)));
+                    from_providers.push(node_view(item, Some(name)));
                 }
             }
         }
         let all = ProxyViews::order(groups.iter().map(|group| &group.name), builtin_global);
-        let own = own.iter().filter_map(|item| node_view(item, None));
+        let own = own.iter().map(|item| node_view(item, None));
         let mut proxies: Vec<_> = own.chain(from_providers).collect();
         proxies.extend(
             groups
@@ -221,22 +219,20 @@ impl Listing {
     }
 }
 
-fn node_view(item: &Listed, provider: Option<&Arc<str>>) -> Option<(Arc<str>, ProxyView)> {
-    let Kind::Live(kind) = item.kind else {
-        return None;
-    };
+fn node_view(item: &Listed, provider: Option<&Arc<str>>) -> (Arc<str>, ProxyView) {
     let view = NodeView {
         name: item.name.clone(),
-        kind,
+        kind: item.kind.clone(),
         provider: provider.cloned(),
         dialer_proxy: item.dialer_proxy.clone(),
+        unavailable: item.unavailable.clone(),
     };
-    Some((item.name.clone(), ProxyView::Node(view)))
+    (item.name.clone(), ProxyView::Node(view))
 }
 
 fn own_nodes(profile: &Profile) -> Vec<Listed> {
     let mesh = profile.mesh.tailscale.as_ref();
-    let mesh = mesh.map(|_| Listed::live(TAILSCALE, OutboundKind::Tailscale.wire_name()));
+    let mesh = mesh.map(|_| Listed::new(TAILSCALE, OutboundKind::Tailscale.wire_name()));
     let builtins = Builtin::LISTED.into_iter().map(Listed::builtin);
     builtins
         .chain(mesh)
@@ -251,16 +247,9 @@ fn nodes_of(
 ) -> (Vec<Listed>, bool) {
     let listed = |maps: Vec<Map>| {
         let selected = def.select_proxies(maps)?;
-        let nodes = selected.iter().map(|map| {
-            Ok(match parse_proxy(map, capabilities)? {
-                ProxyParse::Ok(def) => Listed::node(&def),
-                ProxyParse::Quarantined { name, kind, .. } => Listed {
-                    name: name.into(),
-                    kind: Kind::Dropped(kind.into()),
-                    dialer_proxy: None,
-                },
-            })
-        });
+        let nodes = selected
+            .iter()
+            .map(|map| Ok(Listed::node(&parse_proxy(map, capabilities)?)));
         nodes.collect::<Result<Vec<_>>>()
     };
     let is_inline = matches!(def.source, ProxySource::Inline { .. });
@@ -294,7 +283,7 @@ impl<'a> Table<'a> {
             .map(|provider| (provider.name.as_ref(), &provider.items[..]));
         let mut nodes: HashMap<_, _> = replies.chain(own).collect();
         for def in &profile.groups {
-            let group = Listed::live(&def.name, def.kind.display_name());
+            let group = Listed::new(&def.name, def.kind.display_name());
             nodes.entry(def.name.as_str()).or_insert(group);
         }
         Table {
@@ -318,19 +307,12 @@ impl<'a> Table<'a> {
         let uses = uses.filter_map(|name| Some((name.as_str(), *self.providers.get(&**name)?)));
         let uses: Vec<_> = uses.collect();
         let items = Selection::of(def)?.members(&own, &uses);
-        let (live, dropped): (Vec<_>, Vec<_>) = items.into_iter().partition(|item| item.is_live());
-
-        let is_leaf = |name: &str| {
-            self.nodes.contains_key(name) && !profile.groups.iter().any(|group| group.name == name)
-        };
-        let (empty_fallback, explicit) = def.fallback(is_leaf);
-        let empty_fallback: Arc<str> = empty_fallback.into();
-        let any_dropped = !dropped.is_empty() || profile.refused_groups.contains(&def.name);
-        let emptiness = Emptiness::of(live.is_empty(), any_dropped, explicit);
-        let live: Vec<_> = live.into_iter().map(|item| item.name).collect();
-        let all = emptiness
-            .listed(&live, || empty_fallback.clone())
-            .into_owned();
+        let empty_fallback: Arc<str> = def.empty_fallback.as_str().into();
+        let is_empty = items.is_empty();
+        let mut all: Vec<_> = items.into_iter().map(|item| item.name).collect();
+        if is_empty {
+            all.push(empty_fallback.clone());
+        }
 
         let pick = options.picks.get(&def.name).map_or("", String::as_str);
         let find = |name: &str| all.iter().find(|listed| ***listed == *name);
@@ -339,20 +321,11 @@ impl<'a> Table<'a> {
         let used = used.filter_map(|name| profile.proxy_providers.iter().find(|p| p.name == *name));
         let checked_at = used.filter_map(|provider| provider.health_check.url.as_ref());
         let url = def.test_url(checked_at, options.default_url);
-        let is_dropped = |name: &str| {
-            dropped.iter().any(|item| *item.name == *name)
-                || profile.quarantined_names.contains(name)
-        };
-        let now = (def.kind == GroupKind::Select).then(|| {
-            let used = match (emptiness, all.first()) {
-                (Emptiness::NotEmpty, Some(first)) => {
-                    selected(pick, &def.default_selected, first, find, is_dropped)
-                        .map_or_else(|dropped| dropped, |name| &**name)
-                }
-                (_, Some(fallback)) => fallback,
-                (_, None) => dropped.first().map_or("", |item| &*item.name),
-            };
-            used.to_owned()
+        let now = (def.kind == GroupKind::Select).then(|| match all.first() {
+            Some(first) if !is_empty => {
+                selected(pick, &def.default_selected, first, find).to_string()
+            }
+            _ => empty_fallback.to_string(),
         });
         let view = GroupView {
             name: def.name.as_str().into(),

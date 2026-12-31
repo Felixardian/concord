@@ -3,11 +3,12 @@ pub(crate) mod punch;
 pub(crate) mod stun;
 
 use std::io;
-use std::net::{IpAddr, SocketAddr};
+use std::net::SocketAddr;
 
 use concord_common::error::context;
-use concord_common::{Address, DialCx, Initiator, IpVersion, SockOpts};
-use concord_config::proxy::Hysteria2Realm;
+use concord_common::{DialCx, SockOpts};
+use concord_config::proxy::{Hysteria2Realm, TlsOpts};
+use concord_tls::TlsConnector;
 use futures_util::stream::{FuturesUnordered, StreamExt};
 use tokio::net::UdpSocket;
 use tracing::debug;
@@ -16,9 +17,9 @@ use self::control::Control;
 use self::punch::Metadata;
 use crate::ctx::{BuildCtx, BuildError};
 use crate::node::Egress;
-use crate::tlsmap::{TlsSpec, tls_options};
+use crate::tlsmap::{TlsSpec, check_identity, connector};
 
-pub(crate) const DEFAULT_STUN_PORT: u16 = 3478;
+const DEFAULT_STUN_PORT: u16 = 3478;
 
 /// How a hysteria2 node finds a server that sits behind a NAT: the control
 /// server introduces both ends and each side punches a hole toward the other.
@@ -38,31 +39,40 @@ fn label(v4: bool) -> &'static str {
     if v4 { "v4" } else { "v6" }
 }
 
+/// The TLS a node and a listener alike reach the control server with.
+pub(crate) fn control_tls(
+    opts: &Hysteria2Realm,
+    ctx: &BuildCtx,
+) -> Result<TlsConnector, BuildError> {
+    let wrong = |why: &dyn std::fmt::Display| BuildError::invalid(format!("realm-opts: {why}"));
+    match (opts.certificate.is_empty(), opts.private_key.is_empty()) {
+        (false, true) => return Err(wrong(&"certificate is set without private-key")),
+        (true, false) => return Err(wrong(&"private-key is set without certificate")),
+        _ => {}
+    }
+    let tls = TlsOpts {
+        skip_cert_verify: opts.skip_cert_verify,
+        name_cert_verify: opts.name_cert_verify.clone(),
+        fingerprint: opts.fingerprint.clone(),
+        certificate: opts.certificate.clone(),
+        private_key: opts.private_key.clone(),
+        ..Default::default()
+    };
+    check_identity(&tls, ctx).map_err(|err| wrong(&err))?;
+    let spec = TlsSpec {
+        sni: opts.sni.clone(),
+        alpn: vec!["http/1.1".to_string()],
+    };
+    connector(&tls, spec, ctx, false)
+}
+
 impl Realm {
     pub(crate) fn new(opts: &Hysteria2Realm, ctx: &BuildCtx) -> Result<Self, BuildError> {
-        let tls = concord_config::proxy::TlsOpts {
-            skip_cert_verify: opts.skip_cert_verify,
-            name_cert_verify: opts.name_cert_verify.clone(),
-            fingerprint: opts.fingerprint.clone(),
-            certificate: opts.certificate.clone(),
-            private_key: opts.private_key.clone(),
-            ..Default::default()
-        };
-        let options = tls_options(
-            &tls,
-            TlsSpec {
-                sni: opts.sni.clone(),
-                alpn: vec!["http/1.1".to_string()],
-            },
-            ctx,
-            false,
-        )?;
-        let connector = concord_tls::TlsConnector::new(options, ctx.trust.clone())?;
         Ok(Realm {
             control: Control::new(
                 opts.server_url.clone(),
                 opts.token.clone(),
-                connector,
+                control_tls(opts, ctx)?,
                 ctx.tasks.clone(),
             ),
             id: opts.realm_id.clone(),
@@ -71,29 +81,11 @@ impl Realm {
     }
 
     async fn stun_servers(&self, cx: &DialCx<'_>) -> io::Result<Vec<SocketAddr>> {
+        let resolver = Some(&*cx.env.resolver);
         let lookups = self.stun.iter().map(|server| async move {
-            let (host, port) = match Address::parse(server) {
-                Some(Address::Socket(addr)) => return Ok(vec![addr]),
-                Some(Address::Domain(host, port)) => (host.to_string(), port),
-                None => (server.clone(), DEFAULT_STUN_PORT),
-            };
-            if let Ok(ip) = host.trim_matches(['[', ']']).parse::<IpAddr>() {
-                return Ok(vec![SocketAddr::new(ip.to_canonical(), port)]);
-            }
-            let found = cx
-                .env
-                .resolver
-                .lookup(&host, IpVersion::Dual, Initiator::Proxy)
+            stun::resolve(server, resolver)
                 .await
-                .map_err(|err| context(err, format!("resolve STUN server: {server}")))?;
-            Ok::<_, io::Error>(
-                found
-                    .v4
-                    .into_iter()
-                    .chain(found.v6)
-                    .map(|ip| SocketAddr::new(ip, port))
-                    .collect(),
-            )
+                .map_err(|err| context(err, format!("resolve STUN server: {server}")))
         });
         let mut all = Vec::new();
         for resolved in futures_util::future::join_all(lookups).await {
@@ -268,8 +260,9 @@ async fn race(
 mod tests {
     use std::sync::Arc;
 
-    use concord_common::{DialCx, Initiator};
+    use concord_common::{Initiator, IpVersion};
     use concord_config::proxy::CommonOpts;
+    use concord_platform::HomeDir;
     use concord_tls::TrustStore;
     use serde_json::{Value, json};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -438,5 +431,92 @@ mod tests {
         let err = realm.punch(&cx, &egress).await.unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::ConnectionRefused, "{err}");
         assert!(!concord_common::is_refused(&err), "{err}");
+    }
+
+    fn at(home: HomeDir) -> BuildCtx {
+        let trust = TrustStore::new(b"", Vec::new());
+        BuildCtx::new(trust, crate::testing::test_tasks()).with_home(Arc::new(home))
+    }
+
+    #[test]
+    fn an_error_names_the_field_and_not_the_key_written_in_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = at(HomeDir::new(dir.path()));
+        let made = rcgen::generate_simple_self_signed(vec!["realm.test".into()]).unwrap();
+        let secret = "hunter2-do-not-print";
+        let block = format!("-----BEGIN PRIVATE KEY-----\n{secret}\n-----END PRIVATE KEY-----");
+        for key in [secret, &block] {
+            let opts = Hysteria2Realm {
+                certificate: made.cert.pem(),
+                private_key: key.into(),
+                ..Default::default()
+            };
+            let err = control_tls(&opts, &ctx).err().unwrap().to_string();
+            assert!(!err.contains(secret), "{err}");
+        }
+    }
+
+    #[test]
+    fn half_a_client_identity_is_refused_by_the_name_of_the_other_half() {
+        let ctx = at(HomeDir::new(tempfile::tempdir().unwrap().path()));
+        for (certificate, private_key, missing) in [
+            ("cert.pem", "", "without private-key"),
+            ("", "key.pem", "without certificate"),
+        ] {
+            let opts = Hysteria2Realm {
+                server_url: "https://127.0.0.1:1".into(),
+                certificate: certificate.into(),
+                private_key: private_key.into(),
+                ..Default::default()
+            };
+            let err = Realm::new(&opts, &ctx).err().unwrap().to_string();
+            assert!(err.contains(missing), "{err}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn elevated_realm_resolve_pem_refuses_hard_links_and_symlink_parents() {
+        use std::os::unix::fs::{MetadataExt, symlink};
+
+        let dir = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let made = rcgen::generate_simple_self_signed(vec!["realm.test".into()]).unwrap();
+        let pem = made.cert.pem();
+        let key_pem = made.signing_key.serialize_pem();
+        std::fs::write(dir.path().join("cert.pem"), &pem).unwrap();
+        std::fs::write(dir.path().join("origin.pem"), &pem).unwrap();
+        std::fs::hard_link(dir.path().join("origin.pem"), dir.path().join("hard.pem")).unwrap();
+        std::fs::hard_link(
+            dir.path().join("origin.pem"),
+            dir.path().join("-----BEGIN-hard.pem"),
+        )
+        .unwrap();
+        std::fs::write(outside.path().join("ext.pem"), &pem).unwrap();
+        symlink(outside.path(), dir.path().join("linkdir")).unwrap();
+        symlink(outside.path(), dir.path().join("-----BEGIN")).unwrap();
+
+        let meta = std::fs::metadata(dir.path()).unwrap();
+        let ctx = at(HomeDir::with_owner(dir.path(), meta.uid(), meta.gid()));
+        let opts = |cert: &str, key: &str| Hysteria2Realm {
+            certificate: cert.into(),
+            private_key: key.into(),
+            ..Default::default()
+        };
+
+        assert!(control_tls(&opts("cert.pem", &key_pem), &ctx).is_ok());
+        assert!(control_tls(&opts(&pem, &key_pem), &ctx).is_ok());
+        for bad in [
+            "hard.pem",
+            "-----BEGIN-hard.pem",
+            "linkdir/ext.pem",
+            "-----BEGIN/ext.pem",
+            &outside.path().join("ext.pem").to_string_lossy(),
+        ] {
+            assert!(
+                control_tls(&opts(bad, &key_pem), &ctx).is_err(),
+                "{bad} must be rejected when elevated"
+            );
+        }
     }
 }

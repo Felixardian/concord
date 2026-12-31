@@ -92,7 +92,6 @@ pub struct GroupDef {
     pub timeout: u32,
     pub max_failed_times: u32,
     pub empty_fallback: String,
-    pub explicit_empty_fallback: bool,
     pub lazy: bool,
     pub disable_udp: bool,
     pub filter: String,
@@ -124,14 +123,6 @@ impl GroupDef {
         url.or_else(|| of_providers.into_iter().next())
             .unwrap_or(default)
     }
-
-    /// The node that stands in while there is nothing to pick, and whether the group asks for it.
-    pub fn fallback(&self, is_node: impl Fn(&str) -> bool) -> (&str, bool) {
-        match is_node(&self.empty_fallback) {
-            true => (&self.empty_fallback, self.explicit_empty_fallback),
-            false => (Builtin::Compatible.name(), false),
-        }
-    }
 }
 
 fn format_error() -> ConfigError {
@@ -144,12 +135,6 @@ fn interval_is_zero(map: &Map) -> bool {
         Some(Value::String(text)) => text.trim().parse::<u64>().is_ok_and(|n| n == 0),
         Some(value) => value.as_u64() == Some(0),
     }
-}
-
-fn explicit_text<'a>(map: &'a Map, key: &str) -> Option<&'a str> {
-    map.get(key)
-        .and_then(Value::as_str)
-        .filter(|text| !text.is_empty())
 }
 
 fn last_unescaped_colon(text: &str) -> Option<usize> {
@@ -249,7 +234,6 @@ pub fn parse_with_filter(map: &Map) -> Result<(GroupDef, Option<CompiledFilter>)
         timeout: f.u32("timeout").map_err(decode)?,
         max_failed_times: f.u32("max-failed-times").map_err(decode)?,
         empty_fallback: f.string("empty-fallback").map_err(decode)?,
-        explicit_empty_fallback: explicit_text(map, "empty-fallback").is_some(),
         lazy: f.opt_bool("lazy").map_err(decode)?.unwrap_or(true),
         disable_udp: f.boolean("disable-udp").map_err(decode)?,
         filter: f.string("filter").map_err(decode)?,
@@ -350,23 +334,11 @@ impl GroupDef {
         }
     }
 
-    /// Adds the nodes `include-all` takes and returns the set-aside ones it matched, which mihomo would hold.
-    pub(crate) fn expand_proxies(
-        &mut self,
-        sorted: &[&str],
-        set_aside: &HashSet<String>,
-        filter: Option<CompiledFilter>,
-    ) -> Vec<String> {
+    /// Adds the nodes `include-all` takes.
+    pub(crate) fn expand_proxies(&mut self, sorted: &[&str], filter: Option<CompiledFilter>) {
         let matches = |name: &str| filter.as_ref().is_none_or(|f| f.is_match(name));
         let taken = sorted.iter().filter(|name| matches(name));
         self.proxies.extend(taken.map(|name| (*name).to_string()));
-        let mut aside: Vec<String> = set_aside
-            .iter()
-            .filter(|name| matches(name))
-            .cloned()
-            .collect();
-        aside.sort_unstable();
-        aside
     }
 }
 

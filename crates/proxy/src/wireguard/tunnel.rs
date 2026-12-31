@@ -34,7 +34,7 @@ pub(super) struct Tunnel {
     amnezia: Option<Arc<Amnezia>>,
     broken: Arc<Breaker>,
     endpoints: Mutex<Endpoints>,
-    epoch: AtomicU64,
+    pub(super) epoch: AtomicU64,
     reach: Reach,
 }
 
@@ -242,8 +242,8 @@ impl Tunnel {
         self.driver.stop();
     }
 
-    pub(super) fn touch(&self) -> u64 {
-        self.epoch.fetch_add(1, Ordering::Relaxed) + 1
+    pub(super) fn touch(&self) {
+        self.epoch.fetch_add(1, Ordering::Relaxed);
     }
 
     pub(super) async fn refresh_endpoints(

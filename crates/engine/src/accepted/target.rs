@@ -102,7 +102,7 @@ impl Target {
                 None => Ok(None),
             },
             Kept::Legacy(home) => {
-                crate::ops::configured_proxy(home, &home.join("config.yaml"), name)
+                crate::ops::configured_proxy(home, &home.join(crate::ops::PROFILE_FILE), name)
             }
         }
     }

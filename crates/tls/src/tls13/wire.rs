@@ -63,6 +63,35 @@ pub(crate) fn put_len16(out: &mut Vec<u8>, len: usize) -> Result<(), TlsError> {
     Ok(())
 }
 
+pub(crate) fn put_vec16(out: &mut Vec<u8>, data: &[u8]) -> Result<(), TlsError> {
+    put_len16(out, data.len())?;
+    out.extend_from_slice(data);
+    Ok(())
+}
+
+pub(crate) fn put_extension(out: &mut Vec<u8>, kind: u16, data: &[u8]) -> Result<(), TlsError> {
+    out.extend_from_slice(&kind.to_be_bytes());
+    put_vec16(out, data)
+}
+
+pub(crate) fn put_vec16_extension(
+    out: &mut Vec<u8>,
+    kind: u16,
+    data: &[u8],
+) -> Result<(), TlsError> {
+    out.extend_from_slice(&kind.to_be_bytes());
+    put_len16(out, data.len() + 2)?;
+    put_vec16(out, data)
+}
+
+pub(crate) fn handshake_message(kind: u8, body: &[u8]) -> Vec<u8> {
+    let mut message = Vec::with_capacity(4 + body.len());
+    message.push(kind);
+    put_u24(&mut message, body.len());
+    message.extend_from_slice(body);
+    message
+}
+
 pub(crate) fn certificate_verify_message(transcript_hash: &[u8]) -> Vec<u8> {
     let mut message = vec![0x20u8; 64];
     message.extend_from_slice(b"TLS 1.3, server CertificateVerify\0");
@@ -253,28 +282,6 @@ pub(crate) fn parse_alpn_single(data: &[u8]) -> Option<&[u8]> {
     protos.next().is_none().then_some(proto)
 }
 
-/// Zero-allocation iterator over `OfferedPsks.identities` (RFC 8446 §4.2.11).
-pub(crate) struct PskIdentities<'a>(Cursor<'a>);
-
-impl<'a> Iterator for PskIdentities<'a> {
-    type Item = Option<&'a [u8]>;
-
-    fn next(&mut self) -> Option<Self::Item> {
-        if self.0.is_empty() {
-            return None;
-        }
-        let Some(label) = self.0.try_vec16().filter(|id| !id.is_empty()) else {
-            self.0 = Cursor::new(&[]);
-            return Some(None);
-        };
-        if self.0.try_take(4).is_none() {
-            self.0 = Cursor::new(&[]);
-            return Some(None);
-        }
-        Some(Some(label))
-    }
-}
-
 /// Zero-allocation iterator over `OfferedPsks.binders` (RFC 8446 §4.2.11).
 /// Yields borrowed slices into the original message so callers can derive exact byte offsets.
 pub(crate) struct PskBinders<'a>(Cursor<'a>);
@@ -295,18 +302,15 @@ impl<'a> Iterator for PskBinders<'a> {
 }
 
 /// Parses a `pre_shared_key` ClientHello extension payload (RFC 8446 §4.2.11: non-empty
-/// identities list followed by non-empty binders list, exact).
-pub(crate) fn parse_psk_offer(data: &[u8]) -> Option<(PskIdentities<'_>, PskBinders<'_>)> {
+/// identities list followed by non-empty binders list, exact) for its binders.
+pub(crate) fn parse_psk_binders(data: &[u8]) -> Option<PskBinders<'_>> {
     let mut ext = Cursor::new(data);
     let identities = ext.try_vec16()?;
     let binders = ext.try_vec16()?;
     if !ext.is_empty() || identities.is_empty() || binders.is_empty() {
         return None;
     }
-    Some((
-        PskIdentities(Cursor::new(identities)),
-        PskBinders(Cursor::new(binders)),
-    ))
+    Some(PskBinders(Cursor::new(binders)))
 }
 
 /// Zero-allocation borrowed view of a TLS ServerHello message, read once for both the outbound

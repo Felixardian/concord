@@ -231,11 +231,8 @@ fn node(def: &ProxyDef, opts: &TrustTunnelOpts, ctx: &BuildCtx) -> Result<TrustT
         tasks: ctx.tasks.clone(),
         health: health.map_err(|err| BuildError::invalid(err.to_string()))?,
     };
-    let (server, port, udp) = (&opts.server, opts.port, def.common.udp);
     Ok(TrustTunnel {
-        info: dialer
-            .egress()
-            .info(def.kind.outbound_kind(), server, port, udp),
+        info: dialer.egress().info(def, &opts.server, opts.port),
         dialer: Arc::new(dialer),
         requests,
         limits: limits(opts),

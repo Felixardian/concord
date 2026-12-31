@@ -182,12 +182,7 @@ pub(crate) fn build(
     )?;
     let mode = PacketEncoding::of_vless(opts.packet_addr, opts.xudp, &opts.packet_encoding);
     Ok(Arc::new(Vless {
-        info: link.egress.info(
-            def.kind.outbound_kind(),
-            &opts.server,
-            opts.port,
-            def.common.udp,
-        ),
+        info: link.egress.info(def, &opts.server, opts.port),
         link,
         user: user_id(&opts.uuid),
         vision,

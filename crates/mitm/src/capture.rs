@@ -8,7 +8,7 @@ use concord_common::sync::lock;
 use time::OffsetDateTime;
 
 use crate::capture_body::{decode_body, is_coded};
-use crate::limits::{Limits, PRESSURE_NO_BODIES, Pressure};
+use crate::limits::{Limits, PRESSURE_RELAY, Pressure};
 use crate::script::HeaderList;
 
 pub use concord_proto::types::{
@@ -21,7 +21,7 @@ mod ask;
 mod query;
 mod wire;
 
-pub use query::{App, Facets, QueryAnswer, RateBucket};
+pub use query::{App, QueryAnswer};
 use query::{mime_of, split_url};
 pub use wire::{
     Action, Body, BodyPart, Exchange, ExchangeList, ExchangeSummary, MemoryShort, RouteNote,
@@ -454,7 +454,7 @@ impl Capture {
                 &mut record.request_body
             };
             let mut take = data.len() as i64;
-            if self.store.pressure.level() >= PRESSURE_NO_BODIES
+            if self.store.pressure.level() >= PRESSURE_RELAY
                 || self.dropped.load(Ordering::Relaxed)
                 || body.truncated
             {
@@ -795,7 +795,7 @@ mod tests {
         let (pressure, store) = store();
         let cap = begin(&store, "https://a.test/");
         cap.keep_request(b"kept");
-        assert!(pressure.set(PRESSURE_NO_BODIES));
+        assert!(pressure.set(PRESSURE_RELAY));
         store.shed();
         let body = store
             .find_body(cap.id().unwrap(), false, BodyPart::WHOLE, || None)

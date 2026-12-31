@@ -8,11 +8,12 @@ use concord_common::sync::lock;
 use concord_platform::Platform;
 use concord_tailscale::NodeConfig;
 
-use crate::launch::{Attempt, Launch};
+use crate::launch::Attempt;
 use crate::service::{Mesh, NodeStarter};
 use crate::service_start::StartConfig;
 use crate::slot::{DirReceipts, GenerationEnv, SlotEvent, StartLease, StartRequest, TailnetSlot};
 use crate::tailnet::{Sink, Tailnet};
+use crate::testing::TestPlatform;
 use crate::tunnel::{Bridge, Start};
 
 pub use crate::probe::{Hold, Point, Probes, Stall, Told};
@@ -37,7 +38,7 @@ impl StartArgs {
 }
 
 /// Handle to a started node returned from a test starter.
-pub struct StartedNode(Arc<Launch>);
+pub struct StartedNode(Arc<Bridge>);
 
 /// Controllable `Bridge` handle for stub nodes in `concord-engine` tests.
 #[derive(Clone)]
@@ -65,7 +66,7 @@ pub type StubDnsHandler = Arc<dyn Fn(&[u8], Reply<Vec<u8>>) + Send + Sync>;
 
 pub type TestNodeStarter = Arc<dyn Fn(StartArgs, Tasks) -> StartedNode + Send + Sync>;
 
-/// Spawns a controllable stub node through the production `Bridge` and `Launch` supervisor.
+/// Spawns a controllable stub node through the production `Bridge` and its supervisor.
 pub fn spawn_stub(
     start: StartArgs,
     tasks: &Tasks,
@@ -75,7 +76,7 @@ pub fn spawn_stub(
 ) -> (StartedNode, StubBridge) {
     let state = Arc::new(TestState::default());
     let changes = state.link_changes.clone();
-    let launch = Launch::spawn_with(start.0, tasks, |_| {
+    let launch = Bridge::spawn_with(start.0, tasks, |_| {
         if let Some(sent) = sent_packets {
             *lock(&state.on_send) = Some(Box::new(move |_| {
                 sent.fetch_add(1, Ordering::SeqCst);
@@ -87,7 +88,7 @@ pub fn spawn_stub(
         TestNode::holding(state, tasks, guard).ready()
     })
     .expect("spawn_stub called on already-revoked attempt");
-    let bridge = StubBridge(launch.bridge.clone(), changes);
+    let bridge = StubBridge(launch.clone(), changes);
     (StartedNode(launch), bridge)
 }
 
@@ -105,6 +106,7 @@ pub fn mesh_with_starter(
 /// Slot-backed test harness exposing `MeshClaims` via the production `TailnetSlot` / `PublishedView`
 /// path (eliminating any parallel `Tailnet` DNS view outside `TailnetSlot`).
 pub struct TestSlotClaims {
+    platform: Arc<TestPlatform>,
     slot: TailnetSlot,
     generation: u64,
 }
@@ -112,26 +114,34 @@ pub struct TestSlotClaims {
 impl TestSlotClaims {
     pub fn new() -> Self {
         let tasks = Tasks::current(Default::default(), Default::default());
-        let slot = TailnetSlot::for_test(
+        let platform = Arc::<TestPlatform>::default();
+        let slot = TailnetSlot::for_mesh(
+            platform.clone(),
             Tailnet::ephemeral(),
             std::path::PathBuf::new(),
             DirReceipts::default(),
             tasks.clone(),
+            tokio::sync::watch::Sender::new(0),
         );
-        let (attempt, _node_tasks) = Attempt::new(1, &tasks);
+        let (attempt, _node_tasks) = Attempt::new(&tasks);
         let env = crate::testing::test_env();
         let generation = match slot.apply(SlotEvent::Start(StartRequest {
             attempt,
-            gen_env: GenerationEnv::new(env, concord_common::SockOpts::default()),
+            gen_env: GenerationEnv::new(env),
             lease: StartLease::Current,
         })) {
             crate::slot::ApplyResult::Started { generation, .. } => generation,
             other => panic!("unexpected Start result in TestSlotClaims: {other:?}"),
         };
-        Self { slot, generation }
+        Self {
+            platform,
+            slot,
+            generation,
+        }
     }
 
     pub fn apply_netmap(&self, json: &str, links: &[(std::net::IpAddr, u8)]) {
+        self.platform.join(links);
         let res = self.slot.apply(SlotEvent::Digest {
             generation: self.generation,
             digest: crate::testing::digest(json),

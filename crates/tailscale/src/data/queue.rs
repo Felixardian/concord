@@ -4,6 +4,7 @@
 use std::collections::VecDeque;
 use std::io::IoSlice;
 use std::mem;
+use std::num::NonZeroU16;
 use std::sync::{Arc, Mutex};
 
 use concord_common::sync::lock;
@@ -113,7 +114,12 @@ impl Outbound {
     /// With a `segment` it is a frame, whose packets the queue takes past its limit too.
     pub fn send(&self, head: &[u8], payload: &[IoSlice<'_>], segment: u16) {
         let mut packets = Vec::new();
-        if segment == 0 {
+        if let Some(segment) = NonZeroU16::new(segment) {
+            if let Err(why) = segment::split(head, payload, segment, &mut packets) {
+                tracing::trace!("[Tailscale] outgoing packet: {why}");
+                return;
+            }
+        } else {
             let len = payload.iter().map(|part| part.len()).sum::<usize>();
             let mut packet = sealable(head.len() + len);
             packet.extend_from_slice(head);
@@ -121,9 +127,6 @@ impl Outbound {
                 .iter()
                 .for_each(|part| packet.extend_from_slice(part));
             packets.push(packet);
-        } else if let Err(why) = segment::split(head, payload, segment, &mut packets) {
-            tracing::trace!("[Tailscale] outgoing packet: {why}");
-            return;
         }
         let first = {
             let mut tx = lock(&self.shared.tx);

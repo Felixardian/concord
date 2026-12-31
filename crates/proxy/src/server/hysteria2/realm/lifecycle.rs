@@ -1,17 +1,16 @@
 use std::collections::HashSet;
 use std::io;
-use std::net::{IpAddr, SocketAddr};
+use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use concord_common::{Address, Initiator, IpVersion};
 use tokio::sync::mpsc;
 use tokio::time::timeout_at;
 use tokio_util::sync::CancellationToken;
 use tracing::warn;
 
 use super::{RealmRuntime, SSE_BACKOFF_MAX, SSE_BACKOFF_MIN, STUN_CACHE_TTL};
-use crate::hysteria2::realm::{DEFAULT_STUN_PORT, stun};
+use crate::hysteria2::realm::stun;
 use crate::util::lock;
 
 pub(super) struct StunState {
@@ -25,28 +24,8 @@ impl RealmRuntime {
     async fn resolve_stun_servers(&self) -> io::Result<Vec<SocketAddr>> {
         let mut out = Vec::new();
         for entry in &self.cfg.stun_servers {
-            let (host, port) = match Address::parse(entry) {
-                Some(Address::Socket(addr)) => {
-                    out.push(addr);
-                    continue;
-                }
-                Some(Address::Domain(host, port)) => (host.to_string(), port),
-                None => (entry.clone(), DEFAULT_STUN_PORT),
-            };
-            if let Ok(ip) = host.trim_matches(['[', ']']).parse::<IpAddr>() {
-                out.push(SocketAddr::new(ip.to_canonical(), port));
-                continue;
-            }
-            let Some(resolver) = &self.cfg.resolver else {
-                continue;
-            };
-            if let Ok(found) = resolver
-                .lookup(&host, IpVersion::Dual, Initiator::Proxy)
-                .await
-            {
-                for ip in found.v4.into_iter().chain(found.v6) {
-                    out.push(SocketAddr::new(ip, port));
-                }
+            if let Ok(found) = stun::resolve(entry, self.cfg.resolver.as_deref()).await {
+                out.extend(found);
             }
         }
         if out.is_empty() {

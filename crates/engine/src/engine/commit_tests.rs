@@ -10,7 +10,7 @@ use tokio::time::timeout;
 
 use super::life::{Claim, Stage};
 use super::lifecycle_tests::wait_for_clone;
-use super::tests::{MOVED_TUN, STORED_FAKE_IP, running, setup_request};
+use super::tests::{MOVED_TUN, STORED_FAKE_IP, quiet_config, running, setup_request};
 use super::*;
 
 const PATIENCE: Duration = Duration::from_secs(10);
@@ -760,4 +760,46 @@ async fn a_system_dns_update_before_the_bootstrap_reaches_the_runtime_it_install
     );
     engine.shutdown().await;
     server.abort();
+}
+
+#[tokio::test]
+async fn a_pick_made_while_a_core_reloads_its_own_profile_lands_on_the_new_groups() {
+    let engine = Engine::new(quiet_config());
+    engine.set_profile_controller(true);
+    let home = tempfile::tempdir().unwrap();
+    let path = home.path().to_str().unwrap();
+    engine.init_async(path, 0).await.unwrap();
+    let profile = |level: &str| {
+        format!(
+            "log-level: {level}\nproxy-groups:\n  - {{name: G, type: select, proxies: [DIRECT, REJECT]}}\nrules:\n  - MATCH,G\n"
+        )
+    };
+    let request = |level: &str| SetupRequest {
+        source: ProfileSource::Text(profile(level).into_bytes()),
+        ..setup_request()
+    };
+    engine.host_setup(request("info")).await.unwrap();
+
+    let held = engine.config.changes.lock().await;
+    let reload = tokio::spawn({
+        let (engine, request) = (engine.clone(), request("debug"));
+        async move { engine.host_setup(request).await }
+    });
+    until("the reload did not save the profile", || {
+        std::fs::read_to_string(home.path().join("config.yaml"))
+            .is_ok_and(|text| text.contains("debug"))
+    })
+    .await;
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let pick = tokio::spawn({
+        let engine = engine.clone();
+        async move { engine.select("G", "REJECT").await.is_ok() }
+    });
+    tokio::time::sleep(Duration::from_millis(50)).await;
+
+    drop(held);
+    reload.await.unwrap().unwrap();
+    assert!(pick.await.unwrap());
+    assert_eq!(engine.selections().get("G").unwrap(), "REJECT");
+    engine.shutdown().await;
 }

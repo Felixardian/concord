@@ -303,7 +303,10 @@ fn main() -> ExitCode {
             run(*args)
         }
         #[cfg(target_os = "linux")]
-        Command::GroupFaults(args) => groupfault::run(*args),
+        Command::GroupFaults(args) => {
+            env::arm_sigterm();
+            groupfault::run(*args)
+        }
         Command::MasqueServer { listen } => masque::serve(listen),
         Command::Compare(args) => compare(args),
         Command::List => {
@@ -772,7 +775,7 @@ fn run(args: RunArgs) -> Result<bool, String> {
                     None => rig.run(&mut results, &out).await,
                 }
             } => r,
-            reason = env::shutdown_signal() => Err(reason.to_string()),
+            reason = env::shutdown_signal() => Err(format!("{reason}; partial results kept")),
         }
     });
     if let Some(awake) = awake {
