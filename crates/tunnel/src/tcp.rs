@@ -18,18 +18,22 @@ use tokio_util::sync::CancellationToken;
 
 use crate::dns_upstream::Upstream;
 use crate::flow::{FlowState, pre_handle};
-use crate::intercept::Offer;
+use crate::intercept::{InterceptFlow, Offer};
 use crate::route::{Decision, route};
 use crate::runtime::{Inner, LiveOptions, Runtime};
 use crate::smart::{self, SmartMeter, flow_end};
 use crate::table::Tracked;
 use crate::target::{prepare, stream_target};
+use silent::{dial_ahead, first_bytes};
 
 #[cfg(test)]
 mod answering_tests;
 #[cfg(test)]
 mod first_bytes_tests;
 mod record;
+mod silent;
+#[cfg(test)]
+mod silent_tests;
 pub(crate) use record::{failed_record, new_record, record_of, server_host};
 
 pub(crate) const DIAL_TIMEOUT: Duration = Duration::from_secs(5);
@@ -70,16 +74,17 @@ pub(crate) async fn handle(
         set_up(&inner, runtime, meta, stream, accepted, answer),
     );
     let Some(Some(Some(SetUp {
-        runtime,
+        live,
         flow,
         stream,
         head,
         dialed: (remote, decision, tap),
+        greeting,
+        ended,
     }))) = until_cancelled(scope.as_ref().unwrap_or(&closing), setting_up).await
     else {
         return;
     };
-    let live = runtime.live();
     tracing::info!("{}", decision.match_text(&flow, &live));
 
     let mut record = record_of(&flow, &decision, &remote);
@@ -90,28 +95,22 @@ pub(crate) async fn handle(
         return;
     };
     let tracked = registration.tracked();
-    drop(runtime);
     let tap = tap.map(|tap| smart::classify(tap, &head));
-    let local: BoxStream = if head.is_empty() {
-        // Empty, it can still own the room reserved for the first bytes, for as long as the relay.
-        drop(head);
-        stream
-    } else {
-        Box::new(PeekedStream::new(head, stream))
-    };
+    let (local, remote) = (replaying(head, stream), replaying(greeting, remote));
     let cancel = tracked.record.cancel.clone();
-    let outcome = match tap {
-        Some(tap) => {
-            let meter = SmartMeter {
-                tracked,
-                flow: &tap,
-            };
-            let outcome = relay(local, remote, &meter, &cancel).await;
-            tap.finish(flow_end(&outcome, tracked.record.start));
-            outcome
-        }
-        None => relay(local, remote, &TrackedMeter(tracked), &cancel).await,
+    let outcome = match (ended, &tap) {
+        (Some(end), _) => RelayOutcome {
+            upload: 0,
+            download: 0,
+            end,
+            first_finished: None,
+        },
+        (None, Some(flow)) => relay(local, remote, &SmartMeter { tracked, flow }, &cancel).await,
+        (None, None) => relay(local, remote, &TrackedMeter(tracked), &cancel).await,
     };
+    if let Some(tap) = tap {
+        tap.finish(flow_end(&outcome, tracked.record.start));
+    }
     tracked.record.set_end(end_of(&outcome));
 }
 
@@ -127,12 +126,25 @@ pub(crate) fn end_of(outcome: &RelayOutcome) -> ConnEnd {
     }
 }
 
+/// Empty, `head` can still own the room reserved for the first bytes, for as long as the relay.
+fn replaying(head: Bytes, stream: BoxStream) -> BoxStream {
+    if head.is_empty() {
+        stream
+    } else {
+        Box::new(PeekedStream::new(head, stream))
+    }
+}
+
 struct SetUp {
-    runtime: Arc<Runtime>,
+    live: LiveOptions,
     flow: FlowState,
     stream: BoxStream,
     head: Bytes,
     dialed: Dialed,
+    /// What the server said while the client was silent.
+    greeting: Bytes,
+    /// How the connection failed before either side spoke.
+    ended: Option<RelayEnd>,
 }
 
 pub(crate) type Dialed = (BoxStream, Decision, Option<SmartFlow>);
@@ -181,9 +193,38 @@ async fn set_up(
         return None;
     }
 
-    let (mut stream, mut head) = if let Some(slot) = inner.interceptor.load_full() {
-        let offer = slot.0.offer(&flow.intercept(), stream, head).await;
-        drop(slot);
+    let until = accepted + FIRST_BYTES_WINDOW;
+    reach(inner, runtime, flow, stream, head, until, answer).await
+}
+
+async fn ask_interceptor(
+    inner: &Inner,
+    flow: impl FnOnce() -> InterceptFlow,
+    stream: BoxStream,
+    head: Vec<u8>,
+) -> Offer {
+    match inner.interceptor.load_full() {
+        Some(slot) => slot.0.offer(&flow(), stream, head).await,
+        None => Offer::Declined {
+            stream,
+            head: head.into(),
+        },
+    }
+}
+
+/// `None` once the interceptor has taken the client, or its server could not be reached.
+async fn reach(
+    inner: &Arc<Inner>,
+    mut runtime: Arc<Runtime>,
+    mut flow: FlowState,
+    stream: BoxStream,
+    head: Vec<u8>,
+    until: Instant,
+    answer: Option<Box<dyn Answer>>,
+) -> Option<SetUp> {
+    let mut live = runtime.live();
+    let mut offer = ask_interceptor(inner, || flow.intercept(), stream, head).await;
+    let (mut stream, head, dialed, silent) = loop {
         match offer {
             Offer::Taken => return None,
             Offer::Serve(session) => {
@@ -192,22 +233,50 @@ async fn set_up(
                 session.await;
                 return None;
             }
-            Offer::Declined { stream, head } => (stream, head),
+            Offer::Declined {
+                mut stream,
+                mut head,
+            } => {
+                let dialed = dial_reading_first_bytes(
+                    inner,
+                    &runtime,
+                    &mut flow,
+                    &mut stream,
+                    &mut head,
+                    until,
+                    answer.is_some(),
+                )
+                .await;
+                break (stream, head, dialed, None);
+            }
+            Offer::Silent { mut stream } => {
+                let asked = flow.intercept();
+                let mut dialing = flow.clone();
+                let dialed = tokio::select! {
+                    biased;
+                    dialed = dial_ahead(inner, &runtime, &mut dialing, &live) => Ok(dialed),
+                    first = first_bytes(&mut stream) => Err(first),
+                };
+                let first = match dialed {
+                    Ok(Some(dialed)) => {
+                        flow = dialing;
+                        break (stream, Bytes::new(), dialed, Some(asked));
+                    }
+                    Ok(None) => {
+                        // Held for as long as the client is silent, it would outlive its config.
+                        drop(runtime);
+                        let first = first_bytes(&mut stream).await;
+                        runtime = inner.runtime_for(flow.meta.inbound.kind)?;
+                        live = runtime.live();
+                        first
+                    }
+                    Err(first) => first,
+                };
+                let first = first.unwrap_or_default();
+                offer = ask_interceptor(inner, || asked, stream, first).await;
+            }
         }
-    } else {
-        (stream, Bytes::from(head))
     };
-
-    let dialed = dial_reading_first_bytes(
-        inner,
-        &runtime,
-        &mut flow,
-        &mut stream,
-        &mut head,
-        accepted + FIRST_BYTES_WINDOW,
-        answer.is_some(),
-    )
-    .await;
     let dialed = match dialed {
         Ok(dialed) => dialed,
         Err(FailedDial { error, decision }) => {
@@ -225,13 +294,20 @@ async fn set_up(
             return None;
         }
     };
-    Some(SetUp {
-        runtime,
+    drop(runtime);
+    let set_up = SetUp {
+        live,
         flow,
         stream,
         head,
         dialed,
-    })
+        greeting: Bytes::new(),
+        ended: None,
+    };
+    match silent {
+        Some(asked) => set_up.hear_out(inner, asked).await,
+        None => Some(set_up),
+    }
 }
 
 /// A read the remote has no header to pair with is dropped unfinished, which loses nothing.

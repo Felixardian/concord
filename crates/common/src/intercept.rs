@@ -123,11 +123,18 @@ pub enum Offer {
         stream: BoxStream,
         head: bytes::Bytes,
     },
+    /// The client has said nothing yet. Offer it again with what it says first, unless its
+    /// server speaks before it.
+    Silent { stream: BoxStream },
 }
 
 #[async_trait]
 pub trait ConnInterceptor: Send + Sync {
+    /// Never answers [`Offer::Silent`] when `head` is not empty.
     async fn offer(&self, flow: &InterceptFlow, stream: BoxStream, head: Vec<u8>) -> Offer;
+
+    /// A flow reported [`Offer::Silent`] is relayed, since its server spoke before its client.
+    fn server_spoke_first(&self, _flow: &InterceptFlow) {}
 
     fn drop_quic(&self, flow: &InterceptFlow) -> bool;
 
@@ -154,7 +161,8 @@ pub trait HeldConn: Send + Sync {
 
 pub struct UpstreamRequest {
     pub flow: InterceptFlow,
-    /// Keep the connection out of the table until `Upstream::held` is released.
+    /// Keep the connection out of the table until `Upstream::held` is released. One the rules
+    /// reject whatever its requests are is logged and listed as closed by the routing itself.
     pub hold: bool,
     /// Another try of a connection for the same client: the groups are not told of its failed dial.
     pub retry: bool,

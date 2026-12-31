@@ -296,14 +296,7 @@ impl Core {
     }
 
     /// By when the rest of the ClientHello is due, `None` for a connection to leave to the tunnel.
-    async fn asks_for_listed(&self, flow: &InterceptFlow, peeker: &mut Peeker) -> Option<Instant> {
-        let read = timeout(SERVER_NAME_WAIT, peeker.read_ahead()).await;
-        if peeker.buf.is_empty() {
-            peeker.buf = Vec::new();
-        }
-        let Ok(Ok(())) = read else {
-            return None;
-        };
+    fn asks_for_listed(&self, flow: &InterceptFlow, peeker: &Peeker) -> Option<Instant> {
         let listed = match peeker.buffered_hello().ok()? {
             Some(hello) => self
                 .config
@@ -662,7 +655,7 @@ impl MitmEngine {
     fn unopened(&self, server_name: &str, peeker: Peeker, unopened: Unopened) -> Offer {
         let core = &self.core;
         let (why, err) = match unopened {
-            Unopened::Rejected => return declined(peeker),
+            Unopened::Rejected => return Offer::Taken,
             Unopened::Unreached(failure) => {
                 core.tell(Undecrypted::Unreached, server_name, Some(&failure.error));
                 if let Some(record) = failure.record {
@@ -683,6 +676,22 @@ enum Sniffed {
     Tls(Instant),
     Http,
     Other(Option<Undecrypted>),
+}
+
+/// False for a failed read, which is left to whoever reads next.
+async fn is_silent(peeker: &mut Peeker, listed: bool) -> bool {
+    let first = async {
+        if listed {
+            peeker.fill(1).await
+        } else {
+            peeker.read_ahead().await
+        }
+    };
+    let read = timeout(SERVER_NAME_WAIT, first).await;
+    if peeker.buf.is_empty() {
+        peeker.buf = Vec::new();
+    }
+    read.is_err()
 }
 
 /// What a connection's first bytes begin: a TLS record, an HTTP request, or neither.
@@ -742,8 +751,12 @@ impl ConnInterceptor for MitmEngine {
         }
         let lease = BodyLease::empty(core.shared.bodies.clone());
         let mut peeker = Peeker::new(stream, head, lease);
+        if flow.port == HTTPS_PORT && is_silent(&mut peeker, matched).await {
+            let (stream, _) = peeker.into_parts();
+            return Offer::Silent { stream };
+        }
         if !matched {
-            return match core.asks_for_listed(flow, &mut peeker).await {
+            return match core.asks_for_listed(flow, &peeker) {
                 Some(deadline) => self.offer_tls(flow, peeker, deadline).await,
                 None => declined(peeker),
             };
@@ -767,6 +780,11 @@ impl ConnInterceptor for MitmEngine {
             let _slot = slot;
             session.serve(io, false).await;
         }))
+    }
+
+    fn server_spoke_first(&self, flow: &InterceptFlow) {
+        let core = &self.core;
+        core.tell(Undecrypted::ServerFirst, &host_of(flow), None);
     }
 
     fn drop_quic(&self, flow: &InterceptFlow) -> bool {

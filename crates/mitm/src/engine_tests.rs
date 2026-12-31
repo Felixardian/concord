@@ -909,7 +909,7 @@ pub(crate) async fn declined(
             }
             head
         }
-        Offer::Taken | Offer::Serve(_) => panic!("the connection was taken"),
+        _ => panic!("the connection was taken"),
     }
 }
 
@@ -998,13 +998,20 @@ async fn leaves_what_it_cannot_decrypt() {
 }
 
 #[tokio::test]
-async fn leaves_a_connection_its_server_fails() {
+async fn ends_a_connection_the_rules_reject() {
     let (_server, rig) = decrypting_rig().await;
     rig.dialer.reject("example.test");
+    let (mut near, offer) = offer_on(rig.mitm.interceptor(), flow("example.test", 443));
     let wire = hello("example.test", &["http/1.1"]);
-    assert_eq!(declined(&rig, flow("example.test", 443), &wire).await, wire);
+    near.write_all(&wire).await.unwrap();
+    let offered = tokio::time::timeout(Duration::from_secs(10), offer).await;
+    assert!(matches!(offered.unwrap().unwrap(), Offer::Taken));
+    assert_eq!(lock(&rig.dialer.flows).len(), 1, "routed again in vain");
     assert_eq!(rig.dialer.marks().len(), 0);
+}
 
+#[tokio::test]
+async fn leaves_a_connection_its_server_fails() {
     let (server, rig) = self::rig(api_or_echo(), true, &["http/1.1"]).await;
     rig.config(json!({"enable": true, "hostname": ["example.test"]}))
         .await;
@@ -1042,7 +1049,7 @@ async fn after_faults(faults: &[Fault]) -> &'static str {
         offered = offered => match offered.expect("neither served nor given up").unwrap() {
             Offer::Declined { .. } => "relayed",
             Offer::Taken => "closed",
-            Offer::Serve(_) => unreachable!("the rig serves what it is given"),
+            _ => unreachable!("the client spoke and the rig serves what it is given"),
         },
     }
 }

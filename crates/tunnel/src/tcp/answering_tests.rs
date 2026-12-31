@@ -22,16 +22,16 @@ use crate::udp::tests::lifecycle::test_runtime;
 const WITHIN: Duration = Duration::from_secs(5);
 
 /// A DIRECT node whose dial waits for `open`, then fails with `fail` or hands out a pipe.
-struct Held {
+pub(super) struct Held {
     info: OutboundInfo,
-    entered: Notify,
-    open: Notify,
+    pub(super) entered: Notify,
+    pub(super) open: Notify,
     fail: Option<io::ErrorKind>,
-    far: Mutex<Option<DuplexStream>>,
+    pub(super) far: Mutex<Option<DuplexStream>>,
 }
 
 impl Held {
-    fn arc(fail: Option<io::ErrorKind>) -> Arc<Self> {
+    pub(super) fn arc(fail: Option<io::ErrorKind>) -> Arc<Self> {
         Arc::new(Held {
             info: OutboundInfo {
                 name: Arc::from("DIRECT"),

@@ -233,6 +233,11 @@
 - `config.validate` reports nodes that load but cannot be built, such as REALITY without a fingerprint.
 - With MITM on, a connection whose server is out of reach for a moment is tried again instead of being passed on
   undecrypted.
+- With MITM on, an HTTPS connection whose client begins its handshake late, as after the device wakes, is decrypted
+  however long it takes. A server that speaks first on port 443 is no longer held back for up to 5 seconds.
+- A connection that MITM has routed by its server name is closed when the rules reject that name, on every TLS port
+  `hostname` covers. It used to be let through by the rule for the address or alias it was made to, as one that MITM
+  leaves alone before that still is.
 - The log no longer carries the values in the query of a URL, nor the debug lines of the libraries Concord uses.
 - Applying a config takes less memory at its highest, and rule providers whose files did not change are not parsed
   again.

@@ -5,7 +5,7 @@ use std::time::Duration;
 use concord_common::intercept::{DialFailure, UpstreamRequest};
 use concord_common::mesh::Refused;
 use concord_common::sync::lock;
-use concord_common::{ConnStep, CoreError, no_retry};
+use concord_common::{ConnStep, no_retry};
 use tokio::time::{Instant, sleep, timeout_at};
 
 use super::{Hop, Ready, Session};
@@ -27,10 +27,7 @@ pub(crate) enum Unopened {
 
 impl From<DialFailure> for Unopened {
     fn from(failure: DialFailure) -> Self {
-        match CoreError::of(&failure.error) {
-            Some(CoreError::Rejected(_)) => Unopened::Rejected,
-            _ => Unopened::Unreached(failure),
-        }
+        Unopened::Unreached(failure)
     }
 }
 
@@ -84,8 +81,12 @@ impl Session {
         let route = self.core.shared.dialer.route(&request).await?;
         self.per_request
             .store(route.http_pending, Ordering::Relaxed);
-        if route.reject_kind().is_some() && route.http_pending {
-            return Ok(());
+        if route.reject_kind().is_some() {
+            return if route.http_pending {
+                Ok(())
+            } else {
+                Err(Unopened::Rejected)
+            };
         }
         let hop = Hop::of(&route);
         let upstream = route.dial(request).await?;

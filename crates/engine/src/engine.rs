@@ -49,6 +49,8 @@ mod fetch_tests;
 #[cfg(test)]
 mod idle_tests;
 mod install;
+#[cfg(test)]
+mod late_hello_tests;
 mod life;
 mod lifecycle;
 #[cfg(test)]

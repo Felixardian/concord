@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::error::Error as _;
 use std::future::Future;
 use std::io;
 use std::pin::Pin;
@@ -551,7 +552,9 @@ async fn drive<C>(
 
 fn log_end(result: Result<(), hyper::Error>) {
     if let Err(err) = result {
-        tracing::debug!("[MITM] client connection ended: {err}");
+        let cause = err.source().map(|cause| format!(": {cause}"));
+        let cause = cause.unwrap_or_default();
+        tracing::debug!("[MITM] client connection ended: {err}{cause}");
     }
 }
 

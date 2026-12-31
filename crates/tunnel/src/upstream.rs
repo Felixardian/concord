@@ -1,14 +1,15 @@
+use std::io;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Weak};
 
 use async_trait::async_trait;
-use concord_common::{ConnRecord, ConnStep, OutboundKind, io_error};
+use concord_common::{ConnEnd, ConnRecord, ConnStep, io_error};
 use tokio_util::sync::CancellationToken;
 
 use crate::flow::FlowState;
 use crate::intercept::{
-    ConnMark, ConnTag, DialFailure, HeldConn, InterceptFlow, Reject, Route, RouteDecision,
-    RoutePlan, RuleLabel, Upstream, UpstreamDialer, UpstreamRequest,
+    ConnMark, ConnTag, DialFailure, HeldConn, InterceptFlow, Route, RouteDecision, RoutePlan,
+    RuleLabel, Upstream, UpstreamDialer, UpstreamRequest,
 };
 use crate::metered::Metered;
 use crate::route::Decision;
@@ -161,6 +162,23 @@ impl RoutePlan for Plan {
     }
 }
 
+/// Ends as a relay does whose client has spoken: either reject fails the first write to it.
+async fn refuse(
+    inner: &Arc<Inner>,
+    runtime: &Arc<Runtime>,
+    flow: &mut FlowState,
+    decision: Decision,
+    closing: &CancellationToken,
+) {
+    let Ok((remote, decision, _)) = dial_decided(inner, runtime, flow, decision).await else {
+        return;
+    };
+    tracing::info!("{}", decision.match_text(flow, &runtime.live()));
+    let record = record_of(flow, &decision, &remote);
+    record.set_end(ConnEnd::of_error(&io::ErrorKind::UnexpectedEof.into()));
+    drop(inner.table.register_under(record, closing));
+}
+
 #[async_trait]
 impl UpstreamDialer for TunnelUpstream {
     async fn route(&self, request: &UpstreamRequest) -> Result<Route, DialFailure> {
@@ -178,10 +196,14 @@ impl UpstreamDialer for TunnelUpstream {
         let chain = Arc::from(decision.chain.clone());
         let rule = label_of(&decision);
         let http_pending = decision.http_pending;
-        let decision = match decision.leaf.info().kind {
-            OutboundKind::Reject => RouteDecision::Reject(Reject::Reply),
-            OutboundKind::RejectDrop => RouteDecision::Reject(Reject::Drop),
-            _ => RouteDecision::Dial(Box::new(Plan {
+        let decision = match decision.reject() {
+            Some(reject) => {
+                if request.hold && !http_pending {
+                    refuse(&inner, &runtime, &mut flow, decision, &closing).await;
+                }
+                RouteDecision::Reject(reject)
+            }
+            None => RouteDecision::Dial(Box::new(Plan {
                 inner: self.inner.clone(),
                 flow,
                 decision,

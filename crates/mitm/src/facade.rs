@@ -162,6 +162,12 @@ impl ConnInterceptor for Router {
         }
     }
 
+    fn server_spoke_first(&self, flow: &InterceptFlow) {
+        if let Some(engine) = &*self.current.load() {
+            engine.server_spoke_first(flow);
+        }
+    }
+
     fn drop_quic(&self, flow: &InterceptFlow) -> bool {
         self.current
             .load()

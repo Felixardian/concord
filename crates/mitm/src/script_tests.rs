@@ -350,7 +350,7 @@ async fn pressure_sheds_scripts_then_bodies_then_the_relay() {
         .unwrap()
     {
         Offer::Declined { .. } => {}
-        Offer::Taken | Offer::Serve(_) => panic!("a relay level takes no new connection"),
+        _ => panic!("a relay level takes no new connection"),
     }
 }
 

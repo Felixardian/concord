@@ -4,7 +4,7 @@ use std::time::Duration;
 
 use concord_common::intercept::{FlowName, InterceptFlow, Offer};
 use concord_common::sync::lock;
-use concord_common::{Address, InboundKind};
+use concord_common::{Address, BoxStream, InboundKind};
 use concord_test_support::eventually;
 use serde_json::json;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -35,12 +35,18 @@ async fn held(rig: &Rig, flow: InterceptFlow) -> Duration {
     tokio::time::pause();
     let started = Instant::now();
     let (mut near, offer) = offer_on(rig.mitm.interceptor(), flow);
-    let Offer::Declined { mut stream, head } = offer.await.unwrap() else {
-        panic!("taken")
+    let (mut stream, silent) = match offer.await.unwrap() {
+        Offer::Silent { stream } => (stream, true),
+        Offer::Declined { stream, head } if head.is_empty() => (stream, false),
+        _ => panic!("taken or read"),
     };
     let held = started.elapsed();
     tokio::time::resume();
-    assert!(head.is_empty());
+    assert_eq!(
+        silent,
+        !held.is_zero(),
+        "only a wait can find a client silent"
+    );
     stream.write_all(b"220 ready\r\n").await.unwrap();
     let mut greeting = [0u8; 11];
     near.read_exact(&mut greeting).await.unwrap();
@@ -136,14 +142,75 @@ async fn a_name_left_out_is_not_decrypted_whichever_of_the_two_it_is() {
 }
 
 #[tokio::test]
-async fn a_silent_client_is_relayed_after_300_ms_and_its_server_may_speak_first() {
+async fn a_silent_client_is_handed_back_after_300_ms_and_its_server_may_speak_first() {
     let (_server, rig) = rig(decrypting(json!({}))).await;
-    let held = held(&rig, flow("alias.test", 443)).await;
     let cap = Duration::from_millis(300);
-    assert!(
-        held >= cap && held <= cap + Duration::from_millis(5),
-        "{held:?}"
-    );
+    for name in ["alias.test", "example.test"] {
+        let held = held(&rig, flow(name, 443)).await;
+        assert!(
+            held >= cap && held <= cap + Duration::from_millis(5),
+            "{name}: {held:?}"
+        );
+    }
+}
+
+/// The client's end and the engine's of a connection to `dialed` that was found silent.
+async fn found_silent(rig: &Rig, dialed: &str) -> (tokio::io::DuplexStream, BoxStream) {
+    let (near, offer) = offer_on(rig.mitm.interceptor(), flow(dialed, 443));
+    match offer.await.unwrap() {
+        Offer::Silent { stream } => (near, stream),
+        _ => panic!("{dialed} was not found silent"),
+    }
+}
+
+#[tokio::test]
+async fn a_silent_client_offered_again_with_its_first_bytes_is_judged_by_its_hello() {
+    let (_server, rig) = rig(decrypting(json!({}))).await;
+    let interceptor = rig.mitm.interceptor();
+    for (dialed, split) in [
+        ("example.test", false),
+        ("example.test", true),
+        ("alias.test", false),
+        ("alias.test", true),
+    ] {
+        let before = rig.dialer.dialed().len();
+        let (mut near, stream) = found_silent(&rig, dialed).await;
+        let wire = hello("example.test", &["http/1.1"]);
+        let (first, rest) = wire.split_at(if split { 20 } else { wire.len() });
+        near.write_all(rest).await.unwrap();
+        let _offer = tokio::spawn({
+            let (interceptor, first) = (interceptor.clone(), first.to_vec());
+            async move { interceptor.offer(&flow(dialed, 443), stream, first).await }
+        });
+        let mut answer = [0u8; 1];
+        tokio::time::timeout(Duration::from_secs(10), near.read_exact(&mut answer))
+            .await
+            .expect("no handshake answered")
+            .unwrap();
+        assert_eq!(answer, [0x16], "{dialed}, split: {split}");
+        assert_eq!(rig.dialer.dialed().len(), before + 1);
+    }
+
+    let (_near, stream) = found_silent(&rig, "alias.test").await;
+    let wire = hello("other.test", &["http/1.1"]);
+    let alias = flow("alias.test", 443);
+    let Offer::Declined { head, .. } = interceptor.offer(&alias, stream, wire.clone()).await else {
+        panic!("an unlisted name was taken");
+    };
+    assert_eq!(head, wire);
+}
+
+#[tokio::test]
+async fn a_server_that_speaks_first_is_logged_once_for_its_host() {
+    let said = Diagnostics::installed();
+    let (_server, rig) = rig(decrypting(json!({}))).await;
+    for _ in 0..2 {
+        rig.mitm
+            .interceptor()
+            .server_spoke_first(&flow("greets.test", 443));
+    }
+    let line = "greets.test is not decrypted: its server spoke before its client";
+    assert_eq!(said.text().matches(line).count(), 1);
 }
 
 #[tokio::test]
