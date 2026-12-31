@@ -4,13 +4,10 @@ use std::fmt;
 mod composition;
 mod subnet;
 
+pub use composition::{SubRuleError, resolve_sub_target, sub_rule_section, verify_sub_rules};
+pub use subnet::SubnetCond;
 use subnet::{cellular_radio, subnet_payload};
 
-pub use composition::{SubRuleError, resolve_sub_target, sub_rule_section, verify_sub_rules};
-
-use std::net::IpAddr;
-
-use concord_common::NetworkType;
 use concord_common::domain::lowercase;
 use concord_common::{InboundKind, RuleKind};
 
@@ -28,21 +25,6 @@ pub enum NetworkKind {
 pub struct UidRange {
     pub start: u32,
     pub end: u32,
-}
-
-/// Surge's `SUBNET` condition: what the current default network is.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum SubnetCond {
-    Type(NetworkType),
-    /// A `*`/`?` pattern over the SSID, case-sensitive.
-    Ssid(String),
-    /// A `*`/`?` pattern over the BSSID, stored lowercase.
-    Bssid(String),
-    Router(IpAddr),
-    MccMnc(String),
-    /// No prefix: an SSID, a BSSID or a router address, whichever it equals.
-    /// With `*`/`?` in it, a pattern over the SSID.
-    Bare(String),
 }
 
 /// A list of ranges with the text it was written as, which is what a rule's payload

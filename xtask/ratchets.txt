@@ -5,7 +5,7 @@ file-lines crates/netstack/src/wire.rs 807
 file-lines tools/bench/src/load.rs 811 raised from 808: the `tcp-duplex` workload is listed, named and dispatched here, with its own module for the rest; back down when the UDP workloads leave load.rs
 fn-lines crates/config/src/profile.rs::load_raw 138
 fn-lines crates/dns/src/build.rs::Resolver::assemble 126
-fn-lines crates/rules/src/compile.rs::node_for_cond 156 raised from 148: SUBNET/CELLULAR-RADIO compilation; back down when metadata predicates leave node_for_cond
+fn-lines crates/rules/src/compile.rs::node_for_cond 123
 fn-lines crates/rules/src/eval.rs::Ev::eval 131
 fn-lines tools/bench/src/cases.rs::build 229 raised from 228: each case names its one server instead of filling the fields the other servers leave empty; back down when the cases Concord's own server takes are built in a function of their own
 fn-lines tools/bench/src/main.rs::run 270

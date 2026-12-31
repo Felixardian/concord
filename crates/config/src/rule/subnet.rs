@@ -5,9 +5,23 @@ use std::net::IpAddr;
 
 use concord_common::{NetworkIdentity, NetworkType};
 
-use super::SubnetCond;
 use crate::domain::wildcard_match;
 use crate::error::{ConfigError, Result};
+
+/// Surge's `SUBNET` condition: what the current default network is.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SubnetCond {
+    Type(NetworkType),
+    /// A `*`/`?` pattern over the SSID, case-sensitive.
+    Ssid(String),
+    /// A `*`/`?` pattern over the BSSID, stored lowercase.
+    Bssid(String),
+    Router(IpAddr),
+    MccMnc(String),
+    /// No prefix: an SSID, a BSSID or a router address, whichever it equals.
+    /// With `*`/`?` in it, a pattern over the SSID.
+    Bare(String),
+}
 
 pub(super) fn subnet_payload(payload: &str) -> Result<SubnetCond> {
     let payload = payload.trim();
