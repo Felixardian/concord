@@ -228,7 +228,7 @@ pub(crate) fn build(
         opts.network_name.as_str()
     };
     let egress = Egress::new(&def.name, &def.common);
-    let info = egress.info(def.kind.outbound_kind(), server, 0, def.common.udp);
+    let info = egress.info(def, server, 0);
     Ok(Arc::new(EasyTier {
         info: OutboundInfo {
             addr: Arc::from(server),

@@ -22,7 +22,7 @@ impl Rig {
         let (seen, asked) = (bridges.clone(), logouts.clone());
         let starter: NodeStarter = Arc::new(move |start, _, tasks| {
             let (seen, asked) = (seen.clone(), asked.clone());
-            let launch = Launch::spawn_with(start, &tasks, |_bridge| {
+            let launch = Bridge::spawn_with(start, &tasks, |_bridge| {
                 let state = Arc::new(TestState::default());
                 *lock(&state.on_ask) = Some(Box::new(move |ask| {
                     if let Ask::Logout(reply) = ask {
@@ -31,7 +31,7 @@ impl Rig {
                 }));
                 TestNode::new(state).ready()
             })?;
-            lock(&seen).push(launch.bridge.clone());
+            lock(&seen).push(launch.clone());
             Some(launch)
         });
         Rig {

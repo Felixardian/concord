@@ -6,7 +6,7 @@ use concord_proto::ApiError;
 use concord_proto::types::*;
 use futures_util::StreamExt;
 
-use super::{Control, core_error};
+use super::Control;
 use crate::convert;
 use crate::stream::Subscription;
 use crate::watch as streams;
@@ -148,7 +148,7 @@ impl Control {
             .dns_query(&name, &qtype)
             .await
             .map(convert::dns_query)
-            .map_err(core_error)
+            .map_err(convert::query_error)
     }
 
     pub(super) async fn dns_watch(

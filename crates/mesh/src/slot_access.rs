@@ -19,7 +19,7 @@ pub(crate) enum TunnelGenErr {
 pub(crate) struct SlotDeferred {
     slot: TailnetSlot,
     stop_launch: Option<CancellationToken>,
-    dropped_launch: Option<Arc<Launch>>,
+    dropped_launch: Option<Arc<Bridge>>,
     persist: Option<SuffixWrite>,
     notify: bool,
 }
@@ -201,20 +201,15 @@ impl TailnetSlot {
         self.transition(|state| state.close(to)).1
     }
 
-    pub(crate) fn swap_env(&self, env: &DialEnv, opts: &SockOpts) {
+    pub(crate) fn swap_env(&self, env: &DialEnv) {
         if let SlotPhase::Active { gen_env, .. } = &self.lock_state().phase {
-            gen_env.swap(env, opts);
+            gen_env.swap(env);
         }
     }
 
     /// Whether the node runs, which leaves it as it is on the given environment and takes `lease`.
-    pub(crate) fn keep_running(
-        &self,
-        lease: Option<&AtomicBool>,
-        env: &DialEnv,
-        opts: &SockOpts,
-    ) -> bool {
-        self.lock_state().keep_running(lease, env, opts)
+    pub(crate) fn keep_running(&self, lease: Option<&AtomicBool>, env: &DialEnv) -> bool {
+        self.lock_state().keep_running(lease, env)
     }
 
     pub(crate) fn complete_attempt_exit(&self, attempt: &Attempt, reason: ExitReason) {
@@ -268,7 +263,7 @@ impl TailnetSlot {
             .unwrap_or_else(|| io::Error::new(io::ErrorKind::NotConnected, fallback))
     }
 
-    fn active_launch(&self) -> io::Result<(u64, Arc<Launch>)> {
+    fn active_launch(&self) -> io::Result<(u64, Arc<Bridge>)> {
         let state = self.lock_state();
         if let SlotPhase::Active {
             launch: Some(launch),
@@ -287,7 +282,7 @@ impl TailnetSlot {
         self.active_launch().is_ok_and(|(cur, _)| cur == generation)
     }
 
-    pub(crate) fn controllable(&self) -> io::Result<(u64, Arc<Launch>)> {
+    pub(crate) fn controllable(&self) -> io::Result<(u64, Arc<Bridge>)> {
         let (generation, launch) = self.active_launch()?;
         let view = self.view();
         if view.generation != generation || !view.is_controllable() {
@@ -299,7 +294,7 @@ impl TailnetSlot {
         Ok((generation, launch))
     }
 
-    pub(crate) fn awaiting_login(&self) -> io::Result<Arc<Launch>> {
+    pub(crate) fn awaiting_login(&self) -> io::Result<Arc<Bridge>> {
         let (generation, launch) = self.active_launch()?;
         let view = self.view();
         if view.generation != generation || !view.needs_login {

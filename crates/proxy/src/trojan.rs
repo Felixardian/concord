@@ -319,12 +319,7 @@ pub(crate) fn build(
         ctx,
     )?;
     Ok(Arc::new(Trojan {
-        info: link.egress.info(
-            def.kind.outbound_kind(),
-            &opts.server,
-            opts.port,
-            def.common.udp,
-        ),
+        info: link.egress.info(def, &opts.server, opts.port),
         link,
         key: password_key(&opts.password),
         ss: ss_layer(opts)?,

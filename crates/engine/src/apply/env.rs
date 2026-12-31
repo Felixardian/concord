@@ -95,13 +95,12 @@ pub(super) fn tailscale_spec(
         .map_err(|err| {
             ApplyError::Config(ConfigError::new(format!("mesh.tailscale.state-dir: {err}")))
         })?;
-    let opts = mesh_sock_opts(&profile.general, ts);
     let dial = DialEnv {
         sockets: env.sockets.clone(),
         resolver: dns.outside_mesh(),
         nodes,
         events: env.events.clone(),
-        sock_opts: opts.clone(),
+        sock_opts: mesh_sock_opts(&profile.general, ts),
         tcp_concurrent: profile.general.tcp_concurrent,
         ipv6: profile.general.ipv6,
         mesh: None,
@@ -111,7 +110,7 @@ pub(super) fn tailscale_spec(
         trust: trust.clone(),
         sockets: env.sockets.clone(),
     };
-    Ok(Some(staged.token.into_spec(dial, opts, host)))
+    Ok(Some(staged.token.into_spec(dial, host)))
 }
 
 pub(super) fn dial_env(

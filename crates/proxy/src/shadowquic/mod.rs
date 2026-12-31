@@ -303,9 +303,7 @@ pub(crate) fn build(
         tasks: ctx.tasks.clone(),
     };
     Ok(Arc::new(ShadowQuic {
-        info: link
-            .egress
-            .info(def.kind.outbound_kind(), &opts.server, opts.port, true),
+        info: link.egress.info(def, &opts.server, opts.port),
         link,
         settings: Settings {
             over_stream: opts.udp_over_stream,

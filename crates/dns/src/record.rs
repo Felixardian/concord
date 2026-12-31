@@ -44,6 +44,7 @@ impl Trace {
         if domain.ends_with('.') {
             domain.pop();
         }
+        let timed_out = matches!(outcome, Err(err) if err.kind() == std::io::ErrorKind::TimedOut);
         let (answers, rcode, error) = match outcome {
             Ok(message) => (
                 message.answers.iter().map(msg::answer_text).collect(),
@@ -62,6 +63,7 @@ impl Trace {
             answers,
             rcode,
             error,
+            timed_out,
             delay_ms: i64::try_from(self.start.elapsed().as_millis()).unwrap_or(i64::MAX),
             time: self.started_at,
         }));

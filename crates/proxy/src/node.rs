@@ -6,7 +6,7 @@ use concord_common::addr::join_host_port;
 use concord_common::dial::{POOL_DIALS, refuse_loop};
 use concord_common::{
     Address, BoxStream, ConnStep, DialCx, DialEnv, Initiator, IpVersion, OutboundInfo,
-    OutboundKind, PacketSession, SockOpts, Tasks,
+    PacketSession, SockOpts, Tasks,
 };
 use concord_config::proxy::{CommonOpts, ProxyDef};
 use concord_net::{dial_each, dial_stream};
@@ -46,18 +46,12 @@ impl Egress {
         &self.name
     }
 
-    pub(crate) fn info(
-        &self,
-        kind: OutboundKind,
-        server: &str,
-        port: u16,
-        udp: bool,
-    ) -> OutboundInfo {
+    pub(crate) fn info(&self, def: &ProxyDef, server: &str, port: u16) -> OutboundInfo {
         OutboundInfo {
             name: self.name.clone(),
-            kind,
+            kind: def.kind.outbound_kind(),
             addr: Arc::from(join_host_port(server.trim_matches(['[', ']']), port)),
-            udp,
+            udp: def.carries_udp_unmuxed(),
             provider: None,
             ip_version: self.version,
         }

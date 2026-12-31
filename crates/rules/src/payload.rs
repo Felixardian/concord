@@ -4,8 +4,6 @@ use std::borrow::Cow;
 
 use concord_config::rule::{Cond, NetworkKind, RuleDef, UidRange};
 
-use crate::kind::RuleKind;
-
 /// The payload field of a rule line, split the way mihomo splits it. Only a
 /// `SUB-RULE` line reaches it with a payload that holds commas.
 fn raw_payload(text: &str) -> Cow<'_, str> {
@@ -42,11 +40,7 @@ fn uids(list: &[UidRange]) -> String {
 }
 
 fn part(cond: &Cond) -> String {
-    format!(
-        "({},{})",
-        RuleKind::of(cond, false).name(),
-        cond_payload(cond)
-    )
+    format!("({},{})", cond.kind(false).name(), cond_payload(cond))
 }
 
 /// The canonical payload of a condition: the top-level domain tables, the lone match
@@ -126,6 +120,7 @@ pub(crate) fn rule_payload(def: &RuleDef) -> Cow<'_, str> {
 
 #[cfg(test)]
 mod tests {
+    use concord_common::RuleKind;
     use concord_config::rule::parse_rule;
 
     use super::*;
@@ -200,6 +195,36 @@ mod tests {
             "((Domain,a.com) || (AND,((DomainKeyword,b) && (NOT,(!(GeoIP,cn))))))"
         );
         assert_eq!(payload("NOT,((DOMAIN,x.com)),REJECT"), "(!(Domain,x.com))");
+    }
+
+    #[test]
+    fn a_logic_payload_goes_back_to_what_the_config_wrote() {
+        for (kind, written) in [
+            ("AND", "((DOMAIN,baidu.com),(NETWORK,udp))"),
+            (
+                "OR",
+                "((SRC-IP-CIDR,10.0.0.0/8),(AND,((DOMAIN-KEYWORD,b),(NOT,((GEOIP,cn))))))",
+            ),
+            ("NOT", "((RULE-SET,ads))"),
+            ("AND", "((DOMAIN-REGEX,^(a|b){1,2}(Foo,x)$),(DST-PORT,443))"),
+            ("NOT", "((OR,((PROCESS-NAME-REGEX,^(.*),(b)$),(UID,1-2))))"),
+        ] {
+            let def = parse_rule(&format!("{kind},{written},DIRECT")).unwrap();
+            let shown = rule_payload(&def).into_owned();
+            assert_ne!(shown, written);
+            assert_eq!(def.cond.kind(false).config_payload(shown), written);
+        }
+        let v6 = parse_rule("AND,((IP-CIDR6,fd00::/8),(UID,1)),DIRECT").unwrap();
+        assert_eq!(
+            v6.cond.kind(false).config_payload(payload(&v6.text)),
+            "((IP-CIDR,fd00::/8),(UID,1))"
+        );
+        let regex = "^(Domain,b)$";
+        assert_eq!(
+            RuleKind::DomainRegex.config_payload(regex.into()),
+            regex,
+            "only a logic rule's payload names kinds"
+        );
     }
 
     #[test]

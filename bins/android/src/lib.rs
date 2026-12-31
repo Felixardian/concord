@@ -9,8 +9,8 @@
 )]
 
 mod abi;
-pub mod core;
+mod core;
 mod logcat;
-pub mod platform;
+mod platform;
 
 pub use abi::{ConcordPlatformHost, concord_set_platform_host, concord_start};

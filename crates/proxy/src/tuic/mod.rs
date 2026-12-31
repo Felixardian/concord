@@ -267,10 +267,7 @@ pub(crate) fn build(
         },
     });
     Ok(Arc::new(Tuic {
-        info: shared
-            .link
-            .egress
-            .info(def.kind.outbound_kind(), &opts.server, opts.port, true),
+        info: shared.link.egress.info(def, &opts.server, opts.port),
         shared,
         tcp: Pool::new(false, i64::from(client_max_open)),
         udp: Pool::new(true, i64::from(client_max_open)),

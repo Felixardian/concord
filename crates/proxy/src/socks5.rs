@@ -226,12 +226,7 @@ pub(crate) fn build(
     let link = simple_link(def, &opts.server, opts.port, &tls, ctx)?;
     let auth = (!opts.username.is_empty()).then(|| (opts.username.clone(), opts.password.clone()));
     Ok(Arc::new(Socks5 {
-        info: link.egress.info(
-            def.kind.outbound_kind(),
-            &opts.server,
-            opts.port,
-            def.common.udp,
-        ),
+        info: link.egress.info(def, &opts.server, opts.port),
         link,
         auth,
     }))
@@ -442,9 +437,7 @@ mod tests {
         let tasks = crate::testing::test_tasks();
         let link = Link::plain(&def, "2001::fa0:a00:5", 9, &tasks);
         let node = Socks5 {
-            info: link
-                .egress
-                .info(def.kind.outbound_kind(), "2001::fa0:a00:5", 9, true),
+            info: link.egress.info(&def, "2001::fa0:a00:5", 9),
             link,
             auth: None,
         };

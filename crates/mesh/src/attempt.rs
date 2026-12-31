@@ -172,7 +172,7 @@ struct AttemptExitState {
 }
 
 /// Sole teardown owner for one start attempt: constructed BEFORE `node_tasks.spawn(run_start(..))`
-/// and transferred synchronously into `supervise` inside `Launch::spawn_supervise`. Closes the
+/// and transferred synchronously into `supervise` inside `Bridge::spawn_with`. Closes the
 /// slot if the attempt is still the one in it, then drops the node.
 pub(crate) struct AttemptExit(Option<AttemptExitState>);
 

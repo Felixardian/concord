@@ -69,7 +69,7 @@ impl NodeEnv {
 
     /// The interface, the mark and protection are all the node's sockets take from the options.
     fn opts(&self) -> SockOpts {
-        let mut opts = SockOpts::clone(&self.gen_env.opts.load());
+        let mut opts = self.gen_env.env.load().sock_opts.clone();
         opts.tfo = false;
         opts.mptcp = false;
         opts
@@ -243,6 +243,7 @@ mod tests {
 
     #[derive(Default)]
     struct Device {
+        opts: Mutex<Vec<SockOpts>>,
         lookups: AtomicUsize,
         families: Mutex<Vec<IpVersion>>,
         connects: Mutex<Vec<SocketAddr>>,
@@ -281,8 +282,9 @@ mod tests {
             Err(io::ErrorKind::Unsupported.into())
         }
 
-        async fn connect_endpoint(&self, to: SocketAddr, _: &SockOpts) -> io::Result<BoxStream> {
+        async fn connect_endpoint(&self, to: SocketAddr, opts: &SockOpts) -> io::Result<BoxStream> {
             lock(&self.connects).push(to);
+            lock(&self.opts).push(opts.clone());
             let at = |last| to.ip() == IpAddr::from([192, 0, 2, last]);
             if at(1) {
                 return Err(io::ErrorKind::ConnectionRefused.into());
@@ -337,7 +339,7 @@ mod tests {
         };
         NodeEnv::new(
             proxy.map(Arc::from),
-            GenerationEnv::new(dial, SockOpts::default()),
+            GenerationEnv::new(dial),
             TrustStore::new(&[], Vec::new()),
             test_host().sockets,
         )
@@ -427,6 +429,23 @@ mod tests {
                 "[2001:db8::1]:443".parse().unwrap()
             ]
         );
+    }
+
+    #[tokio::test]
+    async fn the_dial_after_a_change_takes_the_new_interface_and_mark() {
+        let (device, hop) = (Arc::default(), Arc::default());
+        let env = env(None, &device, &hop);
+        assert!(env.dial("192.0.2.2", 443, IpVersion::Dual).await.is_ok());
+        let mut changed = DialEnv::clone(&env.gen_env.env.load());
+        changed.sock_opts.interface = Some("wan1".into());
+        changed.sock_opts.routing_mark = Some(42);
+        env.gen_env.swap(&changed);
+        assert!(env.dial("192.0.2.2", 443, IpVersion::Dual).await.is_ok());
+        let opts = lock(&device.opts);
+        let used = opts
+            .iter()
+            .map(|opts| (opts.interface.as_deref(), opts.routing_mark));
+        assert!(used.eq([(None, None), (Some("wan1"), Some(42))]));
     }
 
     #[tokio::test]

@@ -1,6 +1,5 @@
 use std::collections::HashMap;
 use std::net::SocketAddr;
-use std::path::Path;
 
 use concord_common::addr::unmap_socket;
 use concord_common::{FlowKey, Network, ProcessInfo};
@@ -79,16 +78,7 @@ fn image_path(pid: u32) -> Option<String> {
 }
 
 fn process(pid: u32) -> Option<ProcessInfo> {
-    let path = image_path(pid)?;
-    let name = Path::new(&path)
-        .file_name()
-        .map(|name| name.to_string_lossy().into_owned())
-        .unwrap_or_else(|| path.clone());
-    Some(ProcessInfo {
-        uid: None,
-        name,
-        path,
-    })
+    Some(super::process_at(None, image_path(pid)?))
 }
 
 fn owners_in_table(
@@ -138,6 +128,7 @@ impl Owners {
 #[cfg(test)]
 mod tests {
     use std::net::UdpSocket;
+    use std::path::Path;
 
     use super::*;
 

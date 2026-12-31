@@ -5,7 +5,7 @@ use socket2::Socket;
 use tokio::net::TcpStream;
 
 /// Windows keeps SO_REUSEADDR off because there it lets another process take the port.
-pub fn prepare_listener(socket: &Socket, dual_stack: bool) -> io::Result<()> {
+pub(crate) fn prepare_listener(socket: &Socket, dual_stack: bool) -> io::Result<()> {
     if dual_stack {
         socket.set_only_v6(false)?;
     }

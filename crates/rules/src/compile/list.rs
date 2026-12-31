@@ -7,7 +7,6 @@ use concord_config::rule::{Cond, RuleDef};
 
 use super::{Cx, Loc, node_for_cond, node_for_def, regex, rule_target, url_regex};
 use crate::eval::Node;
-use crate::kind::RuleKind;
 use crate::payload::rule_payload;
 use crate::prog::{Op, Prog, host_match};
 use crate::program::CompileError;
@@ -288,11 +287,9 @@ impl<D: Borrow<RuleDef>> ListCompiler<D> {
             let http = cx.http;
             node = Some(node_for_def(cx, rule, &loc).inspect_err(|_| cx.http = http)?);
         }
-        self.list.table.push(
-            RuleKind::of(&rule.cond, rule.src),
-            target,
-            &rule_payload(rule),
-        );
+        self.list
+            .table
+            .push(rule.cond.kind(rule.src), target, &rule_payload(rule));
         if let Some(run) = self.open.take_if(|run| run.class != class) {
             self.list.close(cx, run, self.merge_min, section)?;
         }

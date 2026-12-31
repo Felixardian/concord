@@ -214,9 +214,9 @@ pub fn is_root() -> bool {
     false
 }
 
-const INTERRUPTED: &str = "interrupted; partial results kept";
+const INTERRUPTED: &str = "interrupted";
 #[cfg(unix)]
-const TERMINATED: &str = "terminated; partial results kept";
+const TERMINATED: &str = "terminated";
 
 #[cfg(unix)]
 static SIGTERM_SEEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -249,27 +249,25 @@ pub fn arm_sigterm() {}
 /// Waits for Ctrl-C (SIGINT) or, on Unix, SIGTERM so `run` exits gracefully, saves partial
 /// results and runs its post-loop drop teardown.
 #[cfg(unix)]
-pub async fn shutdown_signal() -> &'static str {
+pub async fn shutdown_signal() -> String {
     let terminate = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate());
+    let mut terminate = match terminate {
+        Ok(terminate) => terminate,
+        Err(err) => return format!("cannot listen for SIGTERM: {err}"),
+    };
     if SIGTERM_SEEN.load(std::sync::atomic::Ordering::Acquire) {
-        return TERMINATED;
+        return TERMINATED.into();
     }
-    match terminate {
-        Ok(mut terminate) => tokio::select! {
-            _ = tokio::signal::ctrl_c() => INTERRUPTED,
-            _ = terminate.recv() => TERMINATED,
-        },
-        Err(_) => {
-            let _ = tokio::signal::ctrl_c().await;
-            INTERRUPTED
-        }
+    tokio::select! {
+        _ = tokio::signal::ctrl_c() => INTERRUPTED.into(),
+        _ = terminate.recv() => TERMINATED.into(),
     }
 }
 
 #[cfg(not(unix))]
-pub async fn shutdown_signal() -> &'static str {
+pub async fn shutdown_signal() -> String {
     let _ = tokio::signal::ctrl_c().await;
-    INTERRUPTED
+    INTERRUPTED.into()
 }
 
 #[cfg(windows)]

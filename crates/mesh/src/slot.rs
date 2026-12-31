@@ -7,13 +7,13 @@ use arc_swap::ArcSwap;
 use concord_common::mesh::MeshState;
 #[cfg(test)]
 use concord_common::sync::lock;
-use concord_common::{DialEnv, SockOpts, Tasks};
+use concord_common::{DialEnv, Tasks};
 use concord_platform::Platform;
 use concord_tailscale::Digest;
 use tokio::sync::{Notify, Semaphore, watch};
 use tokio_util::sync::CancellationToken;
 
-use crate::launch::{Attempt, Launch};
+use crate::launch::Attempt;
 use crate::probe::Probes;
 use crate::remembered::SuffixWrite;
 pub use crate::slot_view::StagedGuard;
@@ -26,7 +26,7 @@ use crate::slot_view::{
     SlotEffect, SlotPhase, StepOutcome, TunnelState, advance_target_ver, bump_watch,
 };
 use crate::tailnet::Tailnet;
-use crate::tunnel::Tunnel;
+use crate::tunnel::{Bridge, Tunnel};
 
 /// Per-profile tailnet generation: sole lifecycle authority binding node phase, tunnel readiness,
 /// shutdown receipts, DNS claims, DNS exchange, and the built-in `TAILSCALE` outbound.
@@ -216,11 +216,11 @@ impl SlotState {
         SlotPhase::Failed { authority, reason }
     }
 
-    fn keep_running(&mut self, lease: Option<&AtomicBool>, env: &DialEnv, opts: &SockOpts) -> bool {
+    fn keep_running(&mut self, lease: Option<&AtomicBool>, env: &DialEnv) -> bool {
         let SlotPhase::Active { gen_env, .. } = &self.phase else {
             return false;
         };
-        gen_env.swap(env, opts);
+        gen_env.swap(env);
         if let Some(lease) = lease {
             self.consume_lease(lease);
         }
@@ -301,7 +301,7 @@ impl SlotState {
         )
     }
 
-    fn apply_register_launch(&mut self, generation: u64, launch: Arc<Launch>) -> StepOutcome {
+    fn apply_register_launch(&mut self, generation: u64, launch: Arc<Bridge>) -> StepOutcome {
         match self.take_phase() {
             SlotPhase::Active {
                 authority,

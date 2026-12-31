@@ -223,15 +223,10 @@ impl Sockets {
             }
             found => found?,
         };
-        let name = path
-            .file_name()
-            .map(|name| name.to_string_lossy().into_owned())
-            .unwrap_or_default();
-        Some(ProcessInfo {
-            uid: Some(uid),
-            name,
-            path: path.to_string_lossy().into_owned(),
-        })
+        Some(super::process_at(
+            Some(uid),
+            path.to_string_lossy().into_owned(),
+        ))
     }
 }
 

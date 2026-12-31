@@ -250,12 +250,7 @@ pub(crate) fn build(
         ctx.clock.clone(),
     );
     Ok(Arc::new(Vmess {
-        info: link.egress.info(
-            def.kind.outbound_kind(),
-            &opts.server,
-            opts.port,
-            def.common.udp,
-        ),
+        info: link.egress.info(def, &opts.server, opts.port),
         link,
         cfg: Arc::new(cfg),
         mode: PacketEncoding::of_vmess(opts.packet_addr, opts.xudp, &opts.packet_encoding),

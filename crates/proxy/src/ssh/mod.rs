@@ -563,9 +563,7 @@ pub(crate) fn build(
     };
     let link = Link::plain(def, &opts.server, opts.port, &ctx.tasks);
     Ok(Arc::new(Ssh {
-        info: link
-            .egress
-            .info(def.kind.outbound_kind(), &opts.server, opts.port, false),
+        info: link.egress.info(def, &opts.server, opts.port),
         link,
         username: opts.username.clone(),
         password: opts.password.clone(),

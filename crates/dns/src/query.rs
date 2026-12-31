@@ -20,6 +20,7 @@ pub struct QuestionView {
 pub struct RecordView {
     pub name: String,
     pub rtype: u16,
+    pub type_name: String,
     pub ttl: u32,
     pub data: String,
 }
@@ -27,6 +28,7 @@ pub struct RecordView {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct QueryView {
     pub rcode: u16,
+    pub rcode_name: String,
     pub questions: Vec<QuestionView>,
     pub truncated: bool,
     pub recursion_desired: bool,
@@ -66,7 +68,8 @@ fn records(records: &[Record]) -> Vec<RecordView> {
         .iter()
         .map(|record| RecordView {
             name: record.name.to_string(),
-            rtype: u16::from(record.record_type()),
+            rtype: msg::qtype_code(record.record_type()),
+            type_name: msg::qtype_name(record.record_type()),
             ttl: record.ttl,
             data: record.data.to_string(),
         })
@@ -76,6 +79,7 @@ fn records(records: &[Record]) -> Vec<RecordView> {
 fn view(resp: &Message) -> QueryView {
     QueryView {
         rcode: u16::from(resp.metadata.response_code),
+        rcode_name: msg::rcode_name(resp.metadata.response_code),
         questions: resp
             .queries
             .iter()

@@ -8,7 +8,7 @@ use concord_common::sync::lock;
 use concord_platform::Platform;
 use concord_tailscale::NodeConfig;
 
-use crate::launch::{Attempt, Launch};
+use crate::launch::Attempt;
 use crate::service::{Mesh, NodeStarter};
 use crate::service_start::StartConfig;
 use crate::slot::{DirReceipts, GenerationEnv, SlotEvent, StartLease, StartRequest, TailnetSlot};
@@ -38,7 +38,7 @@ impl StartArgs {
 }
 
 /// Handle to a started node returned from a test starter.
-pub struct StartedNode(Arc<Launch>);
+pub struct StartedNode(Arc<Bridge>);
 
 /// Controllable `Bridge` handle for stub nodes in `concord-engine` tests.
 #[derive(Clone)]
@@ -66,7 +66,7 @@ pub type StubDnsHandler = Arc<dyn Fn(&[u8], Reply<Vec<u8>>) + Send + Sync>;
 
 pub type TestNodeStarter = Arc<dyn Fn(StartArgs, Tasks) -> StartedNode + Send + Sync>;
 
-/// Spawns a controllable stub node through the production `Bridge` and `Launch` supervisor.
+/// Spawns a controllable stub node through the production `Bridge` and its supervisor.
 pub fn spawn_stub(
     start: StartArgs,
     tasks: &Tasks,
@@ -76,7 +76,7 @@ pub fn spawn_stub(
 ) -> (StartedNode, StubBridge) {
     let state = Arc::new(TestState::default());
     let changes = state.link_changes.clone();
-    let launch = Launch::spawn_with(start.0, tasks, |_| {
+    let launch = Bridge::spawn_with(start.0, tasks, |_| {
         if let Some(sent) = sent_packets {
             *lock(&state.on_send) = Some(Box::new(move |_| {
                 sent.fetch_add(1, Ordering::SeqCst);
@@ -88,7 +88,7 @@ pub fn spawn_stub(
         TestNode::holding(state, tasks, guard).ready()
     })
     .expect("spawn_stub called on already-revoked attempt");
-    let bridge = StubBridge(launch.bridge.clone(), changes);
+    let bridge = StubBridge(launch.clone(), changes);
     (StartedNode(launch), bridge)
 }
 
@@ -127,7 +127,7 @@ impl TestSlotClaims {
         let env = crate::testing::test_env();
         let generation = match slot.apply(SlotEvent::Start(StartRequest {
             attempt,
-            gen_env: GenerationEnv::new(env, concord_common::SockOpts::default()),
+            gen_env: GenerationEnv::new(env),
             lease: StartLease::Current,
         })) {
             crate::slot::ApplyResult::Started { generation, .. } => generation,

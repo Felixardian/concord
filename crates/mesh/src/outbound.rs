@@ -603,7 +603,7 @@ mod tests {
     use concord_common::sync::lock;
     use concord_common::{
         DialEnv, HostResolver, Initiator, LookupIps, MeshName, OutboundInfo, OutboundKind,
-        PacketBuf, SockOpts, Tasks,
+        PacketBuf, Tasks,
     };
     use concord_proxy::stack::DirectRx;
     use hickory_proto::rr::RecordType;
@@ -681,8 +681,7 @@ mod tests {
         resolver: Option<DnsHandler>,
     ) -> Arc<Tunnel> {
         let start = Start {
-            name: Arc::from(TAILSCALE),
-            gen_env: GenerationEnv::new(test_env(), SockOpts::default()),
+            gen_env: GenerationEnv::new(test_env()),
             slot: slot.clone(),
             attempt: Attempt {
                 stop: stop.clone(),
@@ -715,7 +714,7 @@ mod tests {
             assert!(matches!(
                 slot.apply(SlotEvent::Start(StartRequest {
                     attempt: attempt.clone(),
-                    gen_env: GenerationEnv::new(test_env(), SockOpts::default()),
+                    gen_env: GenerationEnv::new(test_env()),
                     lease: StartLease::Current,
                 })),
                 ApplyResult::Started { generation: 1 }
@@ -798,7 +797,7 @@ mod tests {
                 assert!(matches!(
                     slot.apply(SlotEvent::Start(StartRequest {
                         attempt: attempt.clone(),
-                        gen_env: GenerationEnv::new(test_env(), SockOpts::default()),
+                        gen_env: GenerationEnv::new(test_env()),
                         lease: StartLease::Current,
                     })),
                     ApplyResult::Started { generation: 1 }
@@ -902,7 +901,7 @@ mod tests {
         let start = |attempt| {
             SlotEvent::Start(StartRequest {
                 attempt,
-                gen_env: GenerationEnv::new(test_env(), SockOpts::default()),
+                gen_env: GenerationEnv::new(test_env()),
                 lease: StartLease::Current,
             })
         };
@@ -1049,7 +1048,7 @@ mod tests {
         })));
         let _ = slot.apply(SlotEvent::Start(StartRequest {
             attempt: attempt.clone(),
-            gen_env: GenerationEnv::new(test_env(), SockOpts::default()),
+            gen_env: GenerationEnv::new(test_env()),
             lease: StartLease::Current,
         }));
         let _ = slot.apply(SlotEvent::Tunnel {
@@ -1114,7 +1113,7 @@ mod tests {
         let tunnel = wire_tunnel_for_attempt(&slot, &attempt, &node_tasks, &stop);
         let _ = slot.apply(SlotEvent::Start(StartRequest {
             attempt: attempt.clone(),
-            gen_env: GenerationEnv::new(test_env(), SockOpts::default()),
+            gen_env: GenerationEnv::new(test_env()),
             lease: StartLease::Current,
         }));
         let publish = |state: &str, rest: &str| {
@@ -1179,7 +1178,7 @@ mod tests {
         let tunnel = wire_tunnel(&slot, &attempt, &node_tasks, &stop, Some(handler));
         let _ = slot.apply(SlotEvent::Start(StartRequest {
             attempt: attempt.clone(),
-            gen_env: GenerationEnv::new(test_env(), SockOpts::default()),
+            gen_env: GenerationEnv::new(test_env()),
             lease: StartLease::Current,
         }));
         let _ = slot.apply(SlotEvent::Tunnel {
@@ -1291,7 +1290,7 @@ mod tests {
         })));
         let _ = slot.apply(SlotEvent::Start(StartRequest {
             attempt,
-            gen_env: GenerationEnv::new(test_env(), SockOpts::default()),
+            gen_env: GenerationEnv::new(test_env()),
             lease: StartLease::Current,
         }));
         let _ = slot.apply(SlotEvent::Tunnel {
@@ -1375,7 +1374,7 @@ mod tests {
             assert!(matches!(
                 slot.apply(SlotEvent::Start(StartRequest {
                     attempt: attempt.clone(),
-                    gen_env: GenerationEnv::new(test_env(), SockOpts::default()),
+                    gen_env: GenerationEnv::new(test_env()),
                     lease: StartLease::Current,
                 })),
                 ApplyResult::Started { generation: 1 }
@@ -1424,7 +1423,7 @@ mod tests {
         assert!(matches!(
             slot.apply(SlotEvent::Start(StartRequest {
                 attempt: attempt.clone(),
-                gen_env: GenerationEnv::new(test_env(), SockOpts::default()),
+                gen_env: GenerationEnv::new(test_env()),
                 lease: StartLease::Current,
             })),
             ApplyResult::Started { generation: 1 }
@@ -1517,7 +1516,7 @@ mod tests {
         assert!(matches!(
             slot.apply(SlotEvent::Start(StartRequest {
                 attempt: attempt.clone(),
-                gen_env: GenerationEnv::new(test_env(), SockOpts::default()),
+                gen_env: GenerationEnv::new(test_env()),
                 lease: StartLease::Current,
             })),
             ApplyResult::Started { generation: 1 }
@@ -1573,7 +1572,7 @@ mod tests {
         assert!(matches!(
             slot.apply(SlotEvent::Start(StartRequest {
                 attempt: attempt.clone(),
-                gen_env: GenerationEnv::new(test_env(), SockOpts::default()),
+                gen_env: GenerationEnv::new(test_env()),
                 lease: StartLease::Current,
             })),
             ApplyResult::Started { .. }
@@ -1703,7 +1702,7 @@ mod tests {
         let (a_attempt, _) = Attempt::new(&tasks);
         let _ = slot_a.apply(SlotEvent::Start(StartRequest {
             attempt: a_attempt.clone(),
-            gen_env: GenerationEnv::new(test_env(), SockOpts::default()),
+            gen_env: GenerationEnv::new(test_env()),
             lease: StartLease::Current,
         }));
         let digest_a = r#"{"state":"Running","self":{"id":"a","addrs":["100.64.0.1"]},"peers":[{"id":"p","name":"gw","addrs":["100.64.0.2"],"routes":["10.99.0.0/24"]}]}"#;
@@ -1728,7 +1727,7 @@ mod tests {
         assert!(b_attempt.node.launch(|| TestNode::idle().ready()).is_some());
         let _ = slot_b.apply(SlotEvent::Start(StartRequest {
             attempt: b_attempt.clone(),
-            gen_env: GenerationEnv::new(test_env(), SockOpts::default()),
+            gen_env: GenerationEnv::new(test_env()),
             lease: StartLease::Current,
         }));
         let stop_b = CancellationToken::new();
@@ -1896,8 +1895,7 @@ mod tests {
         stop: &CancellationToken,
     ) -> Arc<Bridge> {
         let start = Start {
-            name: Arc::from(TAILSCALE),
-            gen_env: GenerationEnv::new(test_env(), SockOpts::default()),
+            gen_env: GenerationEnv::new(test_env()),
             slot: slot.clone(),
             attempt: Attempt {
                 stop: stop.clone(),
@@ -1921,7 +1919,7 @@ mod tests {
         let (a_attempt, _) = Attempt::new(&tasks);
         let _ = slot_a.apply(SlotEvent::Start(StartRequest {
             attempt: a_attempt.clone(),
-            gen_env: GenerationEnv::new(test_env(), SockOpts::default()),
+            gen_env: GenerationEnv::new(test_env()),
             lease: StartLease::Current,
         }));
         let _ = slot_a.apply(SlotEvent::Digest {
@@ -1957,7 +1955,7 @@ mod tests {
         );
         let _ = slot.apply(SlotEvent::Start(StartRequest {
             attempt: attempt.clone(),
-            gen_env: GenerationEnv::new(test_env(), SockOpts::default()),
+            gen_env: GenerationEnv::new(test_env()),
             lease: StartLease::Current,
         }));
         let _ = slot.apply(SlotEvent::Digest {
@@ -2034,7 +2032,7 @@ mod tests {
         assert!(attempt_g.node.launch(|| TestNode::idle().ready()).is_some());
         let _ = slot_g.apply(SlotEvent::Start(StartRequest {
             attempt: attempt_g.clone(),
-            gen_env: GenerationEnv::new(test_env(), SockOpts::default()),
+            gen_env: GenerationEnv::new(test_env()),
             lease: StartLease::Current,
         }));
         // Running digest claims `10.99.0.0/24`, Ready tunnel NOT yet confirmed until both arrive:
@@ -2062,7 +2060,7 @@ mod tests {
         assert!(attempt_r.node.launch(|| TestNode::idle().ready()).is_some());
         let _ = slot_refuse.apply(SlotEvent::Start(StartRequest {
             attempt: attempt_r.clone(),
-            gen_env: GenerationEnv::new(test_env(), SockOpts::default()),
+            gen_env: GenerationEnv::new(test_env()),
             lease: StartLease::Current,
         }));
         let stop_r = CancellationToken::new();
@@ -2133,7 +2131,7 @@ mod tests {
         let (attempt, _node_tasks) = Attempt::new(&tasks);
         let _ = slot.apply(SlotEvent::Start(StartRequest {
             attempt,
-            gen_env: GenerationEnv::new(test_env(), SockOpts::default()),
+            gen_env: GenerationEnv::new(test_env()),
             lease: StartLease::Current,
         }));
         for json in [ROUTED, UNROUTED] {
@@ -2168,7 +2166,7 @@ mod tests {
         assert!(attempt.node.launch(stub_node).is_some());
         let _ = slot.apply(SlotEvent::Start(StartRequest {
             attempt: attempt.clone(),
-            gen_env: GenerationEnv::new(test_env(), SockOpts::default()),
+            gen_env: GenerationEnv::new(test_env()),
             lease: StartLease::Current,
         }));
         let _ = slot.apply(SlotEvent::Digest {
@@ -2270,7 +2268,7 @@ mod tests {
     fn start_generation(slot: &TailnetSlot, attempt: &mut Attempt, generation: u64) {
         let result = slot.apply(SlotEvent::Start(StartRequest {
             attempt: attempt.clone(),
-            gen_env: GenerationEnv::new(test_env(), SockOpts::default()),
+            gen_env: GenerationEnv::new(test_env()),
             lease: StartLease::Current,
         }));
         assert!(matches!(result, ApplyResult::Started { generation: g } if g == generation));
@@ -2439,7 +2437,7 @@ mod tests {
         assert!(attempt.node.launch(stub_node).is_some());
         let _ = slot.apply(SlotEvent::Start(StartRequest {
             attempt: attempt.clone(),
-            gen_env: GenerationEnv::new(test_env(), SockOpts::default()),
+            gen_env: GenerationEnv::new(test_env()),
             lease: StartLease::Current,
         }));
         let stop = CancellationToken::new();
@@ -2496,7 +2494,7 @@ mod tests {
         assert!(attempt.node.launch(stub_node).is_some());
         let _ = slot.apply(SlotEvent::Start(StartRequest {
             attempt: attempt.clone(),
-            gen_env: GenerationEnv::new(test_env(), SockOpts::default()),
+            gen_env: GenerationEnv::new(test_env()),
             lease: StartLease::Current,
         }));
         let _ = slot.apply(SlotEvent::Digest {
@@ -2606,7 +2604,7 @@ mod tests {
         );
         let _ = slot.apply(SlotEvent::Start(StartRequest {
             attempt: attempt.clone(),
-            gen_env: GenerationEnv::new(test_env(), SockOpts::default()),
+            gen_env: GenerationEnv::new(test_env()),
             lease: StartLease::Current,
         }));
         let _ = slot.apply(SlotEvent::Digest {
@@ -2705,7 +2703,7 @@ mod tests {
         let (old_attempt, _) = Attempt::new(&tasks);
         let _ = old.apply(SlotEvent::Start(StartRequest {
             attempt: old_attempt.clone(),
-            gen_env: GenerationEnv::new(test_env(), SockOpts::default()),
+            gen_env: GenerationEnv::new(test_env()),
             lease: StartLease::Current,
         }));
         let _ = old.apply(SlotEvent::Digest {
@@ -2726,7 +2724,7 @@ mod tests {
         assert!(attempt.node.launch(stub_node).is_some());
         let _ = slot.apply(SlotEvent::Start(StartRequest {
             attempt: attempt.clone(),
-            gen_env: GenerationEnv::new(test_env(), SockOpts::default()),
+            gen_env: GenerationEnv::new(test_env()),
             lease: StartLease::Current,
         }));
         let target = IpAddr::from([10, 99, 0, 11]);
@@ -2825,7 +2823,7 @@ mod tests {
         );
         let _ = slot.apply(SlotEvent::Start(StartRequest {
             attempt: attempt.clone(),
-            gen_env: GenerationEnv::new(test_env(), SockOpts::default()),
+            gen_env: GenerationEnv::new(test_env()),
             lease: StartLease::Current,
         }));
         // Peer `100.64.0.9` + exit_node configured -> multi-IP batch has [Mesh, ExitNode].
@@ -3045,7 +3043,7 @@ mod tests {
         assert!(matches!(
             slot.apply(SlotEvent::Start(StartRequest {
                 attempt: attempt.clone(),
-                gen_env: GenerationEnv::new(test_env(), SockOpts::default()),
+                gen_env: GenerationEnv::new(test_env()),
                 lease: StartLease::Current,
             })),
             ApplyResult::Started { generation: 1 }
@@ -3166,7 +3164,7 @@ mod tests {
         );
         let _ = slot.apply(SlotEvent::Start(StartRequest {
             attempt: attempt.clone(),
-            gen_env: GenerationEnv::new(test_env(), SockOpts::default()),
+            gen_env: GenerationEnv::new(test_env()),
             lease: StartLease::Current,
         }));
         let stop1 = CancellationToken::new();
@@ -3183,8 +3181,7 @@ mod tests {
         }
         let node_v2 = crate::attempt::NodeSlot::new_for_test(TestNode::new(state_v2).ready().0);
         let (bridge2, ..) = Bridge::new(Start {
-            name: Arc::from("ts"),
-            gen_env: GenerationEnv::new(test_env(), SockOpts::default()),
+            gen_env: GenerationEnv::new(test_env()),
             slot: slot.clone(),
             attempt: Attempt {
                 node: node_v2.clone(),
@@ -3324,7 +3321,7 @@ mod tests {
         );
         let _ = slot.apply(SlotEvent::Start(StartRequest {
             attempt: attempt.clone(),
-            gen_env: GenerationEnv::new(test_env(), SockOpts::default()),
+            gen_env: GenerationEnv::new(test_env()),
             lease: StartLease::Current,
         }));
         let stop = CancellationToken::new();
@@ -3435,7 +3432,7 @@ mod tests {
         let node_v2 = crate::attempt::NodeSlot::new_for_test(TestNode::new(state_v2).ready().0);
         let _ = slot.apply(SlotEvent::Start(StartRequest {
             attempt: attempt.clone(),
-            gen_env: GenerationEnv::new(test_env(), SockOpts::default()),
+            gen_env: GenerationEnv::new(test_env()),
             lease: StartLease::Current,
         }));
         let stop1 = CancellationToken::new();
@@ -3448,8 +3445,7 @@ mod tests {
             Box::new(IdleRx(Arc::new(Notify::new()))),
         );
         let (bridge2, ..) = crate::tunnel::Bridge::new(crate::tunnel::Start {
-            name: "ts-v2".into(),
-            gen_env: GenerationEnv::new(test_env(), SockOpts::default()),
+            gen_env: GenerationEnv::new(test_env()),
             slot: slot.clone(),
             attempt: Attempt {
                 node: node_v2.clone(),
@@ -3617,7 +3613,7 @@ mod tests {
         );
         let _ = slot.apply(SlotEvent::Start(StartRequest {
             attempt: attempt.clone(),
-            gen_env: GenerationEnv::new(test_env(), SockOpts::default()),
+            gen_env: GenerationEnv::new(test_env()),
             lease: StartLease::Current,
         }));
         let stop = CancellationToken::new();

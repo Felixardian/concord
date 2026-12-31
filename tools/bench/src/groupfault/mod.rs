@@ -147,7 +147,7 @@ pub fn run(args: GroupFaultArgs) -> Result<bool, String> {
     let outcome = runtime.block_on(async {
         tokio::select! {
             r = measure(&args, scenario, &topology, &work) => r,
-            reason = env::shutdown_signal() => Err(reason.to_string()),
+            reason = env::shutdown_signal() => Err(reason),
         }
     });
     drop(runtime);

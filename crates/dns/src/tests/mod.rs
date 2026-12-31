@@ -369,6 +369,23 @@ async fn a_doh_upstream_answers() {
 }
 
 #[tokio::test]
+async fn a_query_names_its_code_and_types() {
+    let handler: Handler = Arc::new(|req| {
+        let mut resp = crate::msg::error_reply(req, ResponseCode::YXDomain);
+        let name = &req.queries.first()?.name;
+        let owner = Ipv4Addr::new(10, 0, 0, 5);
+        resp.answers.push(crate::msg::a_record(name, 60, owner));
+        Some(resp)
+    });
+    let server = serve_udp(handler, Duration::ZERO).await;
+    let (resolver, _) = build(&config(&[server.udp_url()]));
+    let found = resolver.query("named.test", "A").await.unwrap();
+    assert_eq!((found.rcode, found.rcode_name.as_str()), (6, "YXDOMAIN"));
+    let types = found.answers.iter().map(|it| (it.rtype, &*it.type_name));
+    assert_eq!(types.collect::<Vec<_>>(), [(1, "A")]);
+}
+
+#[tokio::test]
 async fn a_silent_upstream_times_out() {
     let server = serve_udp(silent(), Duration::ZERO).await;
     let (resolver, sink) = build(&config(&[server.udp_url()]));
@@ -376,7 +393,9 @@ async fn a_silent_upstream_times_out() {
     let err = lookup_v4(&resolver, "silent.test").await.unwrap_err();
     assert_eq!(err.kind(), std::io::ErrorKind::TimedOut, "{err}");
     assert!(start.elapsed() >= Duration::from_secs(4));
-    assert!(sink.records().iter().all(|r| !r.error.is_empty()));
+    let records = sink.records();
+    assert!(!records.is_empty());
+    assert!(records.iter().all(|r| r.timed_out && !r.error.is_empty()));
 }
 
 #[tokio::test]

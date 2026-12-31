@@ -96,7 +96,7 @@ pub use sparse::SparseBuf;
 #[cfg(any(target_os = "linux", target_os = "android"))]
 pub use splice::SplicePipe;
 pub use tproxy_udp::{TproxyDatagram, bind_foreign_udp, prepare_tproxy_udp, recv_original_dst};
-pub use transparent::{make_transparent, original_dst, prepare_listener};
+pub use transparent::{make_transparent, original_dst};
 pub use udp_batch::{SplitDatagram, UDP_BATCH, UdpBatch};
 pub use udpbuf::{UDP_BUFFER, grow_udp_buffers};
 #[cfg(target_os = "macos")]

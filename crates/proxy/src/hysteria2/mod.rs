@@ -416,9 +416,7 @@ fn build_hy2(
     };
     Ok(Arc::new_cyclic(|me| Hysteria2 {
         me: me.clone(),
-        info: link
-            .egress
-            .info(def.kind.outbound_kind(), &opts.server, opts.port, true),
+        info: link.egress.info(def, &opts.server, opts.port),
         link,
         realm,
         password: opts.password.clone(),

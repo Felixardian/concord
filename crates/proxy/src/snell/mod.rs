@@ -217,12 +217,7 @@ pub(crate) fn build(
         transport_host,
         ..Link::plain(def, &opts.server, opts.port, &ctx.tasks)
     };
-    let info = link.egress.info(
-        def.kind.outbound_kind(),
-        &opts.server,
-        opts.port,
-        def.common.udp,
-    );
+    let info = link.egress.info(def, &opts.server, opts.port);
     let psk = opts.psk.as_bytes().to_vec();
     Ok(match version {
         Version::V6(mode) => Arc::new(v6::SnellV6 {

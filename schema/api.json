@@ -4802,6 +4802,10 @@
           "minimum": 0,
           "maximum": 65535
         },
+        "rcodeName": {
+          "type": "string",
+          "description": "`rcode` as `dns.watch` names it, such as `NXDOMAIN`; `RCODE<n>` where it has no name."
+        },
         "questions": {
           "type": "array",
           "items": {
@@ -4844,6 +4848,7 @@
       },
       "required": [
         "rcode",
+        "rcodeName",
         "questions",
         "truncated",
         "recursionDesired",
@@ -4892,6 +4897,10 @@
           "minimum": 0,
           "maximum": 65535
         },
+        "typeName": {
+          "type": "string",
+          "description": "`rtype` as `dns.watch` names it, such as `AAAA`; `TYPE<n>` where it has no name."
+        },
         "ttl": {
           "type": "integer",
           "format": "uint32",
@@ -4904,6 +4913,7 @@
       "required": [
         "name",
         "rtype",
+        "typeName",
         "ttl",
         "data"
       ],
@@ -5049,6 +5059,10 @@
         },
         "error": {
           "type": "string"
+        },
+        "timedOut": {
+          "type": "boolean",
+          "description": "Whether `error` is that no answer came in time."
         },
         "delay": {
           "type": "integer",

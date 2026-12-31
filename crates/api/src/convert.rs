@@ -12,7 +12,6 @@ use concord_engine::{
     ProviderHolds, ProviderKind as EngineProviderKind, ProviderView, QueryError, QueryView,
     RecordView, RouteMatch, Service,
 };
-use concord_proto::ApiError;
 use concord_proto::types::{
     Capabilities, ChangeOrigin, ConnectionDecryption, ConnectionEnd, ConnectionEndReason,
     ConnectionFailure, ConnectionFailureKind, ConnectionInfo, ConnectionTiming, CoreEvent,
@@ -22,6 +21,7 @@ use concord_proto::types::{
     StateChangeKind, TunState, TunnelMode, UnknownRule, UrlHealth, UsageBatch, UsageEntry, Warning,
     WarningSubject,
 };
+use concord_proto::{ApiError, ErrorData};
 use serde_json::Value;
 
 pub fn excerpt(params: &ListParams) -> Excerpt {
@@ -266,6 +266,7 @@ pub fn dns_entry(record: &DnsRecord) -> DnsEntry {
         answers: record.answers.clone(),
         rcode: record.rcode.clone(),
         error: record.error.clone(),
+        timed_out: record.timed_out,
         delay: record.delay_ms,
         time: unix_millis(record.time),
     }
@@ -579,6 +580,7 @@ fn wire_records(records: Vec<RecordView>) -> Vec<WireRecord> {
         .map(|record| WireRecord {
             name: record.name,
             rtype: record.rtype,
+            type_name: record.type_name,
             ttl: record.ttl,
             data: record.data,
         })
@@ -588,6 +590,7 @@ fn wire_records(records: Vec<RecordView>) -> Vec<WireRecord> {
 pub fn dns_query(view: QueryView) -> DnsQueryResult {
     DnsQueryResult {
         rcode: view.rcode,
+        rcode_name: view.rcode_name,
         questions: view
             .questions
             .into_iter()
@@ -674,7 +677,7 @@ pub fn api_error(failure: Failure, blame: Blame) -> ApiError {
         Failure::RuleSet(err) => ApiError::rejected_because(err.code(), message),
         Failure::Request {
             timed_out: true, ..
-        } => ApiError::new(concord_proto::ErrorData::Timeout { after: None }, message),
+        } => ApiError::new(ErrorData::Timeout { after: None }, message),
         Failure::Request { provider, .. } => {
             ApiError::unavailable(provider.unwrap_or_default(), message)
         }
@@ -693,6 +696,16 @@ pub fn api_error(failure: Failure, blame: Blame) -> ApiError {
     }
 }
 
+/// [`api_error`] for a DNS query, whose timeout has a kind of its own.
+pub fn query_error(failure: Failure) -> ApiError {
+    match failure {
+        Failure::Io(err) if err.kind() == std::io::ErrorKind::TimedOut => {
+            ApiError::new(ErrorData::Timeout { after: None }, err.to_string())
+        }
+        other => api_error(other, Blame::Core),
+    }
+}
+
 pub fn value_to_object(value: Value) -> Option<serde_json::Map<String, Value>> {
     match value {
         Value::Object(map) => Some(map),
@@ -707,7 +720,6 @@ mod tests {
     use concord_common::{
         ConnMeta, DnsMode, Host, InboundInfo, InboundKind, Network as CommonNetwork,
     };
-    use concord_proto::ErrorData;
     use serde_json::json;
 
     use super::*;
@@ -842,6 +854,17 @@ mod tests {
     fn connection_ids_count_up() {
         let (first, second) = (record("a", None), record("b", None));
         assert!(second.seq > first.seq);
+    }
+
+    #[test]
+    fn a_query_that_ran_out_of_time_says_so_by_its_kind() {
+        let kind = |io| {
+            query_error(Failure::Io(std::io::Error::new(io, "x")))
+                .data
+                .kind()
+        };
+        assert_eq!(kind(std::io::ErrorKind::TimedOut), "timeout");
+        assert_eq!(kind(std::io::ErrorKind::Other), "internal");
     }
 
     #[test]

@@ -337,9 +337,7 @@ pub(crate) fn build(
         tasks: ctx.tasks.clone(),
     };
     Ok(Arc::new(Hysteria {
-        info: link
-            .egress
-            .info(def.kind.outbound_kind(), &opts.server, opts.port, true),
+        info: link.egress.info(def, &opts.server, opts.port),
         link,
         auth,
         up,

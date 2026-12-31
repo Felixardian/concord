@@ -705,6 +705,34 @@ pub struct ProxyDef {
 }
 
 impl ProxyDef {
+    /// Whether UDP can go through it, over its mux or by itself.
+    pub fn carries_udp(&self) -> bool {
+        let mux = self.smux.as_ref().filter(|mux| mux.enabled);
+        mux.is_some_and(|mux| !mux.only_tcp) || self.carries_udp_unmuxed()
+    }
+
+    pub fn carries_udp_unmuxed(&self) -> bool {
+        use super::ProxyKind;
+        match &self.kind {
+            ProxyKind::Http(_) | ProxyKind::Ssh(_) => false,
+            ProxyKind::Hysteria(_)
+            | ProxyKind::Hysteria2(_)
+            | ProxyKind::Tuic(_)
+            | ProxyKind::ShadowQuic(_)
+            | ProxyKind::OpenVpn(_)
+            | ProxyKind::Direct(_)
+            | ProxyKind::Reject(_)
+            | ProxyKind::Rematch(_)
+            | ProxyKind::Dns(_)
+            | ProxyKind::Unavailable(_) => true,
+            ProxyKind::Naive(options) => self.common.udp && options.udp_over_tcp,
+            ProxyKind::Masque(options) => {
+                self.common.udp && options.network != MasqueNetwork::H3L4Proxy
+            }
+            _ => self.common.udp,
+        }
+    }
+
     /// Whether what it sends goes through its `dialer-proxy`.
     pub fn uses_dialer(&self) -> bool {
         use super::ProxyKind;

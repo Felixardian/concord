@@ -20,6 +20,48 @@ enum Outcome {
     Connects,
 }
 
+#[test]
+fn a_built_node_carries_udp_as_its_definition_says() {
+    let mux = |only_tcp| json!({"enabled": true, "only-tcp": only_tcp});
+    for (mut node, udp) in [
+        (json!({"type": "direct"}), true),
+        (json!({"type": "reject"}), true),
+        (json!({"type": "dns"}), true),
+        (json!({"type": "http", "udp": true}), false),
+        (json!({"type": "http", "smux": mux(false)}), true),
+        (json!({"type": "socks5"}), false),
+        (json!({"type": "socks5", "udp": true}), true),
+        (json!({"type": "socks5", "smux": mux(true)}), false),
+        (json!({"type": "socks5", "smux": mux(false)}), true),
+        (json!({"type": "hysteria2", "password": "p"}), true),
+        (
+            json!({"type": "ssh", "username": "u", "password": "p", "udp": true}),
+            false,
+        ),
+        (
+            json!({"type": "naive", "username": "u", "password": "p", "udp": true}),
+            false,
+        ),
+        (
+            json!({"type": "naive", "username": "u", "password": "p", "udp": true, "udp-over-tcp": true}),
+            true,
+        ),
+    ] {
+        let fields = node.as_object_mut().unwrap();
+        fields.insert("name".into(), json!("n"));
+        fields.insert("server".into(), json!("192.0.2.1"));
+        fields.insert("port".into(), json!(443));
+        let def = parse_proxy(fields, &Capabilities::full()).unwrap();
+        let ctx = BuildCtx::new(
+            TrustStore::new(b"", Vec::new()),
+            crate::testing::test_tasks(),
+        );
+        let built = build_outbound(&def, &ctx).unwrap();
+        assert!(built.unavailable().is_none(), "{node}");
+        assert_eq!((built.info().udp, def.carries_udp()), (udp, udp), "{node}");
+    }
+}
+
 fn outcome(node: &Value) -> Outcome {
     let home = tempfile::tempdir().unwrap();
     let ctx = BuildCtx::new(

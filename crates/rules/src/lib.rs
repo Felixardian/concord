@@ -7,7 +7,6 @@ pub mod error;
 mod eval;
 pub mod geo;
 mod index;
-mod kind;
 pub mod mrs;
 mod need;
 mod observed;
@@ -21,7 +20,6 @@ mod stats;
 mod table;
 mod text;
 
-pub use kind::RuleKind;
 pub use need::{Need, Undecided};
 pub use observed::Observed;
 pub use program::{

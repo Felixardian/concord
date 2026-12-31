@@ -2,12 +2,12 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 
 use arc_swap::ArcSwapOption;
+use concord_common::RuleKind;
 use concord_common::sync::lock;
 use indexmap::IndexMap;
 use smallvec::SmallVec;
 
 use crate::geo::{GeoError, GeoFile, GeoStore};
-use crate::kind::RuleKind;
 use crate::prog::Prog;
 use crate::ruleset::{RuleSetHandle, RuleSetStore};
 use crate::run::{Frame, Run};

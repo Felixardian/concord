@@ -291,7 +291,7 @@ fn outbound_with_controller(
     let link = client_link(port, initial);
     let kind = concord_common::OutboundKind::ShadowQuic;
     ShadowQuic {
-        info: link.egress.info(kind, "127.0.0.1", port, true),
+        info: crate::direct::info("sq", kind),
         link,
         settings,
         current: concord_common::session_slot::SessionSlot::default(),

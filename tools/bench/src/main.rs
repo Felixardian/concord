@@ -775,7 +775,7 @@ fn run(args: RunArgs) -> Result<bool, String> {
                     None => rig.run(&mut results, &out).await,
                 }
             } => r,
-            reason = env::shutdown_signal() => Err(reason.to_string()),
+            reason = env::shutdown_signal() => Err(format!("{reason}; partial results kept")),
         }
     });
     if let Some(awake) = awake {

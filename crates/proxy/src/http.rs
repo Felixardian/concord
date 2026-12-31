@@ -127,9 +127,7 @@ pub(crate) fn build(
     let auth = (!opts.username.is_empty() && !opts.password.is_empty())
         .then(|| (opts.username.clone(), opts.password.clone()));
     Ok(Arc::new(HttpProxy {
-        info: link
-            .egress
-            .info(def.kind.outbound_kind(), &opts.server, opts.port, false),
+        info: link.egress.info(def, &opts.server, opts.port),
         link,
         auth,
         headers: opts

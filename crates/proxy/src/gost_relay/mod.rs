@@ -111,12 +111,7 @@ pub(crate) fn build(
         link.stack = TransportStack::new(layers, ctx.tasks.clone());
     }
     Ok(Arc::new(GostRelay {
-        info: link.egress.info(
-            def.kind.outbound_kind(),
-            &opts.server,
-            opts.port,
-            def.common.udp,
-        ),
+        info: link.egress.info(def, &opts.server, opts.port),
         link,
         forward: opts.forward,
         username: opts.username.clone(),

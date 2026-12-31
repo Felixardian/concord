@@ -27,7 +27,6 @@ pub use services::ServiceItem;
 const DEFAULT_PROBE_TIMEOUT: Duration = Duration::from_secs(10);
 const PROBE_CONCURRENCY: usize = 10;
 
-/// Kept in step with `browserUa` in `lib/common/constant.dart`.
 const BROWSER_USER_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36";
 
 pub struct Dialed {

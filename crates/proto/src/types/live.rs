@@ -316,6 +316,9 @@ dto! {
         pub rcode: String,
         #[serde(default, skip_serializing_if = "String::is_empty")]
         pub error: String,
+        /// Whether `error` is that no answer came in time.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        pub timed_out: bool,
         pub delay: i64,
         pub time: i64,
     }
@@ -356,12 +359,16 @@ dto! {
     pub struct DnsRecord {
         pub name: String,
         pub rtype: u16,
+        /// `rtype` as `dns.watch` names it, such as `AAAA`; `TYPE<n>` where it has no name.
+        pub type_name: String,
         pub ttl: u32,
         pub data: String,
     }
 
     pub struct DnsQueryResult {
         pub rcode: u16,
+        /// `rcode` as `dns.watch` names it, such as `NXDOMAIN`; `RCODE<n>` where it has no name.
+        pub rcode_name: String,
         pub questions: Vec<DnsQuestion>,
         pub truncated: bool,
         pub recursion_desired: bool,

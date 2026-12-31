@@ -1,5 +1,4 @@
-use crate::kind::RuleKind;
-
+use concord_common::RuleKind;
 /// Per-rule columns of one rule list. Payload text lives in a single arena.
 #[derive(Default)]
 pub(crate) struct RuleTable {

@@ -6,7 +6,9 @@ This describes the tree as it is. Where this file and the code disagree, the cod
 
 - **Config is data.** `concord-config` parses YAML into typed definitions with no sockets, no tokio and no runtime
   objects, so parsing, validation, share links and dumps work on their own.
-- **No global mutable state.** Everything hangs off an `Engine` instance; tests run several at once.
+- **No global mutable state.** Everything hangs off an `Engine` instance; tests run several at once. The exceptions
+  belong to the process as its memory does: the pools of packet, stream and netstack buffers and of splice pipes, and
+  the memory pressure a host reports (`common::pressure`).
 - **Capabilities are types.** Closed enums and explicit `Stream` methods (`tcp`, `into_tcp`, `peer_addr`,
   `needs_handshake`, `direct`, `into_split`, the buffer requirements and `poll_*_buffer`), never `Any` and downcasts.
 - **Abstraction cost follows frequency.** Per connection may box (`async_trait`, `Box<dyn Stream>`); per packet may
@@ -16,8 +18,9 @@ This describes the tree as it is. Where this file and the code disagree, the cod
 - **A config snapshot is separate from state that outlives it.** Selections, the connection table and counters are
   not part of the config.
 - **Platform differences stay in `concord-platform` and `concord-tun`** where an interface can carry them. A socket
-  option, a file permission or a packet path one system lacks is `cfg` in the crate that uses it (`net`, `netstack`,
-  `proxy`, `inbound`, `dns`, `engine`, `api`).
+  option, a file permission, a packet path one system lacks, a limit for a system that gives less memory or the name
+  of the system itself is `cfg` in the crate that uses it (`config`, `net`, `tls`, `netstack`, `quic`, `proxy`,
+  `tailscale`, `mesh`, `inbound`, `engine`, `api`, `ipc`, `ffi`, `embed`).
 
 ## Crate Layers
 
@@ -28,7 +31,7 @@ The exact edges are in `xtask/src/layers.rs`. From the bottom up:
 | Base | `common` | Addresses, flow metadata, `Stream`, `Outbound`, `PacketSession`, events, errors, and the injected traits (`FlowHandler`, `SocketFactory`, `HostResolver`, `NodeDialer`, `EventSink`, `intercept`) |
 | Pure | `config`, `compose`, `rules` | Profile parsing and validation; making a profile from a source, a script and a patch, for a host that brings its own files; the rule compiler and route program. No tokio |
 | OS | `platform` | The `Platform` trait a host implements (`protect`, process lookup, default interface) and native system calls (sockopts, splice, tproxy, rlimits, owned mmap buffers) |
-| Sockets and crypto | `net`, `tls`, `netstack` | Socket factory, dialing, loopback guard, the relay; rustls and BoringSSL backends, fingerprints, REALITY, ECH; the user-space TCP/IP stack shared by TUN and WireGuard |
+| Sockets and crypto | `net`, `tls`, `netstack` | Socket factory, dialing, loopback guard, the relay, and the server of files from a folder; rustls and BoringSSL backends, fingerprints, REALITY, ECH; the user-space TCP/IP stack shared by TUN and WireGuard |
 | Links | `transport`, `quic`, `proxy` | ws, gRPC, h2, xhttp, obfs, ShadowTLS, sing-mux; QUIC for the outbounds and DNS: the quinn runtime on the engine's tasks, QUIC over a `PacketSession`, socket obfuscation and port hopping, congestion controllers, shared connections and streams; the outbound protocols and how a node's link is composed; behind `server`, the protocol servers a listener runs |
 | Mesh | `tailscale`, `mesh` | A Tailscale node on the caller's packet stack and sockets: its control client, its paths to peers and its packet filter; the networks a device joins, their names, addresses and dials, over `proxy`'s stack |
 | Services | `download`, `dns`, `group` | HTTP client and bounded resource downloads; resolver, upstreams, fake-ip, cache; groups, providers, health checks |

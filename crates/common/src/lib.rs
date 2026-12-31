@@ -20,6 +20,7 @@ pub mod plugin;
 pub mod pressure;
 pub mod quota;
 pub mod redirect;
+mod rule_kind;
 pub mod seen;
 pub mod sync;
 mod timing;
@@ -110,6 +111,7 @@ pub use options::{CoreOptions, DEFAULT_TEST_URL, FindProcessMode, LogLevel, Test
 #[cfg(any(test, feature = "testing"))]
 pub use pressure::memory_pressure;
 pub use pressure::{MemoryPressure, under_memory_pressure};
+pub use rule_kind::RuleKind;
 pub use timing::{ConnStep, ConnTiming};
 pub use window::{H2WindowLimit, QuicWindowLimit};
 

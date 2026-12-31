@@ -602,6 +602,7 @@ mod tests {
     fn names_for_events_match_the_go_spelling() {
         assert_eq!(qtype_name(RecordType::HTTPS), "HTTPS");
         assert_eq!(qtype_name(RecordType::A), "A");
+        assert_eq!(qtype_name(RecordType::SVCB), "SVCB");
         assert_eq!(qtype_name(RecordType::Unknown(65280)), "TYPE65280");
         assert_eq!(rcode_name(ResponseCode::NXDomain), "NXDOMAIN");
         assert_eq!(rcode_name(ResponseCode::NotImp), "NOTIMP");

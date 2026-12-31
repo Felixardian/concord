@@ -240,12 +240,7 @@ pub(crate) fn build(
         None => keyed(opts, ctx)?,
     };
     let link = plugin_link(def, opts, ctx)?;
-    let info = link.egress.info(
-        def.kind.outbound_kind(),
-        &opts.server,
-        opts.port,
-        def.common.udp,
-    );
+    let info = link.egress.info(def, &opts.server, opts.port);
     let version = uot::version(
         opts.udp_over_tcp_version,
         uot::LEGACY_VERSION,

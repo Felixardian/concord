@@ -62,7 +62,6 @@ pub(crate) struct TailnetNode {
 impl TailnetNode {
     /// `sink` is told what the node shows until it stops.
     pub(crate) fn start(
-        name: Arc<str>,
         config: NodeConfig,
         env: Arc<dyn Env>,
         tasks: &Tasks,
@@ -75,7 +74,7 @@ impl TailnetNode {
             inbound,
             ended,
         } = Node::start(config, env, tasks, stop.clone());
-        tasks.spawn(follow(name, node.view(), ended, stop, sink));
+        tasks.spawn(follow(node.view(), ended, stop, sink));
         let stack_epoch = watch::Sender::new(IdentityEpoch::default());
         let rx = NodeRx {
             inbound,
@@ -218,17 +217,17 @@ struct Shown {
 
 impl Shown {
     /// The digest goes first, so a stack comes up with its names and routes already claimed.
-    fn tell(&mut self, name: &str, view: &NodeView, sink: &dyn Sink) {
+    fn tell(&mut self, view: &NodeView, sink: &dyn Sink) {
         if view.digest != self.digest {
             if view.digest.state != self.digest.state {
-                tracing::info!("[Tailscale]({name}) state: {:?}", view.digest.state);
+                tracing::info!("[Tailscale] state: {:?}", view.digest.state);
             }
             self.digest = view.digest.clone();
             sink.digest(view.digest.clone());
         }
         if view.complaint != self.complaint {
             if let Some(why) = &view.complaint {
-                tracing::warn!("[Tailscale]({name}) {why}");
+                tracing::warn!("[Tailscale] {why}");
             }
             self.complaint.clone_from(&view.complaint);
             sink.complaint(view.complaint.clone());
@@ -237,10 +236,10 @@ impl Shown {
         if wanted != self.wanted {
             match &wanted {
                 Wanted::NeedsLogin(MeshLogin::Ready(_)) => {
-                    tracing::warn!("[Tailscale]({name}) needs a login; its status has the link");
+                    tracing::warn!("[Tailscale] needs a login; its status has the link");
                 }
                 Wanted::NeedsLogin(MeshLogin::Failed(why)) => {
-                    tracing::warn!("[Tailscale]({name}) login failed: {why}");
+                    tracing::warn!("[Tailscale] login failed: {why}");
                 }
                 _ => {}
             }
@@ -251,7 +250,6 @@ impl Shown {
 }
 
 async fn follow(
-    name: Arc<str>,
     mut view: watch::Receiver<NodeView>,
     ended: oneshot::Receiver<NodeError>,
     stop: CancellationToken,
@@ -266,7 +264,7 @@ async fn follow(
             why = &mut ended => break why,
             Ok(()) = view.changed() => {
                 let next = view.borrow_and_update().clone();
-                shown.tell(&name, &next, &*sink);
+                shown.tell(&next, &*sink);
             }
         }
     };
@@ -278,7 +276,7 @@ async fn follow(
         |_| "tailscale node ended unexpectedly".to_string(),
         |err| err.to_string(),
     );
-    tracing::warn!("[Tailscale]({name}) stopped: {why}");
+    tracing::warn!("[Tailscale] stopped: {why}");
     sink.ended(why);
 }
 
@@ -287,7 +285,6 @@ mod tests {
     use std::sync::Mutex;
     use std::time::Duration;
 
-    use concord_common::SockOpts;
     use concord_common::sync::lock;
     use concord_platform::HomeDir;
     use concord_tailscale::{BackendState, Secret};
@@ -302,7 +299,7 @@ mod tests {
     fn cut_off_node(tasks: &Tasks, stop: &CancellationToken) -> (TailnetNode, Box<dyn DirectRx>) {
         let env = NodeEnv::new(
             None,
-            GenerationEnv::new(test_env(), SockOpts::default()),
+            GenerationEnv::new(test_env()),
             TrustStore::new(&[], Vec::new()),
             test_host().sockets,
         );
@@ -318,7 +315,7 @@ mod tests {
             exit_node_allow_lan_access: false,
         };
         let sink = Arc::new(Told::default());
-        TailnetNode::start("ts".into(), config, Arc::new(env), tasks, stop, sink)
+        TailnetNode::start(config, Arc::new(env), tasks, stop, sink)
     }
 
     #[tokio::test]
@@ -375,7 +372,7 @@ mod tests {
     fn a_view_tells_only_what_changed_the_digest_first() {
         let told = Told::default();
         let mut shown = Shown::default();
-        shown.tell("ts", &NodeView::default(), &told);
+        shown.tell(&NodeView::default(), &told);
         assert!(lock(&told.0).is_empty());
 
         let running = NodeView {
@@ -387,8 +384,8 @@ mod tests {
             complaint: Some("slow".into()),
             ..NodeView::default()
         };
-        shown.tell("ts", &running, &told);
-        shown.tell("ts", &running, &told);
+        shown.tell(&running, &told);
+        shown.tell(&running, &told);
         assert_eq!(
             *lock(&told.0),
             ["digest Running", "complaint Some(\"slow\")", "wanted"]
@@ -399,12 +396,12 @@ mod tests {
             addrs: Vec::new(),
             ..running.clone()
         };
-        shown.tell("ts", &expired, &told);
+        shown.tell(&expired, &told);
         let logged_out = NodeView {
             login: MeshLogin::Idle,
             ..expired
         };
-        shown.tell("ts", &logged_out, &told);
+        shown.tell(&logged_out, &told);
         assert_eq!(
             *lock(&told.1),
             [
@@ -429,7 +426,7 @@ mod tests {
                 stop.cancel();
             }
             assert!(end.send(NodeError::Fatal("no key".into())).is_ok());
-            follow("ts".into(), watching, ended, stop, told.clone()).await;
+            follow(watching, ended, stop, told.clone()).await;
             assert_eq!(*lock(&told.0), expected);
         }
     }
