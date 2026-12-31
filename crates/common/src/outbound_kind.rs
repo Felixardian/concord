@@ -127,7 +127,7 @@ impl OutboundKind {
             | OutboundKind::Naive
             | OutboundKind::TrustTunnel
             | OutboundKind::Cns => false,
-            | OutboundKind::Unavailable => false,
+            OutboundKind::Unavailable => false,
         }
     }
 }

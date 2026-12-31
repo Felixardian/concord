@@ -114,6 +114,7 @@ pub fn parse(args: impl IntoIterator<Item = String>) -> Result<Command, String> 
         home,
         watchdog,
         network: network_given.then_some(network),
+    })))
 }
 
 fn default_home() -> Option<PathBuf> {

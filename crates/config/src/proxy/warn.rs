@@ -96,7 +96,7 @@ impl<'a> Noted<'a> {
             | ProxyKind::Naive(_)
             | ProxyKind::EasyTier(_)
             | ProxyKind::Cns(_) => Noted::default(),
-            | ProxyKind::Unavailable(_) => Noted::default(),
+            ProxyKind::Unavailable(_) => Noted::default(),
         }
     }
 

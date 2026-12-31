@@ -82,7 +82,11 @@ impl Tables {
         let default = super::win::default_among(&adapters, &excluded);
         let default_if_type = default
             .as_ref()
-            .and_then(|info| adapters.iter().find(|adapter| adapter.info.index == info.index))
+            .and_then(|info| {
+                adapters
+                    .iter()
+                    .find(|adapter| adapter.info.index == info.index)
+            })
             .map_or(0, |adapter| adapter.if_type);
         Self {
             subnets: super::win::subnets(&adapters),
