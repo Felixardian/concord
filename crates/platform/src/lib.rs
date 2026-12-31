@@ -78,10 +78,10 @@ pub use netinfo::{HostGateway, default_interface, interface_addrs, interface_by_
 #[cfg(not(any(target_os = "linux", target_os = "android")))]
 pub use nosplice::SplicePipe;
 pub use observer::SocketObserver;
-#[cfg(any(target_os = "macos", target_os = "linux"))]
-pub use process::run_quiet;
 #[cfg(linux_host)]
-pub use process::{Firewall, FirewallTable, runs_as_root};
+pub use process::{Firewall, FirewallTable};
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+pub use process::{run_quiet, runs_as_root};
 #[cfg(unix)]
 pub use sigmask::unblock_control_signals;
 #[cfg(unix)]

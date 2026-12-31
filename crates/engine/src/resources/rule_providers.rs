@@ -276,15 +276,7 @@ impl RuleProviders {
     async fn fetch_geo_faults(&self, faults: &[GeoFault]) {
         let urls = self.geo.urls.load_full();
         for fault in faults {
-            let fetched = match *fault {
-                GeoFault::Missing(file) => {
-                    self.geo.fetch_missing(file, &urls, &*self.fetcher).await
-                }
-                GeoFault::Invalid(file) => {
-                    self.geo.replace_invalid(file, &urls, &*self.fetcher).await
-                }
-            };
-            if let Err(err) = fetched {
+            if let Err(err) = self.geo.repair(*fault, &urls, &*self.fetcher).await {
                 tracing::warn!("[Provider] {err}");
             }
         }

@@ -22,7 +22,7 @@ use hyper_util::rt::TokioIo;
 use tokio::sync::Semaphore;
 use tokio::time::timeout;
 
-use crate::dns::{DnsError, InTailnet, Question, address, is_below, relay};
+use crate::dns::{DnsError, InTailnet, Question, address, is_below};
 use crate::types::{DeviceDns, Env};
 
 const MAX_PEER_QUERIES: usize = 256;
@@ -141,7 +141,9 @@ impl PeerApi {
         if servers.is_empty() {
             return Err(DnsError::NoServer);
         }
-        relay(servers, env, query, visitor.in_tailnet).await
+        question
+            .relay(servers, env, query, visitor.in_tailnet)
+            .await
     }
 }
 

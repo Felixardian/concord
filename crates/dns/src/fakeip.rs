@@ -1,7 +1,8 @@
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::net::IpAddr;
 use std::sync::Mutex;
 
 use concord_common::Host;
+use concord_common::cidr::{from_bits, to_bits};
 use concord_common::sync::lock;
 use tokio::sync::Notify;
 
@@ -16,21 +17,6 @@ pub(crate) const STORE_SIZE: usize = 1000;
 /// hold in memory, so a stored pool keeps at most this many.
 pub(crate) const STORED_SIZE: usize = 1 << 16;
 const SNAPSHOT_MAGIC: &[u8; 4] = b"CFI1";
-
-fn to_bits(ip: IpAddr) -> u128 {
-    match ip {
-        IpAddr::V4(v4) => u128::from(u32::from(v4)),
-        IpAddr::V6(v6) => u128::from(v6),
-    }
-}
-
-fn from_bits(bits: u128, v6: bool) -> IpAddr {
-    if v6 {
-        IpAddr::V6(Ipv6Addr::from(bits))
-    } else {
-        IpAddr::V4(Ipv4Addr::from(u32::try_from(bits).unwrap_or(u32::MAX)))
-    }
-}
 
 struct PoolState {
     offset: u128,
@@ -54,7 +40,6 @@ fn insert_mapping(state: &mut PoolState, ip: IpAddr, host: Host) {
 /// Fake addresses handed out in order from `network + 4`, recycling the oldest
 /// when the range wraps.
 pub struct FakeIpPool {
-    v6: bool,
     network: IpCidr,
     gateway: u128,
     first: u128,
@@ -65,16 +50,10 @@ pub struct FakeIpPool {
 }
 
 impl FakeIpPool {
-    pub fn new(network: IpCidr) -> Result<Self, DnsError> {
-        Self::with_size(network, STORE_SIZE)
-    }
-
     pub fn with_size(network: IpCidr, size: usize) -> Result<Self, DnsError> {
-        let v6 = !network.is_ipv4();
         let (gateway, first, last) = concord_config::dns::fake_ip_bounds(network)
             .map_err(|err| DnsError::config(err.to_string()))?;
         Ok(FakeIpPool {
-            v6,
             network,
             gateway,
             first,
@@ -101,25 +80,21 @@ impl FakeIpPool {
         Some((state.by_ip.len() as u64, limit as u64, bytes))
     }
 
-    pub fn network(&self) -> IpCidr {
-        self.network
-    }
-
-    pub fn lookup(&self, host: &str) -> Option<IpAddr> {
+    pub fn lookup(&self, host: &str) -> IpAddr {
         let host = ascii_lowercase(host);
         let mut state = lock(&self.state);
         if let Some(ip) = state.by_host.get(host.as_ref()).copied() {
             state.by_ip.get(&ip);
-            return Some(ip);
+            return ip;
         }
         match state.offset.checked_add(1) {
             Some(next) if next < self.last => state.offset = next,
             _ => state.offset = self.first,
         }
-        let ip = from_bits(state.offset, self.v6);
+        let ip = from_bits(self.network.is_ipv4(), state.offset);
         insert_mapping(&mut state, ip, Host::from(host.as_ref()));
         self.mark_changed(&mut state);
-        Some(ip)
+        ip
     }
 
     pub fn look_back(&self, ip: IpAddr) -> Option<Host> {
@@ -130,7 +105,7 @@ impl FakeIpPool {
     }
 
     fn hands_out(&self, ip: IpAddr) -> bool {
-        ip.is_ipv6() == self.v6 && (self.first..self.last).contains(&to_bits(ip))
+        ip.is_ipv4() == self.network.is_ipv4() && (self.first..self.last).contains(&to_bits(ip))
     }
 
     /// In the range and neither the gateway nor the broadcast address.
@@ -140,8 +115,11 @@ impl FakeIpPool {
 
     /// Whether `other` hands out the same addresses and keeps as many mappings.
     pub(crate) fn allocates_like(&self, other: &FakeIpPool) -> bool {
-        (self.v6, self.first, self.last, self.capacity)
-            == (other.v6, other.first, other.last, other.capacity)
+        let range = |pool: &FakeIpPool| {
+            let v4 = pool.network.is_ipv4();
+            (v4, pool.first, pool.last, pool.capacity)
+        };
+        range(self) == range(other)
     }
 
     pub fn flush(&self) {
@@ -230,7 +208,7 @@ impl FakeIpPool {
                 return None;
             }
             mappings.push((
-                from_bits(ip, self.v6),
+                from_bits(self.network.is_ipv4(), ip),
                 Host::from(std::str::from_utf8(host).ok()?),
             ));
         }
@@ -286,11 +264,11 @@ mod tests {
 
     impl FakeIpPool {
         pub(crate) fn gateway(&self) -> IpAddr {
-            from_bits(self.gateway, self.v6)
+            from_bits(self.network.is_ipv4(), self.gateway)
         }
 
         pub(crate) fn broadcast(&self) -> IpAddr {
-            from_bits(self.last, self.v6)
+            from_bits(self.network.is_ipv4(), self.last)
         }
 
         pub(crate) fn exists(&self, ip: IpAddr) -> bool {
@@ -303,7 +281,7 @@ mod tests {
     }
 
     fn pool(cidr: &str) -> FakeIpPool {
-        FakeIpPool::new(IpCidr::parse(cidr).unwrap()).unwrap()
+        FakeIpPool::with_size(IpCidr::parse(cidr).unwrap(), STORE_SIZE).unwrap()
     }
 
     fn ip(text: &str) -> IpAddr {
@@ -315,84 +293,85 @@ mod tests {
         let pool = pool("192.168.0.1/29");
         assert_eq!(pool.gateway(), ip("192.168.0.1"));
         assert_eq!(pool.broadcast(), ip("192.168.0.7"));
-        let first = pool.lookup("foo.com").unwrap();
+        let first = pool.lookup("foo.com");
         assert_eq!(first, ip("192.168.0.4"));
-        assert_eq!(pool.lookup("foo.com"), Some(first));
-        assert_eq!(pool.lookup("FOO.com"), Some(first));
+        assert_eq!(pool.lookup("foo.com"), first);
+        assert_eq!(pool.lookup("FOO.com"), first);
         assert_eq!(pool.look_back(first).as_deref(), Some("foo.com"));
         assert!(pool.exists(first));
-        assert_eq!(pool.lookup("bar.com").unwrap(), ip("192.168.0.5"));
+        assert_eq!(pool.lookup("bar.com"), ip("192.168.0.5"));
     }
 
     #[test]
     fn the_range_wraps_and_recycles_the_oldest_address() {
         let pool = pool("192.168.0.1/29");
-        let a = pool.lookup("a.com").unwrap();
-        let b = pool.lookup("b.com").unwrap();
-        let c = pool.lookup("c.com").unwrap();
+        let a = pool.lookup("a.com");
+        let b = pool.lookup("b.com");
+        let c = pool.lookup("c.com");
         assert_eq!(
             (a, b, c),
             (ip("192.168.0.4"), ip("192.168.0.5"), ip("192.168.0.6"))
         );
-        let d = pool.lookup("d.com").unwrap();
+        let d = pool.lookup("d.com");
         assert_eq!(d, ip("192.168.0.4"));
         assert_eq!(pool.look_back(d).as_deref(), Some("d.com"));
-        assert_ne!(pool.lookup("a.com"), Some(a));
+        assert_ne!(pool.lookup("a.com"), a);
     }
 
     #[test]
     fn cycling_reuses_the_first_address_for_the_next_host() {
         let pool = pool("192.168.0.16/28");
-        let foo = pool.lookup("foo.com").unwrap();
-        let bar = pool.lookup("bar.com").unwrap();
+        let foo = pool.lookup("foo.com");
+        let bar = pool.lookup("bar.com");
         for i in 0..9 {
             pool.lookup(&format!("{i}.com"));
         }
-        let baz = pool.lookup("baz.com").unwrap();
+        let baz = pool.lookup("baz.com");
         assert_eq!(baz, foo);
-        assert_eq!(pool.lookup("foo.com"), Some(bar));
+        assert_eq!(pool.lookup("foo.com"), bar);
     }
 
     #[test]
     fn a_small_store_forgets_the_least_recent_host() {
         let pool = FakeIpPool::with_size(IpCidr::parse("192.168.0.1/24").unwrap(), 2).unwrap();
-        let first = pool.lookup("foo.com").unwrap();
+        let first = pool.lookup("foo.com");
         pool.lookup("bar.com");
         pool.lookup("baz.com");
-        assert_ne!(pool.lookup("foo.com"), Some(first));
+        assert_ne!(pool.lookup("foo.com"), first);
     }
 
     #[test]
     fn a_hot_host_survives_a_small_store() {
         let pool = FakeIpPool::with_size(IpCidr::parse("192.168.0.1/24").unwrap(), 2).unwrap();
-        let foo = pool.lookup("foo.com").unwrap();
-        let baz = pool.lookup("baz.com").unwrap();
+        let foo = pool.lookup("foo.com");
+        let baz = pool.lookup("baz.com");
         pool.lookup("foo.com");
-        let bar = pool.lookup("bar.com").unwrap();
+        let bar = pool.lookup("bar.com");
         assert!(pool.look_back(foo).is_some());
         assert!(pool.look_back(baz).is_none());
         assert!(pool.look_back(bar).is_some());
-        assert_ne!(pool.lookup("baz.com"), Some(baz));
+        assert_ne!(pool.lookup("baz.com"), baz);
     }
 
     #[test]
     fn a_fresh_allocation_does_not_overwrite_adopted_mappings() {
         let ipnet = IpCidr::parse("192.168.0.1/24").unwrap();
         let old = FakeIpPool::with_size(ipnet, 10).unwrap();
-        let foo = old.lookup("foo.com").unwrap();
-        let bar = old.lookup("bar.com").unwrap();
+        let foo = old.lookup("foo.com");
+        let bar = old.lookup("bar.com");
         let new = FakeIpPool::with_size(ipnet, 10).unwrap();
         new.adopt(&old);
-        let baz = new.lookup("baz.com").unwrap();
+        let baz = new.lookup("baz.com");
         assert!(baz != foo && baz != bar);
-        assert_eq!(new.lookup("foo.com"), Some(foo));
+        assert_eq!(new.lookup("foo.com"), foo);
         assert_eq!(new.look_back(foo).as_deref(), Some("foo.com"));
     }
 
     #[test]
     fn too_small_a_range_is_refused() {
-        assert!(FakeIpPool::new(IpCidr::parse("192.168.0.1/30").unwrap()).is_err());
-        assert!(FakeIpPool::new(IpCidr::parse("192.168.0.1/29").unwrap()).is_ok());
+        let sized = |cidr| FakeIpPool::with_size(IpCidr::parse(cidr).unwrap(), STORE_SIZE);
+        assert!(sized("192.168.0.1/30").is_err());
+        assert!(sized("192.168.0.1/29").is_ok());
     }
 
     #[test]
@@ -421,8 +400,8 @@ mod tests {
         for pool in [v4, v6] {
             let _guard = lock(&pool.state);
             let sample = resolver.memory_usage();
-            assert_eq!(sample.fake_ip_v4.is_some(), pool.v6);
-            assert_eq!(sample.fake_ip_v6.is_some(), !pool.v6);
+            assert_eq!(sample.fake_ip_v4.is_some(), !pool.network.is_ipv4());
+            assert_eq!(sample.fake_ip_v6.is_some(), pool.network.is_ipv4());
             assert!(sample.fake_ip_storage_bytes.is_none());
             assert_eq!(sample.main_cache, expected.main_cache);
             assert_eq!(sample.cache_entries, expected.cache_entries);
@@ -432,32 +411,32 @@ mod tests {
     #[test]
     fn ipv6_pools_allocate_too() {
         let pool = pool("fdfe:dcba:9876::1/64");
-        assert_eq!(pool.lookup("v6.com").unwrap(), ip("fdfe:dcba:9876::4"));
+        assert_eq!(pool.lookup("v6.com"), ip("fdfe:dcba:9876::4"));
     }
 
     #[test]
     fn flush_restarts_the_allocation() {
         let pool = pool("198.18.0.1/16");
-        let first = pool.lookup("a.com").unwrap();
+        let first = pool.lookup("a.com");
         pool.lookup("b.com");
         pool.flush();
         assert!(pool.look_back(first).is_none());
-        assert_eq!(pool.lookup("c.com"), Some(first));
+        assert_eq!(pool.lookup("c.com"), first);
     }
 
     #[test]
     fn a_snapshot_brings_back_the_mappings_and_the_cursor() {
         let old = pool("198.18.0.1/16");
-        let a = old.lookup("a.com").unwrap();
-        let b = old.lookup("b.com").unwrap();
+        let a = old.lookup("a.com");
+        let b = old.lookup("b.com");
         let (_, snapshot) = old.pending().unwrap();
 
         let new = pool("198.18.0.1/16");
         assert!(new.restore(&snapshot));
         assert!(new.pending().is_none());
         assert_eq!(new.look_back(a).as_deref(), Some("a.com"));
-        assert_eq!(new.lookup("b.com"), Some(b));
-        assert_eq!(new.lookup("c.com"), Some(ip("198.18.0.6")));
+        assert_eq!(new.lookup("b.com"), b);
+        assert_eq!(new.lookup("c.com"), ip("198.18.0.6"));
     }
 
     #[test]
@@ -484,7 +463,7 @@ mod tests {
 
         let other = pool("198.19.0.1/16");
         assert!(!other.restore(&bytes));
-        assert_eq!(other.lookup("a.com"), Some(ip("198.19.0.4")));
+        assert_eq!(other.lookup("a.com"), ip("198.19.0.4"));
 
         let same = pool("198.18.0.1/16");
         assert!(!same.restore(&bytes[..bytes.len() - 1]));
@@ -510,34 +489,34 @@ mod tests {
         assert!(read.restore(&bytes));
         assert_eq!(read.look_back(first).as_deref(), Some("c.com"));
         assert_eq!(read.look_back(second), None);
-        assert_eq!(read.lookup("c.com"), Some(first));
+        assert_eq!(read.lookup("c.com"), first);
         for gone in ["a.com", "b.com"] {
-            assert_ne!(read.lookup(gone), Some(first), "{gone}");
+            assert_ne!(read.lookup(gone), first, "{gone}");
         }
     }
 
     #[test]
     fn adopting_from_another_range_keeps_only_the_addresses_this_one_hands_out() {
         let old = pool("198.18.1.0/24");
-        let inside = old.lookup("inside.test").unwrap();
+        let inside = old.lookup("inside.test");
         let wider = pool("198.18.0.1/16");
         wider.adopt(&old);
-        assert_eq!(wider.lookup("inside.test"), Some(inside));
+        assert_eq!(wider.lookup("inside.test"), inside);
         let moved = pool("198.19.0.1/16");
         moved.adopt(&old);
         assert!(moved.look_back(inside).is_none());
-        let fresh = moved.lookup("inside.test").unwrap();
+        let fresh = moved.lookup("inside.test");
         assert!(moved.is_fake(fresh), "{fresh} is outside the new range");
     }
 
     #[test]
     fn adopt_keeps_the_mappings_and_the_cursor() {
         let old = pool("198.18.0.1/16");
-        let a = old.lookup("a.com").unwrap();
+        let a = old.lookup("a.com");
         let new = pool("198.18.0.1/16");
         new.adopt(&old);
-        assert_eq!(new.lookup("a.com"), Some(a));
-        assert_eq!(new.lookup("b.com"), Some(ip("198.18.0.5")));
+        assert_eq!(new.lookup("a.com"), a);
+        assert_eq!(new.lookup("b.com"), ip("198.18.0.5"));
     }
 
     #[test]
@@ -548,10 +527,10 @@ mod tests {
             pool.broadcast(),
             ip("ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff")
         );
-        let first = pool.lookup("a.test").unwrap();
-        let second = pool.lookup("b.test").unwrap();
-        let third = pool.lookup("c.test").unwrap();
-        let fourth = pool.lookup("d.test").unwrap();
+        let first = pool.lookup("a.test");
+        let second = pool.lookup("b.test");
+        let third = pool.lookup("c.test");
+        let fourth = pool.lookup("d.test");
         assert_eq!(first, ip("ffff:ffff:ffff:ffff:ffff:ffff:ffff:fffc"));
         assert_eq!(second, ip("ffff:ffff:ffff:ffff:ffff:ffff:ffff:fffd"));
         assert_eq!(third, ip("ffff:ffff:ffff:ffff:ffff:ffff:ffff:fffe"));
@@ -559,7 +538,7 @@ mod tests {
 
         // Even if internal offset were equal to u128::MAX, lookup must wrap to first without panic.
         lock(&pool.state).offset = u128::MAX;
-        assert_eq!(pool.lookup("e.test"), Some(first));
+        assert_eq!(pool.lookup("e.test"), first);
 
         // A corrupted snapshot claiming offset == last (u128::MAX) must be rejected.
         let mut bad_snapshot = SNAPSHOT_MAGIC.to_vec();

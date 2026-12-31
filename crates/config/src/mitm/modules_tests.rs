@@ -587,3 +587,16 @@ fn only_the_rule_sets_a_module_brought_are_marked_as_its_own() {
     let kept = profile(&own, BTreeMap::new()).rule_providers.remove(0);
     assert!(!kept.from_module, "{kept:?}");
 }
+
+#[test]
+fn only_the_first_module_of_a_name_is_read_from_its_path() {
+    let section = |modules: &str| -> Map {
+        let text = format!("enable: true\nmodules:\n{modules}");
+        crate::yaml::parse_document(&text).unwrap().root
+    };
+    let twice = section("  - {name: m, path: a.sgmodule}\n  - {name: m, path: b.sgmodule}\n");
+    let named = [("m".to_owned(), "a.sgmodule".to_owned())];
+    assert_eq!(module_paths(&twice), named);
+    let inline = section("  - {name: m, text: '#!name=m'}\n  - {name: m, path: b.sgmodule}\n");
+    assert_eq!(module_paths(&inline), []);
+}

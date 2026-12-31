@@ -1,16 +1,9 @@
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
-use concord_netstack::wire::DropReason;
-
 #[derive(Default)]
 pub struct StackStats {
     pub(crate) rx_packets: AtomicU64,
-    pub(crate) rx_malformed: AtomicU64,
-    pub(crate) rx_fragments: AtomicU64,
-    pub(crate) rx_checksum: AtomicU64,
-    pub(crate) rx_unsupported: AtomicU64,
-    pub(crate) rx_martian: AtomicU64,
-    pub(crate) rx_handoff: AtomicU64,
+    pub(crate) rx_dropped: AtomicU64,
     pub(crate) tcp_active: AtomicUsize,
     pub(crate) tcp_accepted: AtomicU64,
     pub(crate) tcp_refused: AtomicU64,
@@ -50,27 +43,15 @@ pub(crate) fn report(gauge: &AtomicUsize, last: &mut usize, now: usize) {
 }
 
 impl StackStats {
-    pub(crate) fn count_drop(&self, reason: DropReason) {
-        let counter = match reason {
-            DropReason::Malformed => &self.rx_malformed,
-            DropReason::Fragment => &self.rx_fragments,
-            DropReason::Checksum => &self.rx_checksum,
-            DropReason::Unsupported => &self.rx_unsupported,
-            DropReason::Martian => &self.rx_martian,
-        };
-        counter.fetch_add(1, Ordering::Relaxed);
+    pub(crate) fn count_drop(&self) {
+        self.rx_dropped.fetch_add(1, Ordering::Relaxed);
     }
 
     pub fn snapshot(&self) -> StatsSnapshot {
         let load = |counter: &AtomicU64| counter.load(Ordering::Relaxed);
         StatsSnapshot {
             rx_packets: load(&self.rx_packets),
-            rx_dropped: load(&self.rx_malformed)
-                + load(&self.rx_fragments)
-                + load(&self.rx_checksum)
-                + load(&self.rx_unsupported)
-                + load(&self.rx_martian)
-                + load(&self.rx_handoff),
+            rx_dropped: load(&self.rx_dropped),
             tcp_active: self.tcp_active.load(Ordering::Relaxed),
             tcp_accepted: load(&self.tcp_accepted),
             tcp_refused: load(&self.tcp_refused),

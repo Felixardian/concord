@@ -24,7 +24,7 @@ pub struct Tables {
 
 impl Tables {
     #[cfg(unix)]
-    pub fn read(excluded: &[String]) -> Self {
+    pub fn read(excluded: Vec<String>) -> Self {
         let mut subnets = Vec::new();
         let mut local = Vec::new();
         let mut named: Vec<(String, Vec<IpAddr>)> = Vec::new();
@@ -57,20 +57,25 @@ impl Tables {
             subnets,
             interfaces,
             local,
-            default: super::default_interface(excluded),
-            excluded: excluded.to_vec(),
+            default: super::default_interface(&excluded),
+            excluded,
         }
     }
 
     #[cfg(windows)]
-    pub fn read(excluded: &[String]) -> Self {
-        let adapters = super::win::adapters();
+    pub fn read(excluded: Vec<String>) -> Self {
+        let mut adapters = super::win::every_adapter();
+        let local = adapters
+            .iter()
+            .flat_map(|adapter| adapter.info.addrs.iter().copied())
+            .collect();
+        adapters.retain(|adapter| !adapter.loopback);
         Self {
             subnets: super::win::subnets(&adapters),
+            local,
+            default: super::win::default_among(&adapters, &excluded),
             interfaces: adapters.into_iter().map(|adapter| adapter.info).collect(),
-            local: super::win::local_addrs(),
-            default: super::default_interface(excluded),
-            excluded: excluded.to_vec(),
+            excluded,
         }
     }
 
@@ -208,7 +213,7 @@ mod tests {
         } else {
             "lo"
         };
-        let read = Tables::read(&[]);
+        let read = Tables::read(Vec::new());
         assert!(read.subnets.iter().any(|subnet| subnet.name == loopback
             && subnet.addr == IpAddr::from([127, 0, 0, 1])
             && subnet.prefix == 8));

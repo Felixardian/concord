@@ -610,14 +610,3 @@ pub enum CoreEvent {
         change: StateChangeKind,
     },
 }
-
-/// A result for each proxy tested, then `Done`.
-#[derive(Clone, Debug, PartialEq)]
-pub enum DelayRunEvent {
-    Result {
-        name: String,
-        url: String,
-        value: i32,
-    },
-    Done,
-}

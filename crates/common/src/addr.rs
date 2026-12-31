@@ -65,13 +65,6 @@ impl Address {
             Address::Domain(host, _) => host.to_string(),
         }
     }
-
-    pub fn with_port(&self, port: u16) -> Self {
-        match self {
-            Address::Socket(addr) => Address::Socket(SocketAddr::new(addr.ip(), port)),
-            Address::Domain(host, _) => Address::Domain(host.clone(), port),
-        }
-    }
 }
 
 impl fmt::Display for Address {

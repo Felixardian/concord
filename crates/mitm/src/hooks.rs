@@ -134,7 +134,7 @@ fn dns_answer(done: &Value) -> Result<DnsScriptAnswer, ScriptError> {
             .get("ttl")
             .and_then(Value::as_f64)
             .filter(|seconds| *seconds > 0.0 && seconds.is_finite())
-            .map(Duration::from_secs_f64);
+            .map(|seconds| Duration::from_secs_f64(seconds.min(f64::from(u32::MAX))));
         return Ok(match ips.is_empty() {
             true => DnsScriptAnswer::Resolve,
             false => DnsScriptAnswer::Addresses { ips, ttl },

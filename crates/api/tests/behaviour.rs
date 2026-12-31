@@ -21,6 +21,7 @@ use concord_proto::types::*;
 use concord_proto::{ApiError, ErrorData};
 use concord_test_support::{free_port, port_to_bind_later};
 use futures_util::StreamExt;
+use futures_util::stream::BoxStream;
 use serde_json::{Value, json};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream, UdpSocket};
@@ -1421,7 +1422,7 @@ async fn a_pick_moves_the_route_and_the_watchers_hear_about_it_only_while_they_w
         .await
         .unwrap();
     assert_eq!(
-        rig.bus.topic_counts()[2],
+        rig.bus.subscribers(),
         2,
         "two subscribers on the route topic"
     );
@@ -1445,7 +1446,6 @@ async fn a_pick_moves_the_route_and_the_watchers_hear_about_it_only_while_they_w
 
     drop(route);
     drop(proxies);
-    assert_eq!(rig.bus.topic_counts()[2], 0);
     assert_eq!(rig.bus.subscribers(), 0);
     rig.finish().await;
 }
@@ -3037,28 +3037,32 @@ async fn a_smart_redial_that_fails_through_every_member_is_watched_as_one_failur
     rig.finish().await;
 }
 
-fn run_delays(rig: &Rig, names: &[&str], url: &str, timeout: u64) -> EventStream<DelayRunEvent> {
+fn run_delays(
+    rig: &Rig,
+    names: &[&str],
+    url: &str,
+    timeout: u64,
+) -> BoxStream<'static, (String, i32)> {
     let named = |name: &&str| (name.to_string(), DelayTarget::Named);
     let targets = names.iter().map(named).collect();
     let url = Some(url.to_owned());
     rig.control
-        .delay_run_of(targets, url, StatusRanges::default(), timeout, None)
+        .delay_run_of(targets, url, StatusRanges::default(), timeout, names.len())
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_delay_run_reports_each_proxy_then_done_and_stops_when_dropped() {
+async fn a_delay_run_reports_each_proxy_then_ends_and_stops_when_dropped() {
     let rig = Rig::new().await;
     rig.write_config("rules:\n  - MATCH,DIRECT\n");
     rig.apply().await.unwrap();
 
     let mut events = run_delays(&rig, &["DIRECT", "REJECT"], "http://127.0.0.1:1/x", 1000);
     let mut seen = Vec::new();
-    while let DelayRunEvent::Result { name, .. } = next(&mut events).await {
+    while let Some((name, _)) = timeout(PATIENCE, events.next()).await.unwrap() {
         seen.push(name);
     }
     seen.sort();
     assert_eq!(seen, ["DIRECT", "REJECT"]);
-    assert!(events.next().await.is_none());
 
     let stuck = hanging_server().await;
     let closed = Arc::new(AtomicBool::new(false));
@@ -3157,11 +3161,9 @@ async fn after_a_shutdown_a_started_core_serves_its_port_and_finishes_a_delay_ru
     assert_eq!(&echoed, b"again");
 
     let mut events = run_delays(&rig, &["DIRECT"], "http://127.0.0.1:1/x", 1000);
-    assert!(matches!(
-        next(&mut events).await,
-        DelayRunEvent::Result { .. }
-    ));
-    assert!(matches!(next(&mut events).await, DelayRunEvent::Done));
+    let (name, _) = timeout(PATIENCE, events.next()).await.unwrap().unwrap();
+    assert_eq!(name, "DIRECT");
+    assert!(timeout(PATIENCE, events.next()).await.unwrap().is_none());
     rig.finish().await;
 }
 

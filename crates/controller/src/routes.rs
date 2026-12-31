@@ -2,10 +2,10 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
 
-use concord_api::{Control, ControlService, DelayTarget, Delivery, Origin, Reload};
+use concord_api::{Control, ControlService, DelayTarget, Origin, Reload};
 use concord_common::Tasks;
 use concord_proto::types::{
-    ConnectionCloseParams, DelayRunEvent, DnsQueryParams, Empty, ProviderKind, ProxyGroupsParams,
+    ConnectionCloseParams, DnsQueryParams, Empty, ProviderKind, ProxyGroupsParams,
     ProxySelectParams, ProxyStatesParams,
 };
 use concord_proto::{ApiError, ErrorData, MAX_MESSAGE};
@@ -294,21 +294,13 @@ impl Routes {
             _ => return error(StatusCode::GATEWAY_TIMEOUT, ALL_TIMED_OUT),
         };
         let url = query(request.uri(), "url");
-        let mut events = self.control.delay_run_of(
-            targets,
-            url,
-            expected,
-            timeout,
-            Some(GROUP_DELAY_CONCURRENCY),
-        );
+        let mut results =
+            self.control
+                .delay_run_of(targets, url, expected, timeout, GROUP_DELAY_CONCURRENCY);
         let mut delays: HashMap<String, i32> = HashMap::new();
-        while let Some(Delivery::Event { data, .. }) = events.next().await {
-            match data {
-                DelayRunEvent::Result { name, value, .. } if value > 0 => {
-                    delays.insert(name, value);
-                }
-                DelayRunEvent::Result { .. } => {}
-                DelayRunEvent::Done => break,
+        while let Some((name, delay)) = results.next().await {
+            if delay > 0 {
+                delays.insert(name, delay);
             }
         }
         if delays.is_empty() {
@@ -490,7 +482,7 @@ impl Routes {
         match self.control.dns_query(params).await {
             Ok(result) => json(&shapes::dns(&result)),
             Err(err) if matches!(err.data, ErrorData::InvalidParams { .. }) => {
-                error(StatusCode::BAD_REQUEST, "invalid query type")
+                error(StatusCode::BAD_REQUEST, &err.message)
             }
             Err(err) => error(StatusCode::INTERNAL_SERVER_ERROR, &err.message),
         }
@@ -605,7 +597,7 @@ impl Routes {
 
 /// `groupbase.go:259`.
 const ALL_TIMED_OUT: &str = "get delay: all proxies timeout";
-const GROUP_DELAY_CONCURRENCY: u32 = 10;
+const GROUP_DELAY_CONCURRENCY: usize = 10;
 
 fn method_not_allowed() -> Response<Body> {
     empty(StatusCode::METHOD_NOT_ALLOWED)

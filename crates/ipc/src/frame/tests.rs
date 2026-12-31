@@ -1,6 +1,13 @@
 use std::pin::Pin;
+use std::sync::Arc;
 use std::task::{Context, Poll};
 
+use concord_api::{Control, ControlOptions, EventBus};
+use concord_engine::{Engine, EngineConfig, HostProfile};
+use concord_message::ServerConfig;
+use concord_platform::NativePlatform;
+use concord_rpc::Server;
+use serde_json::{Value, json};
 use tokio::io::{DuplexStream, duplex};
 
 use super::*;
@@ -8,7 +15,12 @@ use super::*;
 const MAX: u64 = 1024;
 
 fn halves(stream: DuplexStream) -> (FramedReader<DuplexStream>, FramedWriter<DuplexStream>) {
-    FramedChannel::with_limit(stream, MAX).split()
+    FramedChannel {
+        io: stream,
+        max_read: MAX,
+        max_write: MAX,
+    }
+    .split()
 }
 
 fn framed(payload: &[u8]) -> Vec<u8> {
@@ -266,4 +278,45 @@ async fn digits_dial_a_loopback_port_and_anything_else_a_socket() {
 
     assert!(dial("999999").await.is_err());
     assert!(dial("/definitely/not/a/socket").await.is_err());
+}
+
+#[tokio::test]
+async fn a_message_above_the_limit_is_answered_with_payload_too_large_and_the_stream_stays_in_step()
+{
+    let bus = EventBus::new();
+    let engine = Engine::new(EngineConfig {
+        sink: bus.clone(),
+        host: HostProfile::native(),
+        platform: Arc::new(NativePlatform::new()),
+    });
+    let config = ServerConfig {
+        max_message: MAX,
+        ..ServerConfig::default()
+    };
+    let server = Server::with_config(Control::new(engine, bus, ControlOptions::default()), config);
+    let (near, far) = duplex(64 * 1024);
+    let core = FramedChannel {
+        io: near,
+        max_read: MAX,
+        max_write: MAX_REPLY,
+    };
+    tokio::spawn(async move { server.serve(core).await });
+    let (mut read, mut write) = FramedChannel::host(far).split();
+    let mut answer_to = async |message: Vec<u8>| -> Value {
+        write.send(message).await.ok().unwrap();
+        match read.recv().await.unwrap() {
+            Some(Incoming::Message(answer)) => serde_json::from_slice(&answer).unwrap(),
+            other => panic!("no answer: {other:?}"),
+        }
+    };
+
+    let answer = answer_to(vec![b'x'; usize::try_from(MAX).unwrap() + 1]).await;
+    assert_eq!(answer["id"], Value::Null, "{answer}");
+    assert_eq!(answer["error"]["data"]["kind"], "payload_too_large");
+    assert_eq!(answer["error"]["data"]["limit"], MAX);
+    let hello = json!({"jsonrpc": "2.0", "id": 1, "method": "core.hello", "params": {
+        "protocol": {"min": 1, "max": 1}, "client": {"name": "test", "version": "0"}}});
+    let answer = answer_to(hello.to_string().into_bytes()).await;
+    assert_eq!(answer["id"], 1, "{answer}");
+    assert!(answer["result"].is_object(), "{answer}");
 }

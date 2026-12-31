@@ -368,7 +368,6 @@ pub(crate) enum SlotEvent<'a> {
     },
     Start(StartRequest<'a>),
     RegisterLaunch {
-        id: u64,
         generation: u64,
         launch: Arc<Launch>,
     },
@@ -389,7 +388,6 @@ pub(crate) enum SlotEvent<'a> {
         lease: &'a AtomicBool,
     },
     Fail {
-        attempt_id: u64,
         generation: u64,
         reason: ExitReason,
     },

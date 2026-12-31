@@ -53,26 +53,6 @@ pub enum Step<'p> {
     },
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct Demands {
-    pub domain: bool,
-    pub ip: bool,
-    pub resolve_ip: bool,
-    pub process: bool,
-    /// Some rule reads an HTTP request: URL-REGEX or USER-AGENT.
-    pub http: bool,
-}
-
-impl Demands {
-    pub(crate) fn merge(&mut self, other: Demands) {
-        self.domain |= other.domain;
-        self.ip |= other.ip;
-        self.resolve_ip |= other.resolve_ip;
-        self.process |= other.process;
-        self.http |= other.http;
-    }
-}
-
 #[derive(Clone, Copy)]
 pub struct MatchCtx<'a> {
     pub geo: &'a GeoStore,
@@ -164,11 +144,11 @@ pub struct RouteProgram {
     pub(crate) progs: Box<[Prog]>,
     pub(crate) sub_rule_names: Box<[Box<str>]>,
     pub(crate) targets: Box<[Box<str>]>,
-    pub(crate) rule_sets: Box<[(Arc<RuleSetHandle>, bool, bool)]>,
-    /// The sets among `rule_sets` that are or may turn out classical, once each: only their
-    /// contents can ask for the HTTP request.
+    /// The rule sets that are or may turn out classical, once each: only their contents can
+    /// ask for the HTTP request.
     pub(crate) classical: Box<[Arc<RuleSetHandle>]>,
-    pub(crate) demands: Demands,
+    /// Some rule reads an HTTP request: URL-REGEX or USER-AGENT.
+    pub(crate) http: bool,
     pub(crate) deferred_geo: Box<[GeoFile]>,
     /// The rule scripts by the index `Node::Script` names them with.
     pub(crate) scripts: Box<[Box<str>]>,
@@ -267,26 +247,9 @@ impl RouteProgram {
         &self.deferred_geo
     }
 
-    pub fn demands(&self) -> Demands {
-        let mut demands = self.demands;
-        for (handle, src, resolves) in self.rule_sets.iter() {
-            let mut inner = handle.load().demands();
-            if *src {
-                inner.ip = false;
-            }
-            inner.resolve_ip &= *resolves;
-            demands.merge(inner);
-        }
-        demands
-    }
-
-    /// As `demands().http`, asking only the sets whose contents can change it.
+    /// Whether a rule of its own or of one of its sets reads an HTTP request.
     pub fn reads_http(&self) -> bool {
-        self.demands.http
-            || self
-                .classical
-                .iter()
-                .any(|handle| handle.load().demands().http)
+        self.http || self.classical.iter().any(|set| set.load().reads_http())
     }
 
     pub fn rule_at(&self, rule: RuleRef) -> RuleInfo<'_> {

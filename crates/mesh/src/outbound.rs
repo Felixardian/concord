@@ -700,7 +700,7 @@ mod tests {
         for udp in [false, true] {
             let tasks = Tasks::current(Default::default(), Default::default());
             let slot = TailnetSlot::new_for_unit(Tailnet::ephemeral());
-            let (attempt, node_tasks) = Attempt::new(1, &tasks);
+            let (attempt, node_tasks) = Attempt::new(&tasks);
             attempt.node.launch(|| TestNode::idle().ready()).unwrap();
             assert!(matches!(
                 slot.apply(SlotEvent::Start(StartRequest {
@@ -784,7 +784,7 @@ mod tests {
             for entry in ["connect", "associate", "resolve_udp", "answer"] {
                 let tasks = Tasks::current(Default::default(), Default::default());
                 let slot = TailnetSlot::new_for_unit(Tailnet::ephemeral());
-                let (attempt, _node_tasks) = Attempt::new(1, &tasks);
+                let (attempt, _node_tasks) = Attempt::new(&tasks);
                 attempt.node.launch(|| TestNode::idle().ready()).unwrap();
                 assert!(matches!(
                     slot.apply(SlotEvent::Start(StartRequest {
@@ -890,7 +890,7 @@ mod tests {
     async fn forwarded_udp_waited_name_and_socket_keep_their_admission() {
         let tasks = Tasks::current(Default::default(), Default::default());
         let old = TailnetSlot::new_for_unit(Tailnet::ephemeral());
-        let (previous, _) = Attempt::new(1, &tasks);
+        let (previous, _) = Attempt::new(&tasks);
         let start = |attempt| {
             SlotEvent::Start(StartRequest {
                 attempt,
@@ -909,7 +909,7 @@ mod tests {
             layers: vec![old.view().snapshot.clone()],
             names: vec!["corp.test".into()],
         })));
-        let (attempt, node_tasks) = Attempt::new(2, &tasks);
+        let (attempt, node_tasks) = Attempt::new(&tasks);
         let stop = CancellationToken::new();
         let ip = [10, 99, 0, 11];
         let tunnel = wire_tunnel(&slot, &attempt, &node_tasks, &stop, Some(answer_with(ip)));
@@ -1011,7 +1011,8 @@ mod tests {
             [first, retry].map(|r| r.err().map(|e| e.kind())),
             [Some(io::ErrorKind::AddrNotAvailable); 2]
         );
-        node.send(&mut PacketBuf::from_slice(b"port"), &hint.with_port(54))
+        let other_port = Address::new(&hint.host_string(), 54);
+        node.send(&mut PacketBuf::from_slice(b"port"), &other_port)
             .await
             .unwrap();
         node.send(
@@ -1031,7 +1032,7 @@ mod tests {
     async fn cached_udp_names_keep_their_admission_when_a_subnet_is_withdrawn() {
         let tasks = Tasks::current(Default::default(), Default::default());
         let slot = TailnetSlot::new_for_unit(Tailnet::ephemeral());
-        let (attempt, node_tasks) = Attempt::new(1, &tasks);
+        let (attempt, node_tasks) = Attempt::new(&tasks);
         let stop = CancellationToken::new();
         let ip = [10, 99, 0, 11];
         let tunnel = wire_tunnel(&slot, &attempt, &node_tasks, &stop, Some(answer_with(ip)));
@@ -1099,7 +1100,7 @@ mod tests {
         const NO_ROUTES: &str = r#""peers":[{"id":"r","addrs":["100.64.0.3"]}]"#;
         let tasks = Tasks::current(Default::default(), Default::default());
         let slot = TailnetSlot::new_for_unit(Tailnet::ephemeral());
-        let (attempt, node_tasks) = Attempt::new(1, &tasks);
+        let (attempt, node_tasks) = Attempt::new(&tasks);
         let stop = CancellationToken::new();
         let tunnel = wire_tunnel_for_attempt(&slot, &attempt, &node_tasks, &stop);
         let _ = slot.apply(SlotEvent::Start(StartRequest {
@@ -1159,7 +1160,7 @@ mod tests {
     async fn the_first_name_verdict_survives_an_answer_published_before_poll() {
         let tasks = Tasks::current(Default::default(), Default::default());
         let slot = TailnetSlot::new_for_unit(Tailnet::ephemeral());
-        let (attempt, node_tasks) = Attempt::new(1, &tasks);
+        let (attempt, node_tasks) = Attempt::new(&tasks);
         let stop = CancellationToken::new();
         let handler = answer_with([203, 0, 113, 9]);
         let tunnel = wire_tunnel(&slot, &attempt, &node_tasks, &stop, Some(handler));
@@ -1229,7 +1230,7 @@ mod tests {
         ] {
             let tasks = Tasks::current(Default::default(), Default::default());
             let slot = TailnetSlot::new_for_unit(Tailnet::ephemeral());
-            let (attempt, node_tasks) = Attempt::new(1, &tasks);
+            let (attempt, node_tasks) = Attempt::new(&tasks);
             let handler: DnsHandler = Arc::new(move |query, reply| {
                 let mut message = Message::from_vec(query).unwrap();
                 let asked = message.queries[0].clone();
@@ -1299,7 +1300,7 @@ mod tests {
 
         let tasks = Tasks::current(Default::default(), Default::default());
         let slot = TailnetSlot::new_for_unit(Tailnet::ephemeral());
-        let (attempt, node_tasks) = Attempt::new(1, &tasks);
+        let (attempt, node_tasks) = Attempt::new(&tasks);
         attempt.node.launch(|| TestNode::idle().ready()).unwrap();
         assert!(matches!(
             slot.apply(SlotEvent::Start(StartRequest {
@@ -1393,7 +1394,7 @@ mod tests {
     async fn a_profile_lookup_concord_rejected_is_not_a_peer_refusing() {
         let tasks = Tasks::current(Default::default(), Default::default());
         let slot = TailnetSlot::new_for_unit(Tailnet::ephemeral());
-        let (attempt, node_tasks) = Attempt::new(1, &tasks);
+        let (attempt, node_tasks) = Attempt::new(&tasks);
         attempt.node.launch(|| TestNode::idle().ready()).unwrap();
         assert!(matches!(
             slot.apply(SlotEvent::Start(StartRequest {
@@ -1450,7 +1451,7 @@ mod tests {
             DirReceipts::default(),
             tasks.clone(),
         );
-        let (attempt, node_tasks) = Attempt::new(1, &tasks);
+        let (attempt, node_tasks) = Attempt::new(&tasks);
         assert!(attempt.node.launch(|| TestNode::idle().ready()).is_some());
         assert!(matches!(
             slot.apply(SlotEvent::Start(StartRequest {
@@ -1583,7 +1584,7 @@ mod tests {
             DirReceipts::default(),
             tasks.clone(),
         );
-        let (a_attempt, _) = Attempt::new(1, &tasks);
+        let (a_attempt, _) = Attempt::new(&tasks);
         let _ = slot_a.apply(SlotEvent::Start(StartRequest {
             attempt: a_attempt.clone(),
             gen_env: GenerationEnv::new(test_env(), SockOpts::default()),
@@ -1607,7 +1608,7 @@ mod tests {
             tasks.clone(),
         );
         let _ = slot_b.apply(SlotEvent::Adopt(frozen_a));
-        let (b_attempt, node_tasks) = Attempt::new(2, &tasks);
+        let (b_attempt, node_tasks) = Attempt::new(&tasks);
         assert!(b_attempt.node.launch(|| TestNode::idle().ready()).is_some());
         let _ = slot_b.apply(SlotEvent::Start(StartRequest {
             attempt: b_attempt.clone(),
@@ -1802,7 +1803,7 @@ mod tests {
             DirReceipts::default(),
             tasks.clone(),
         );
-        let (a_attempt, _) = Attempt::new(1, &tasks);
+        let (a_attempt, _) = Attempt::new(&tasks);
         let _ = slot_a.apply(SlotEvent::Start(StartRequest {
             attempt: a_attempt.clone(),
             gen_env: GenerationEnv::new(test_env(), SockOpts::default()),
@@ -1822,7 +1823,7 @@ mod tests {
             tasks.clone(),
         );
         let _ = slot.apply(SlotEvent::Adopt(frozen_a));
-        let (attempt, node_tasks) = Attempt::new(2, &tasks);
+        let (attempt, node_tasks) = Attempt::new(&tasks);
         let mock_state = Arc::new(TestState::default());
         let sent_dsts: Arc<Mutex<Vec<[u8; 4]>>> = Arc::new(Mutex::new(Vec::new()));
         *lock(&mock_state.on_send) = Some(Box::new({
@@ -1915,7 +1916,7 @@ mod tests {
             tasks.clone(),
         );
         let _ = slot_g.apply(SlotEvent::Adopt(slot.retire()));
-        let (attempt_g, node_tasks_g) = Attempt::new(3, &tasks);
+        let (attempt_g, node_tasks_g) = Attempt::new(&tasks);
         assert!(attempt_g.node.launch(|| TestNode::idle().ready()).is_some());
         let _ = slot_g.apply(SlotEvent::Start(StartRequest {
             attempt: attempt_g.clone(),
@@ -1943,7 +1944,7 @@ mod tests {
             tasks.clone(),
         );
         let _ = slot_refuse.apply(SlotEvent::Adopt(frozen_g));
-        let (attempt_r, node_tasks_r) = Attempt::new(4, &tasks);
+        let (attempt_r, node_tasks_r) = Attempt::new(&tasks);
         assert!(attempt_r.node.launch(|| TestNode::idle().ready()).is_some());
         let _ = slot_refuse.apply(SlotEvent::Start(StartRequest {
             attempt: attempt_r.clone(),
@@ -2016,7 +2017,7 @@ mod tests {
             r#"{"state":"Running","self":{"id":"s","addrs":["100.64.0.1"]},"peers":[]}"#;
         let tasks = Tasks::current(Default::default(), Default::default());
         let slot = TailnetSlot::new_for_unit(Tailnet::ephemeral());
-        let (attempt, _node_tasks) = Attempt::new(1, &tasks);
+        let (attempt, _node_tasks) = Attempt::new(&tasks);
         let _ = slot.apply(SlotEvent::Start(StartRequest {
             attempt,
             gen_env: GenerationEnv::new(test_env(), SockOpts::default()),
@@ -2050,7 +2051,7 @@ mod tests {
     async fn the_service_addresses_are_refused_rather_than_sent_to_the_exit_node() {
         let tasks = Tasks::current(Default::default(), Default::default());
         let slot = TailnetSlot::new_for_unit(Tailnet::ephemeral());
-        let (attempt, node_tasks) = Attempt::new(1, &tasks);
+        let (attempt, node_tasks) = Attempt::new(&tasks);
         assert!(attempt.node.launch(stub_node).is_some());
         let _ = slot.apply(SlotEvent::Start(StartRequest {
             attempt: attempt.clone(),
@@ -2103,7 +2104,7 @@ mod tests {
     async fn the_addresses_of_an_ended_node_are_refused_until_its_slot_is_closed() {
         let tasks = Tasks::current(Default::default(), Default::default());
         let slot = TailnetSlot::new_for_unit(Tailnet::ephemeral());
-        let (mut attempt, node_tasks) = Attempt::new(1, &tasks);
+        let (mut attempt, node_tasks) = Attempt::new(&tasks);
         start_generation(&slot, &mut attempt, 1);
         publish_generation(&slot, &attempt, &node_tasks, ROUTED);
         let claims = slot.scoped_claims();
@@ -2111,7 +2112,6 @@ mod tests {
         let before = slot.view();
 
         let ended = slot.apply(SlotEvent::Fail {
-            attempt_id: 1,
             generation: 1,
             reason: ExitReason::NodeFailed("node ended".into()),
         });
@@ -2200,10 +2200,10 @@ mod tests {
     async fn domain_udp_restart_before_delivery_refuses_the_revoked_generation() {
         let tasks = Tasks::current(Default::default(), Default::default());
         let slot = TailnetSlot::new_for_unit(Tailnet::ephemeral());
-        let (mut attempt, node_tasks) = Attempt::new(1, &tasks);
+        let (mut attempt, node_tasks) = Attempt::new(&tasks);
         start_generation(&slot, &mut attempt, 1);
         let _old = publish_generation(&slot, &attempt, &node_tasks, ROUTED);
-        let (mut next, _next_tasks) = Attempt::new(2, &tasks);
+        let (mut next, _next_tasks) = Attempt::new(&tasks);
         slot.probes().once(Point::BeforeHandOut, {
             let slot = slot.clone();
             move || {
@@ -2277,7 +2277,7 @@ mod tests {
             receipts.clone(),
             tasks.clone(),
         );
-        let (mut attempt, node_tasks) = Attempt::new(1, &tasks);
+        let (mut attempt, node_tasks) = Attempt::new(&tasks);
         start_generation(&slot, &mut attempt, 1);
         let old = publish_generation(&slot, &attempt, &node_tasks, ROUTED);
         let resolver = Arc::new(ClearOnLookup(slot.clone(), AtomicUsize::new(0)));
@@ -2301,7 +2301,7 @@ mod tests {
         stop_generation(&slot);
         drop(old);
         attempt.node.close();
-        let (mut next, next_tasks) = Attempt::new(2, &tasks);
+        let (mut next, next_tasks) = Attempt::new(&tasks);
         start_generation(&slot, &mut next, 2);
         assert_eq!(receipts.admit(&dir, &next.stop).await, AdmitResult::Ready);
         assert!(attempt.receipt.is_empty());
@@ -2326,7 +2326,7 @@ mod tests {
             DirReceipts::default(),
             tasks.clone(),
         );
-        let (attempt, node_tasks) = Attempt::new(1, &tasks);
+        let (attempt, node_tasks) = Attempt::new(&tasks);
         assert!(attempt.node.launch(stub_node).is_some());
         let _ = slot.apply(SlotEvent::Start(StartRequest {
             attempt: attempt.clone(),
@@ -2384,7 +2384,7 @@ mod tests {
             DirReceipts::default(),
             tasks.clone(),
         );
-        let (attempt, node_tasks) = Attempt::new(1, &tasks);
+        let (attempt, node_tasks) = Attempt::new(&tasks);
         assert!(attempt.node.launch(stub_node).is_some());
         let _ = slot.apply(SlotEvent::Start(StartRequest {
             attempt: attempt.clone(),
@@ -2474,7 +2474,7 @@ mod tests {
             DirReceipts::default(),
             tasks.clone(),
         );
-        let (attempt, node_tasks) = Attempt::new(1, &tasks);
+        let (attempt, node_tasks) = Attempt::new(&tasks);
         let frames = Arc::new(Mutex::new(std::collections::VecDeque::new()));
         let wake = Arc::new(Notify::new());
         let syns = Arc::new(AtomicUsize::new(0));
@@ -2596,7 +2596,7 @@ mod tests {
             DirReceipts::default(),
             tasks.clone(),
         );
-        let (old_attempt, _) = Attempt::new(1, &tasks);
+        let (old_attempt, _) = Attempt::new(&tasks);
         let _ = old.apply(SlotEvent::Start(StartRequest {
             attempt: old_attempt.clone(),
             gen_env: GenerationEnv::new(test_env(), SockOpts::default()),
@@ -2616,7 +2616,7 @@ mod tests {
             tasks.clone(),
         );
         let _ = slot.apply(SlotEvent::Adopt(frozen));
-        let (attempt, node_tasks) = Attempt::new(2, &tasks);
+        let (attempt, node_tasks) = Attempt::new(&tasks);
         assert!(attempt.node.launch(stub_node).is_some());
         let _ = slot.apply(SlotEvent::Start(StartRequest {
             attempt: attempt.clone(),
@@ -2679,7 +2679,7 @@ mod tests {
             DirReceipts::default(),
             tasks.clone(),
         );
-        let (attempt, node_tasks) = Attempt::new(1, &tasks);
+        let (attempt, node_tasks) = Attempt::new(&tasks);
 
         let frames_v1 = Arc::new(Mutex::new(std::collections::VecDeque::new()));
         let wake_v1 = Arc::new(Notify::new());
@@ -2894,7 +2894,7 @@ mod tests {
 
         let tasks = Tasks::current(Default::default(), Default::default());
         let slot = TailnetSlot::new_for_unit(Tailnet::ephemeral());
-        let (attempt, node_tasks) = Attempt::new(1, &tasks);
+        let (attempt, node_tasks) = Attempt::new(&tasks);
         let stop1 = CancellationToken::new();
         let bridge = outbound_test_bridge(&slot, &attempt, &stop1);
         let state = Arc::new(TestState::default());
@@ -3045,7 +3045,7 @@ mod tests {
         );
         let sent_v1: Arc<std::sync::Mutex<Vec<[u8; 4]>>> = Arc::default();
         let sent_v2: Arc<std::sync::Mutex<Vec<[u8; 4]>>> = Arc::default();
-        let (attempt, node_tasks) = Attempt::new(1, &tasks);
+        let (attempt, node_tasks) = Attempt::new(&tasks);
         let state_v1 = Arc::new(TestState::default());
         {
             let sent = sent_v1.clone();
@@ -3197,7 +3197,7 @@ mod tests {
             DirReceipts::default(),
             tasks.clone(),
         );
-        let (attempt, node_tasks) = Attempt::new(1, &tasks);
+        let (attempt, node_tasks) = Attempt::new(&tasks);
         let frames_v1: Arc<std::sync::Mutex<std::collections::VecDeque<Vec<u8>>>> = Arc::default();
         let wake_v1 = Arc::new(Notify::new());
         let syns = Arc::new(std::sync::atomic::AtomicUsize::new(0));
@@ -3304,7 +3304,7 @@ mod tests {
             DirReceipts::default(),
             tasks.clone(),
         );
-        let (attempt, node_tasks) = Attempt::new(1, &tasks);
+        let (attempt, node_tasks) = Attempt::new(&tasks);
         let sent_v1: Arc<std::sync::Mutex<Vec<[u8; 4]>>> = Arc::default();
         let sent_v2: Arc<std::sync::Mutex<Vec<[u8; 4]>>> = Arc::default();
         let state_v1 = Arc::new(TestState::default());
@@ -3492,7 +3492,7 @@ mod tests {
             DirReceipts::default(),
             tasks.clone(),
         );
-        let (attempt, node_tasks) = Attempt::new(1, &tasks);
+        let (attempt, node_tasks) = Attempt::new(&tasks);
         let frames_v1: Arc<std::sync::Mutex<std::collections::VecDeque<Vec<u8>>>> = Arc::default();
         let wake_v1 = Arc::new(Notify::new());
         let syns = Arc::new(std::sync::atomic::AtomicUsize::new(0));

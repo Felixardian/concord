@@ -49,7 +49,7 @@ fn measure_pool(label: &str, cidr: &str) -> (usize, usize, usize) {
     let mut inserted = 0usize;
     for i in 0..FULL_STORED_ENTRIES {
         let host = format!("host-{i:05}.example.test");
-        let _ = pool.lookup(&host);
+        pool.lookup(&host);
         inserted += 1;
     }
     let steady = LIVE.load(Ordering::SeqCst).saturating_sub(before);

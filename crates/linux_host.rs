@@ -1,5 +1,4 @@
 fn main() {
-    println!("cargo::rerun-if-changed=build.rs");
     println!("cargo::rustc-check-cfg=cfg(linux_host)");
     let var = |name: &str| std::env::var(name).unwrap_or_default();
     // HarmonyOS reports `target_os = "linux"`, but there the host owns the interface and routes.

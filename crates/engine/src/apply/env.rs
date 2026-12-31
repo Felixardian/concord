@@ -61,9 +61,11 @@ pub(super) async fn stage_mesh(
         ));
     }
     let named = |name: &String| name == TAILSCALE;
-    let carried = profile.proxies.iter().map(|proxy| &proxy.name).any(named)
-        || profile.groups.iter().map(|group| &group.name).any(named);
-    Ok((None, env.test_mesh.clone().filter(|_| carried)))
+    let carried = |_: &Arc<dyn MeshClaims>| {
+        profile.proxies.iter().map(|proxy| &proxy.name).any(named)
+            || profile.groups.iter().map(|group| &group.name).any(named)
+    };
+    Ok((None, env.test_mesh.clone().filter(carried)))
 }
 
 pub(super) fn mesh_sock_opts(general: &General, ts: &TailscaleMesh) -> SockOpts {

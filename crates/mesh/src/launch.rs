@@ -438,7 +438,6 @@ pub(super) mod tests {
         let bridge = launch.bridge.clone();
         assert!(matches!(
             slot.apply(SlotEvent::RegisterLaunch {
-                id: 1,
                 generation,
                 launch: launch.clone(),
             }),
@@ -824,7 +823,7 @@ pub(super) mod tests {
             tracked.tasks.clone(),
         );
         let gen_env = GenerationEnv::new(test_env(), SockOpts::default());
-        let (mut attempt, node_tasks) = Attempt::new(1, &tracked.tasks);
+        let (mut attempt, node_tasks) = Attempt::new(&tracked.tasks);
         let ApplyResult::Started { generation, .. } = slot.apply(SlotEvent::Start(StartRequest {
             attempt: attempt.clone(),
             gen_env: gen_env.clone(),

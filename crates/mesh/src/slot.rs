@@ -153,9 +153,9 @@ impl SlotState {
         )
     }
 
-    fn is_attempt(&self, id: u64, generation: u64) -> bool {
-        generation == self.generation
-            && self.phase.attempt().is_some_and(|attempt| attempt.id == id)
+    /// Whether the slot still holds the start that made `generation`, running or ended.
+    fn is_attempt(&self, generation: u64) -> bool {
+        generation == self.generation && self.phase.attempt().is_some()
     }
 
     /// The caller publishes before it releases the lock, so the node takes no further call by the
@@ -227,8 +227,8 @@ impl SlotState {
     }
 
     /// Takes the ended node out of use and leaves its claims published until `close`.
-    fn apply_fail(&mut self, attempt_id: u64, generation: u64, reason: ExitReason) -> StepOutcome {
-        if !self.is_attempt(attempt_id, generation) {
+    fn apply_fail(&mut self, generation: u64, reason: ExitReason) -> StepOutcome {
+        if !self.is_attempt(generation) {
             return StepOutcome::rejected();
         }
         let revoked = self.detach_ready();
@@ -300,12 +300,7 @@ impl SlotState {
         )
     }
 
-    fn apply_register_launch(
-        &mut self,
-        id: u64,
-        generation: u64,
-        launch: Arc<Launch>,
-    ) -> StepOutcome {
+    fn apply_register_launch(&mut self, generation: u64, launch: Arc<Launch>) -> StepOutcome {
         match self.take_phase() {
             SlotPhase::Active {
                 authority,
@@ -314,7 +309,7 @@ impl SlotState {
                 gen_env,
                 tunnel_ver,
                 tunnel,
-            } if attempt.id == id && generation == self.generation => {
+            } if generation == self.generation => {
                 self.phase = SlotPhase::Active {
                     authority,
                     attempt,
@@ -467,11 +462,9 @@ impl SlotState {
                 StepOutcome::plain(ApplyResult::Applied, effect)
             }
             SlotEvent::Start(req) => self.apply_start(req),
-            SlotEvent::RegisterLaunch {
-                id,
-                generation,
-                launch,
-            } => self.apply_register_launch(id, generation, launch),
+            SlotEvent::RegisterLaunch { generation, launch } => {
+                self.apply_register_launch(generation, launch)
+            }
             SlotEvent::Tunnel {
                 generation,
                 target_ver,
@@ -489,11 +482,7 @@ impl SlotState {
                 self.tailnet.refresh_links(links);
                 StepOutcome::plain(ApplyResult::Applied, SlotEffect::Republish)
             }
-            SlotEvent::Fail {
-                attempt_id,
-                generation,
-                reason,
-            } => self.apply_fail(attempt_id, generation, reason),
+            SlotEvent::Fail { generation, reason } => self.apply_fail(generation, reason),
             SlotEvent::ConfigureStopped { lease } => self.apply_configure_stopped(lease),
             SlotEvent::Adopt(frozen) => self.apply_adopt(frozen),
             SlotEvent::Reopen { lease } => self.apply_reopen(lease),

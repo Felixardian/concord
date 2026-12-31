@@ -25,8 +25,7 @@ pub use kind::RuleKind;
 pub use need::{Need, Undecided};
 pub use observed::Observed;
 pub use program::{
-    CompileEnv, CompileError, Cond, Demands, MatchCtx, RouteProgram, RuleDef, RuleInfo, RuleRef,
-    Step,
+    CompileEnv, CompileError, Cond, MatchCtx, RouteProgram, RuleDef, RuleInfo, RuleRef, Step,
 };
 pub use ruleset::{
     Behavior, CompileSetError, Format, GeoFault, ParsedRuleSet, RuleSet, RuleSetError,

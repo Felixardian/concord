@@ -12,6 +12,7 @@ use concord_common::{
 use concord_config::geox::GeoConfig;
 use concord_download::{FetchRequest, Fetcher, Spilled};
 use concord_platform::HomeDir;
+use concord_rules::GeoFault;
 use concord_rules::geo::{GeoFile, GeoOpener, GeoStore};
 use tokio::sync::watch;
 use tokio::time::sleep;
@@ -203,6 +204,18 @@ impl GeoUpdater {
                 claim.outcome.send_replace(Some(phase));
             }
         })
+    }
+
+    pub(crate) async fn repair(
+        &self,
+        fault: GeoFault,
+        urls: &GeoConfig,
+        fetcher: &dyn Fetcher,
+    ) -> Result<(), GeoUpdateError> {
+        match fault {
+            GeoFault::Missing(file) => self.fetch_missing(file, urls, fetcher).await,
+            GeoFault::Invalid(file) => self.replace_invalid(file, urls, fetcher).await,
+        }
     }
 
     pub async fn fetch_missing(

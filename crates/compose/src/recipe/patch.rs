@@ -312,19 +312,17 @@ fn merge_into(
 
 /// The rules as compact lines, while every one is a line.
 fn compact(document: &mut ParsedDocument) -> Result<Option<RuleLines>> {
+    fold_rules(document);
     if let Some(lines) = document.rules.take() {
         return Ok(Some(lines));
     }
-    let lines = match document.root.get("rules") {
-        None | Some(Value::Null) => RuleLines::default(),
-        Some(Value::Array(items)) if items.iter().all(Value::is_string) => {
-            items.iter().filter_map(Value::as_str).collect()
-        }
+    match document.root.get("rules") {
+        None | Some(Value::Null) => {}
         Some(Value::Array(_)) => return Ok(None),
         Some(_) => return Err(ConfigError::new("is not a list")),
-    };
+    }
     document.root.shift_remove("rules");
-    Ok(Some(lines))
+    Ok(Some(RuleLines::default()))
 }
 
 /// `/rules` itself, kept as compact lines until an item that is not a line joins them.

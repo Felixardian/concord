@@ -5,7 +5,7 @@ use std::net::IpAddr;
 
 use concord_config::rule::{Cond, RuleDef};
 
-use super::{Cx, Loc, ip_view, node_for_cond, node_for_def, regex, rule_target, url_regex};
+use super::{Cx, Loc, node_for_cond, node_for_def, regex, rule_target, url_regex};
 use crate::eval::Node;
 use crate::kind::RuleKind;
 use crate::payload::rule_payload;
@@ -58,7 +58,7 @@ struct OpenRun<D> {
 impl<D: Borrow<RuleDef>> OpenRun<D> {
     fn new(class: Class, start: usize, cx: &mut Cx<'_>) -> Self {
         if class == Class::Url {
-            cx.demands.http = true;
+            cx.http = true;
         }
         OpenRun {
             class,
@@ -142,7 +142,6 @@ impl ListBuilder {
     ) -> Result<(), CompileError> {
         let idx = index as u32;
         if let Some(how) = host_match(def) {
-            cx.demands.domain = true;
             self.ops.push(Op::Host {
                 idx,
                 how,
@@ -215,13 +214,11 @@ impl ListBuilder {
         }
         match run.class {
             Class::Domain(extended) => {
-                cx.demands.domain = true;
                 let built = DomainRun::build(start, end, extended, run.domains);
                 self.domain_runs.push(built);
                 self.ops.push(Op::Domain(self.domain_runs.len() as u32 - 1));
             }
             Class::Ip { src, resolves } => {
-                ip_view(cx, src, resolves);
                 self.ip_runs
                     .push(IpRun::build(start, end, src, resolves, &run.nets));
                 self.ops.push(Op::Ip(self.ip_runs.len() as u32 - 1));
@@ -288,8 +285,8 @@ impl<D: Borrow<RuleDef>> ListCompiler<D> {
         };
         let mut node = None;
         if class == Class::Other && !cx.is_program() {
-            let demands = cx.demands;
-            node = Some(node_for_def(cx, rule, &loc).inspect_err(|_| cx.demands = demands)?);
+            let http = cx.http;
+            node = Some(node_for_def(cx, rule, &loc).inspect_err(|_| cx.http = http)?);
         }
         self.list.table.push(
             RuleKind::of(&rule.cond, rule.src),

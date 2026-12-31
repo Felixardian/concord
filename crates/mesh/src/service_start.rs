@@ -176,7 +176,6 @@ pub(crate) async fn run_start(task: StartTask) {
     };
     if let Some(launch) = (task.starter)(start, config, task.node_tasks) {
         let _ = task.spec.slot().apply(SlotEvent::RegisterLaunch {
-            id: task.attempt.id,
             generation: task.attempt.generation,
             launch,
         });

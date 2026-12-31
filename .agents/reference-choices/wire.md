@@ -249,7 +249,6 @@ tunables. `module::*` covers every constant in that module and its submodules th
 | `tailscale::magic::portmap::upnp::INVALID_ARGS`, `tailscale::magic::portmap::upnp::ONLY_PERMANENT_LEASES` | UPnP error codes 402 and 725 (UPnP WANIPConnection:2 §2.5; tailscale 1.106.3 `net/portmapper/upnp.go:747`) |
 | `tailscale::magic::relay::HTTPS_PORT` | The port of a DERP node that names none, 443 (tailscale 1.106.3 `tailcfg/derpmap.go:269`) |
 | `tailscale::magic::relay::SEND_OVERHEAD` | DERP frame header (1 type and 4 length bytes) and the 32-byte destination key of a send, which the server's rate limit counts (tailscale 1.106.3 `derp/derp.go:36-37`) |
-| `tailscale::magic::netcheck::STUN_PORT` | IANA STUN port 3478 (RFC 8489 §8; tailscale 1.106.3 `net/netcheck/netcheck.go:1690`) |
 | `tailscale::magic::stun::*` | STUN header, magic cookie, message types, attribute codes and sizes and fingerprint XOR (RFC 8489 §5, §14; tailscale 1.106.3 `net/stun/stun.go:18-33,73,170`) |
 | `tailscale::state::profile::*` | Hex lengths of keys in Go's state file: 64 for a 32-byte node or machine key, 128 for an Ed25519 private key (tailscale 1.106.3 `types/key/node.go:51`, `types/key/machine.go:38`, `types/key/tl.go:42`) |
 | `tailscale::types::CAPABILITY_VERSION` | The capability version announced, 130 in the protocol's list (tailscale 1.106.3 `tailcfg/tailcfg.go:181`); below 152, from which a peer expects the post-quantum handshake (`:203`) |

@@ -30,7 +30,7 @@ impl Rig {
             DirReceipts::default(),
             tracked.tasks.clone(),
         );
-        let (attempt, _tasks) = Attempt::new(1, &tracked.tasks);
+        let (attempt, _tasks) = Attempt::new(&tracked.tasks);
         let _ = slot.apply(SlotEvent::Start(StartRequest {
             attempt,
             gen_env: GenerationEnv::new(test_env(), SockOpts::default()),
@@ -124,7 +124,6 @@ async fn closing_a_slot_revokes_before_it_returns() {
 async fn a_failed_attempt_revokes_before_the_event_returns() {
     let rig = Rig::ready_with(&[53]);
     let _ = rig.slot.apply(SlotEvent::Fail {
-        attempt_id: 1,
         generation: 1,
         reason: ExitReason::NodeFailed("watch".into()),
     });

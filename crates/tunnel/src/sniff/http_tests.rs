@@ -369,10 +369,10 @@ fn parse_host_follows_go_split_host_port() {
     assert_eq!(parse_host(b""), Err(SniffError::NoClue));
     assert_eq!(parse_host(b"..."), Err(SniffError::NoClue));
     assert_eq!(parse_host(b"1.2.3.4:80"), Err(SniffError::HostIsIp));
-    assert_eq!(split_host_port("a:b:c"), None);
-    assert_eq!(split_host_port("[a]b:80"), None);
-    assert_eq!(split_host_port("a[b:80"), None);
-    assert_eq!(split_host_port("host"), None);
+    assert_eq!(split_inner_host_port("a:b:c"), None);
+    assert_eq!(split_inner_host_port("[a]b:80"), None);
+    assert_eq!(split_inner_host_port("a[b:80"), None);
+    assert_eq!(split_inner_host_port("host"), None);
 }
 
 #[test]

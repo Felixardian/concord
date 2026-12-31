@@ -320,7 +320,6 @@ fn resolve_groups(
     proxy_names: &[String],
     provider_defs: &[ProxyProviderDef],
     report: &mut LoadReport,
-    quarantined_refs: &mut HashSet<String>,
 ) -> Result<(Vec<GroupDef>, Vec<String>)> {
     let mut groups = Vec::with_capacity(raw.proxy_groups.len());
     let mut filters = Vec::with_capacity(raw.proxy_groups.len());
@@ -404,7 +403,6 @@ fn resolve_groups(
             if names.known.contains(&proxy) || is_node(&proxy) {
                 kept.push(proxy);
             } else if names.quarantined.contains(&proxy) {
-                quarantined_refs.insert(proxy.clone());
                 dropped.push(proxy);
             } else {
                 return Err(fail(format!("{}: '{proxy}' not found", group.name)));
@@ -568,14 +566,12 @@ pub fn load_raw(mut raw: RawConfig, options: &LoadOptions) -> Result<Profile> {
     let proxy_names = proxies.iter().map(|proxy| &proxy.name);
     let proxy_names = proxy_names.filter(|name| !names.standalone.contains(*name));
     let proxy_names: Vec<String> = proxy_names.cloned().collect();
-    let mut referenced_quarantined = HashSet::new();
     let (mut groups, refused_groups) = resolve_groups(
         &raw,
         &mut names,
         &proxy_names,
         &proxy_providers,
         &mut report,
-        &mut referenced_quarantined,
     )?;
     validate_dialers(&proxies, &names)?;
     validate_mesh_dialer(&mesh, &names)?;

@@ -208,7 +208,7 @@ impl TailnetSlot {
 
     pub(crate) fn complete_attempt_exit(&self, attempt: &Attempt, reason: ExitReason) {
         let (_, deferred) = self.transition(|state| {
-            if !state.is_attempt(attempt.id, attempt.generation) {
+            if !state.is_attempt(attempt.generation) {
                 return StepOutcome::rejected();
             }
             state.close(Close::Failed(reason))

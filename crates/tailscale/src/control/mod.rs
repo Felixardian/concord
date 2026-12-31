@@ -392,7 +392,7 @@ impl Actor {
             return Ok(Next::At(Some(late)));
         }
         if !tailnet.own.machine_authorized {
-            let digest = netmap::digest(tailnet, None, BackendState::NeedsApproval);
+            let digest = Digest::of_state(BackendState::NeedsApproval);
             self.publish(None, digest, MeshLogin::Idle, None).await;
             return Ok(Next::At(None));
         }
@@ -430,7 +430,7 @@ impl Actor {
         );
         self.exit = built.map.exit;
         self.unmeasured = built.unmeasured;
-        let digest = netmap::digest(tailnet, Some(&built), BackendState::Running);
+        let digest = netmap::digest(tailnet, &built);
         let due = built.due.map(|at| {
             let left = Duration::try_from(at - now - tailnet.clock_ahead).unwrap_or_default();
             clock + left

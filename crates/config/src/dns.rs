@@ -76,7 +76,7 @@ impl Upstream {
             && self.params == other.params
     }
 
-    pub fn is_pure_ip(&self) -> bool {
+    fn is_pure_ip(&self) -> bool {
         matches!(self.scheme, UpstreamScheme::System) || self.host.parse::<IpAddr>().is_ok()
     }
 }
@@ -245,15 +245,9 @@ fn overlay(server: &str) -> Option<&'static str> {
 
 /// Gateway, first assignable address and exclusive end of a fake-IP pool.
 pub fn fake_ip_bounds(network: IpCidr) -> Result<(u128, u128, u128)> {
-    let (addr, width) = match network.addr {
-        IpAddr::V4(ip) => (u128::from(ip.to_bits()), 32u32),
-        IpAddr::V6(ip) => (ip.to_bits(), 128u32),
-    };
-    let host_bits = width.saturating_sub(u32::from(network.prefix));
-    let span = 1u128.checked_shl(host_bits).map_or(u128::MAX, |n| n - 1);
-    let gateway = (addr & !span).saturating_add(1);
+    let (start, last) = network.range();
+    let gateway = start.saturating_add(1);
     let first = gateway.saturating_add(3);
-    let last = addr | span;
     if first >= last {
         return Err(ConfigError::new("ipnet don't have valid ip"));
     }
@@ -305,7 +299,7 @@ fn fallback(
     Ok(Vec::new())
 }
 
-pub fn parse_upstreams(
+fn parse_upstreams(
     servers: &[String],
     what: &str,
     notes: &mut Vec<Ignored>,
@@ -367,7 +361,7 @@ fn policy_keys(key: &str) -> Vec<PolicyKey> {
     }
 }
 
-pub fn parse_policy(
+fn parse_policy(
     map: Option<&Map>,
     what: &str,
     notes: &mut Vec<Ignored>,

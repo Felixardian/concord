@@ -1,5 +1,6 @@
 use std::net::IpAddr;
 
+use concord_common::addr::split_inner_host_port;
 use concord_common::domain::lowercase;
 
 use super::dispatcher::DataSniffer;
@@ -285,32 +286,6 @@ pub(super) fn sniff_http2(input: &[u8]) -> Result<String, SniffError> {
     }
 }
 
-/// Go's `net.SplitHostPort`, which also accepts an empty port.
-fn split_host_port(hostport: &str) -> Option<&str> {
-    let i = hostport.rfind(':')?;
-    let (host, j, k);
-    if hostport.starts_with('[') {
-        let end = hostport.find(']')?;
-        if end + 1 != i {
-            return None;
-        }
-        host = hostport.get(1..end)?;
-        j = 1;
-        k = end + 1;
-    } else {
-        host = hostport.get(..i)?;
-        if host.contains(':') {
-            return None;
-        }
-        j = 0;
-        k = 0;
-    }
-    if hostport.get(j..)?.contains('[') || hostport.get(k..)?.contains(']') {
-        return None;
-    }
-    Some(host)
-}
-
 fn is_ip_literal(host: &str) -> bool {
     if host.parse::<IpAddr>().is_ok() {
         return true;
@@ -326,7 +301,7 @@ pub(super) fn parse_host(h: &[u8]) -> Result<String, SniffError> {
     let text = String::from_utf8_lossy(h);
     let mut host: &str = &text;
 
-    if let Some(stripped) = split_host_port(host) {
+    if let Some((stripped, _)) = split_inner_host_port(host) {
         host = stripped;
     }
     if let Some(inner) = host.strip_prefix('[').and_then(|h| h.strip_suffix(']')) {

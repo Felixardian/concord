@@ -6,7 +6,7 @@ use crate::geo::dat::testing::site;
 use crate::geo::test_mmdb::{Value, build};
 use crate::testkit::{Flow, Kit, defs, drive};
 use crate::{
-    Behavior, CompileError, Cond, Demands, GeoFault, MatchCtx, RouteProgram, RuleDef, RuleSet, Step,
+    Behavior, CompileError, Cond, GeoFault, MatchCtx, RouteProgram, RuleDef, RuleSet, Step,
 };
 
 const MERGES: [usize; 2] = [2, 1000];
@@ -162,7 +162,6 @@ fn no_resolve_never_asks_for_the_address() {
         assert_eq!((trace.accepted, trace.ip_lookups), (None, 0));
         let trace = drive(&program, &kit.geo, &Flow::ip("10.1.1.1"), true);
         assert_eq!(trace.accepted, pick(0, "TEN"));
-        assert!(!program.demands().resolve_ip && program.demands().ip);
     }
 }
 
@@ -237,7 +236,6 @@ fn processes_are_looked_up_on_demand() {
     flow.process = None;
     let trace = drive(&program, &kit.geo, &flow, true);
     assert_eq!((trace.accepted, trace.process_lookups), (pick(3, "M"), 1));
-    assert!(program.demands().process);
 }
 
 #[test]
@@ -492,12 +490,10 @@ fn logic_children_honour_their_own_flags() {
     );
     let trace = drive(&quiet, &kit.geo, &resolving("a.com", "10.1.1.1"), true);
     assert_eq!((trace.accepted, trace.ip_lookups), (None, 0));
-    assert!(!quiet.demands().resolve_ip);
 
     let loud = kit.compile(&["AND,((IP-CIDR,10.0.0.0/8),(DOMAIN,a.com)),L"], 8);
     let trace = drive(&loud, &kit.geo, &resolving("a.com", "10.1.1.1"), true);
     assert_eq!((trace.accepted, trace.ip_lookups), (pick(0, "L"), 1));
-    assert!(loud.demands().resolve_ip);
 
     let source = kit.compile(&["AND,((IP-CIDR,192.168.1.0/24,src),(DOMAIN,a.com)),S"], 8);
     let trace = drive(&source, &kit.geo, &Flow::domain("a.com"), true);
@@ -833,7 +829,6 @@ fn geosite_reads_the_dat() {
         accepted(&kit, &program, &Flow::domain("google.com")),
         pick(1, "W")
     );
-    assert!(program.demands().domain && !program.demands().ip);
 }
 
 #[test]
@@ -1058,16 +1053,8 @@ fn a_long_sub_rule_chain_can_share_a_verified_suffix() {
 }
 
 #[test]
-fn demands_and_rule_info() {
+fn rule_info() {
     let kit = Kit::new();
-    let program = kit.compile(&["DOMAIN-SUFFIX,a.com,A", "NETWORK,udp,B"], 8);
-    assert_eq!(
-        program.demands(),
-        Demands {
-            domain: true,
-            ..Demands::default()
-        }
-    );
     let program = kit.compile(
         &[
             "IP-CIDR,10.0.0.0/8,A",
@@ -1076,28 +1063,12 @@ fn demands_and_rule_info() {
         ],
         8,
     );
-    assert_eq!(
-        program.demands(),
-        Demands {
-            domain: false,
-            ip: true,
-            resolve_ip: true,
-            process: true,
-            http: false,
-        }
-    );
     assert_eq!(program.len(), 3);
     let info = program.rule_at(crate::RuleRef(0, 0));
     assert_eq!((info.type_name, info.payload), ("IPCIDR", "10.0.0.0/8"));
     let info = program.rule_at(crate::RuleRef(1, 0));
     assert_eq!((info.type_name, info.payload), ("ProcessName", "x"));
     assert!(program.memory_estimate() > 0);
-
-    fill(&kit, "ips", Behavior::IpCidr, &["10.0.0.0/8"]);
-    let program = kit.compile(&["RULE-SET,ips,A"], 8);
-    assert!(program.demands().resolve_ip);
-    let program = kit.compile(&["RULE-SET,ips,A,no-resolve"], 8);
-    assert!(program.demands().ip && !program.demands().resolve_ip);
 }
 
 #[test]
@@ -1338,7 +1309,7 @@ fn http_rules_in_a_classical_set_wait_for_the_request() {
         &[r#"URL-REGEX,"^https://a\.test/(x|y),z""#, "USER-AGENT,Bot*"],
     );
     let program = kit.compile(&["RULE-SET,http,REJECT", "MATCH,PROXY"], 8);
-    assert!(program.demands().http);
+    assert!(program.reads_http());
     let unread = drive(&program, &kit.geo, &Flow::domain("a.test"), true);
     assert_eq!(unread.accepted, pick(1, "PROXY"));
     assert!(unread.http_pending);
@@ -1507,9 +1478,6 @@ fn whether_a_program_reads_http_follows_its_classical_sets_as_they_change() {
     );
     let other = kit.compile(&["RULE-SET,first,X", "MATCH,Y"], 8);
     let check = |want: bool| {
-        for program in [&program, &other] {
-            assert_eq!(program.reads_http(), program.demands().http);
-        }
         assert_eq!(program.reads_http(), want);
     };
     check(false);
@@ -1553,7 +1521,6 @@ fn a_program_with_its_own_http_rule_reads_http_whatever_its_sets_hold() {
     fill(&kit, "empty", Behavior::Classical, &[]);
     let program = kit.compile(&["RULE-SET,empty,A", "URL-REGEX,/ad,B"], 8);
     assert!(program.reads_http());
-    assert_eq!(program.reads_http(), program.demands().http);
 }
 
 fn url_runs(program: &RouteProgram) -> Vec<usize> {
@@ -1779,7 +1746,7 @@ fn a_typed_wildcard_matches_alike_whether_it_is_alone_or_merged() {
 }
 
 #[test]
-fn a_broken_url_run_matches_lone_rule_demands_and_error_order() {
+fn a_broken_url_run_matches_lone_rule_http_need_and_error_order() {
     let kit = Kit::new();
     let oversized = r"(?:\w{500}){500}";
     assert!(concord_config::mitm::check_pattern(oversized).is_ok());
@@ -1790,11 +1757,11 @@ fn a_broken_url_run_matches_lone_rule_demands_and_error_order() {
         let merged = RuleSet::from_entries(Behavior::Classical, &entries, &kit.env(8));
         let lone = RuleSet::from_entries(Behavior::Classical, &entries, &kit.env(1000));
         assert_eq!(
-            merged.set.demands().http,
-            lone.set.demands().http,
+            merged.set.reads_http(),
+            lone.set.reads_http(),
             "classical bad_at={bad_at}"
         );
-        assert!(merged.set.demands().http, "classical bad_at={bad_at}");
+        assert!(merged.set.reads_http(), "classical bad_at={bad_at}");
         for parsed in [&merged, &lone] {
             assert_eq!(parsed.set.count(), 7, "classical bad_at={bad_at}");
             assert_eq!(parsed.warnings.len(), 1, "classical bad_at={bad_at}");

@@ -315,15 +315,13 @@ impl Resolver {
         let req = asked.message();
         let record = match query.query_type {
             RecordType::A => {
-                let Some(IpAddr::V4(ip)) = en.pool4.as_ref().and_then(|pool| pool.lookup(host))
-                else {
+                let Some(IpAddr::V4(ip)) = en.pool4.as_ref().map(|pool| pool.lookup(host)) else {
                     return Some(msg::empty_answer(req));
                 };
                 msg::a_record(&query.name, FAKE_RECORD_TTL, ip)
             }
             RecordType::AAAA => {
-                let Some(IpAddr::V6(ip)) = en.pool6.as_ref().and_then(|pool| pool.lookup(host))
-                else {
+                let Some(IpAddr::V6(ip)) = en.pool6.as_ref().map(|pool| pool.lookup(host)) else {
                     return Some(msg::empty_answer(req));
                 };
                 msg::aaaa_record(&query.name, FAKE_RECORD_TTL, ip)

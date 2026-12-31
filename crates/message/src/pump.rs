@@ -49,14 +49,14 @@ impl Pump {
         let mut held: Option<Step> = None;
         let mut full = false;
         loop {
-            let permit = tokio::select! {
+            tokio::select! {
                 biased;
                 () = self.token.cancelled() => return,
                 permit = self.credit.acquire() => match permit {
-                    Ok(permit) => permit,
+                    Ok(permit) => permit.forget(),
                     Err(_) => return,
                 },
-            };
+            }
             if full && held.is_none() {
                 held = self.events.next().now_or_never().map(Self::step);
             }
@@ -121,7 +121,6 @@ impl Pump {
                 if !send(&self.token, &self.outbox, notification("$/event", &params)).await {
                     return;
                 }
-                permit.forget();
             }
             if resync {
                 seq += 1;
@@ -141,5 +140,35 @@ impl Pump {
             Some(Encoded::Resync) => Step::Resync,
             None => Step::End,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn a_watch_cancelled_after_its_credit_was_refilled_to_the_most_ends_quietly() {
+        let (outbox, _sent) = mpsc::channel(1);
+        let credit = Arc::new(Semaphore::new(1));
+        let token = CancellationToken::new();
+        let pump = Pump {
+            sub: 1,
+            events: futures_util::stream::pending().boxed(),
+            credit: credit.clone(),
+            due: Arc::default(),
+            batch_window: Duration::ZERO,
+            batch_bytes: 1,
+            max_reply: 1024,
+            token: token.clone(),
+            outbox,
+        };
+        let running = tokio::spawn(pump.run());
+        while credit.available_permits() > 0 {
+            tokio::task::yield_now().await;
+        }
+        credit.add_permits(Semaphore::MAX_PERMITS);
+        token.cancel();
+        running.await.unwrap();
     }
 }

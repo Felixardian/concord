@@ -56,7 +56,6 @@ struct Inner {
     /// The commit right: a plan holds it until it is applied or dropped, so the candidate it
     /// admitted stays current with the epoch it was staged at.
     commit_right: Arc<AsyncMutex<()>>,
-    next_id: AtomicU64,
     active: ArcSwap<TailnetSlot>,
     changes: watch::Sender<u64>,
     receipts: DirReceipts,
@@ -70,7 +69,7 @@ pub struct Mesh {
     tasks: Tasks,
     starter: NodeStarter,
     tcp_buffers: Option<TcpBufferCeilings>,
-    inner: Arc<Inner>,
+    inner: Inner,
 }
 
 pub struct Candidate {
@@ -125,7 +124,7 @@ impl Mesh {
             tasks,
             starter,
             tcp_buffers,
-            inner: Arc::new(Inner {
+            inner: Inner {
                 id,
                 current: Mutex::new(CurrentState {
                     epoch: 0,
@@ -133,11 +132,10 @@ impl Mesh {
                     dirs: DirTable::default(),
                 }),
                 commit_right: Arc::new(AsyncMutex::new(())),
-                next_id: AtomicU64::new(1),
                 active: ArcSwap::from_pointee(active),
                 changes,
                 receipts,
-            }),
+            },
         })
     }
 
@@ -307,10 +305,9 @@ impl Mesh {
         lease: StartLease<'_>,
         deferreds: impl IntoIterator<Item = SlotDeferred>,
     ) -> Committed {
-        let id = self.inner.next_id.fetch_add(1, Ordering::Relaxed);
         let gen_env =
             GenerationEnv::new(spec.env.clone(), spec.sock_opts.clone()).within(self.tcp_buffers);
-        let (mut attempt, node_tasks) = Attempt::new(id, &self.tasks);
+        let (mut attempt, node_tasks) = Attempt::new(&self.tasks);
         let start = SlotEvent::Start(StartRequest {
             attempt: attempt.clone(),
             gen_env: gen_env.clone(),
@@ -2425,7 +2422,7 @@ mod tests {
             tracked.tasks.clone(),
         );
         let gen_env = GenerationEnv::new(test_env(), SockOpts::default());
-        let (mut attempt, node_tasks) = Attempt::new(1, &tracked.tasks);
+        let (mut attempt, node_tasks) = Attempt::new(&tracked.tasks);
         let ApplyResult::Started { generation, .. } = slot.apply(SlotEvent::Start(StartRequest {
             attempt: attempt.clone(),
             gen_env: gen_env.clone(),
@@ -2457,11 +2454,7 @@ mod tests {
         // Cancel `attempt.stop` while `slot` is STILL `Starting` and BEFORE `supervise` is polled
         // on this current-thread runtime, then execute `RegisterLaunch`.
         attempt.stop.cancel();
-        let res = slot.apply(SlotEvent::RegisterLaunch {
-            id: 1,
-            generation,
-            launch,
-        });
+        let res = slot.apply(SlotEvent::RegisterLaunch { generation, launch });
         assert!(
             matches!(res, ApplyResult::Applied),
             "expected accepted RegisterLaunch while slot is Starting, got {res:?}"
@@ -4039,7 +4032,6 @@ mod tests {
             let generation = slot.start_for_unit();
             mesh.inner.active.store(slot.clone());
             let ended = slot.apply(SlotEvent::Fail {
-                attempt_id: 1,
                 generation,
                 reason: ExitReason::NodeFailed("node failed".into()),
             });

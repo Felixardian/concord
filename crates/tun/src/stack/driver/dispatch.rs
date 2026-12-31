@@ -50,7 +50,7 @@ impl QueueRole {
             return if syn { Route::Reserved } else { Route::Local };
         }
         if !queues.forward(owner, packet) {
-            stats.rx_handoff.fetch_add(1, Ordering::Relaxed);
+            stats.count_drop();
         }
         Route::Forwarded
     }
@@ -99,8 +99,8 @@ impl<D: Device> Driver<D> {
     ) -> bool {
         let parsed = match parse_packet(packet) {
             Ok(parsed) => parsed,
-            Err(reason) => {
-                self.pool.stats.count_drop(reason);
+            Err(_) => {
+                self.pool.stats.count_drop();
                 return false;
             }
         };
@@ -109,7 +109,7 @@ impl<D: Device> Driver<D> {
             Parsed::Fragment(view) => view.dst,
         };
         if self.options.broadcast == Some(dst) {
-            self.pool.stats.count_drop(DropReason::Martian);
+            self.pool.stats.count_drop();
             return false;
         }
         if self.options.refuse_ipv6 && dst.is_ipv6() && self.refuse(&parsed) {
@@ -134,7 +134,7 @@ impl<D: Device> Driver<D> {
             Parsed::Packet(view) if view.kind == L4Kind::Tcp => return false,
             Parsed::Packet(view) if view.kind == L4Kind::Udp => view,
             _ => {
-                self.pool.stats.count_drop(DropReason::Martian);
+                self.pool.stats.count_drop();
                 return true;
             }
         };
@@ -176,8 +176,8 @@ impl<D: Device> Driver<D> {
                 self.on_udp(src, dst, UdpPayload::Owned(whole));
                 true
             }
-            Err(reason) => {
-                self.pool.stats.count_drop(reason);
+            Err(_) => {
+                self.pool.stats.count_drop();
                 false
             }
         }
@@ -210,7 +210,7 @@ impl<D: Device> Driver<D> {
                     };
                     self.on_udp(src, dst, payload);
                 }
-                Err(reason) => self.pool.stats.count_drop(reason),
+                Err(_) => self.pool.stats.count_drop(),
             },
             L4Kind::Tcp => self.on_tcp(view, gather),
         }
@@ -287,7 +287,7 @@ impl<D: Device> Driver<D> {
         let tx_empty = self.tx_empty();
         let arrival = match self.tcp.arrival(view.src, view.dst, view.l4) {
             Ok(arrival) => arrival,
-            Err(reason) => return self.pool.stats.count_drop(reason),
+            Err(_) => return self.pool.stats.count_drop(),
         };
         let reserved = if let Some((local, remote, syn)) = arrival.unbound() {
             match self
@@ -319,12 +319,8 @@ impl<D: Device> Driver<D> {
         {
             queues.release_unopened(&key, *index);
         }
-        match result {
-            TcpInput::Refused => {
-                self.pool.stats.tcp_refused.fetch_add(1, Ordering::Relaxed);
-            }
-            TcpInput::Dropped(reason) => self.pool.stats.count_drop(reason),
-            TcpInput::Handled | TcpInput::Opened | TcpInput::Reset => {}
+        if result == TcpInput::Refused {
+            self.pool.stats.tcp_refused.fetch_add(1, Ordering::Relaxed);
         }
     }
 

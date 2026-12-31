@@ -13,7 +13,7 @@ const V4: &str = "fake-ip.cache";
 const SECOND: Duration = Duration::from_secs(1);
 
 fn pool(cidr: &str) -> FakeIpPool {
-    FakeIpPool::new(IpCidr::parse(cidr).unwrap()).unwrap()
+    FakeIpPool::with_size(IpCidr::parse(cidr).unwrap(), 1000).unwrap()
 }
 
 #[derive(Clone, Default)]
@@ -93,7 +93,7 @@ async fn pass(time: Duration) {
 fn a_write_that_failed_is_made_by_the_next_commit() {
     let store = FakeIpStore::default();
     let pool = pool("198.18.0.1/16");
-    let ip = pool.lookup("kept.test").unwrap();
+    let ip = pool.lookup("kept.test");
     let disk = Disk::default();
     let write = |name: &str, bytes: &[u8]| disk.write(name, bytes);
     disk.fail_next();
@@ -122,7 +122,7 @@ fn a_snapshot_never_lands_after_a_newer_one() {
         })
     };
     writing.recv().unwrap();
-    let newer = pool.lookup("newer.test").unwrap();
+    let newer = pool.lookup("newer.test");
     let (done, finished) = mpsc::channel();
     let fast = {
         let (store, pool, disk) = (store.clone(), pool.clone(), disk.clone());
@@ -144,7 +144,7 @@ fn a_snapshot_never_lands_after_a_newer_one() {
 fn a_config_reads_back_what_the_saving_config_holds_now() {
     let store = FakeIpStore::default();
     let old = pool("198.18.0.1/16");
-    let flushed = old.lookup("flushed.test").unwrap();
+    let flushed = old.lookup("flushed.test");
     let disk = Disk::default();
     let write = |name: &str, bytes: &[u8]| disk.write(name, bytes);
     store.commit([(V4, &old)], write);
@@ -195,12 +195,12 @@ async fn allocations_within_a_window_are_written_once_when_it_ends() {
     let task = spawn_pool_saver(pool.clone(), disk.clone(), stop.clone());
     settle().await;
 
-    let a = pool.lookup("a.test").unwrap();
+    let a = pool.lookup("a.test");
     settle().await;
     pass(Duration::from_secs(5)).await;
-    let b = pool.lookup("b.test").unwrap();
+    let b = pool.lookup("b.test");
     pass(FLUSH_INTERVAL - Duration::from_secs(6)).await;
-    let c = pool.lookup("c.test").unwrap();
+    let c = pool.lookup("c.test");
     settle().await;
     assert_eq!(disk.writes(), 0);
 
@@ -257,11 +257,11 @@ async fn a_change_during_an_in_flight_write_lands_in_the_next_window() {
     ));
     settle().await;
 
-    let first = pool.lookup("first.test").unwrap();
+    let first = pool.lookup("first.test");
     settle().await;
     tokio::time::advance(FLUSH_INTERVAL).await;
     entered.notified().await;
-    let second = pool.lookup("second.test").unwrap();
+    let second = pool.lookup("second.test");
     release.notify_one();
     settle().await;
     assert_eq!(disk.writes(), 1);
@@ -286,11 +286,11 @@ async fn stopping_flushes_pending_changes_immediately() {
     let task = spawn_pool_saver(pool.clone(), disk.clone(), stop.clone());
     settle().await;
 
-    let a = pool.lookup("a.test").unwrap();
+    let a = pool.lookup("a.test");
     pass(Duration::from_secs(5)).await;
-    let b = pool.lookup("b.test").unwrap();
+    let b = pool.lookup("b.test");
     // A hit makes `a.test` the more recently used one, which the file has to keep.
-    assert_eq!(pool.lookup("a.test"), Some(a));
+    assert_eq!(pool.lookup("a.test"), a);
     settle().await;
     assert_eq!(disk.writes(), 0);
 
@@ -313,7 +313,7 @@ async fn a_failed_write_is_retried_on_the_next_change_or_stop() {
     settle().await;
 
     disk.fail_next();
-    let first = pool.lookup("first.test").unwrap();
+    let first = pool.lookup("first.test");
     settle().await;
     pass(FLUSH_INTERVAL).await;
     assert_eq!(disk.writes(), 1);
@@ -321,7 +321,7 @@ async fn a_failed_write_is_retried_on_the_next_change_or_stop() {
     pass(FLUSH_INTERVAL * 2).await;
     assert_eq!(disk.writes(), 1);
 
-    let second = pool.lookup("second.test").unwrap();
+    let second = pool.lookup("second.test");
     settle().await;
     pass(FLUSH_INTERVAL).await;
     assert_eq!(disk.writes(), 2);
@@ -329,7 +329,7 @@ async fn a_failed_write_is_retried_on_the_next_change_or_stop() {
     assert!(disk.maps(V4, "198.18.0.1/16", second, "second.test"));
 
     disk.fail_next();
-    let third = pool.lookup("third.test").unwrap();
+    let third = pool.lookup("third.test");
     settle().await;
     pass(FLUSH_INTERVAL).await;
     assert_eq!(disk.writes(), 3);

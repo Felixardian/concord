@@ -39,7 +39,6 @@ pub async fn run_quiet(program: &str, args: &[&str]) -> io::Result<ExitStatus> {
     }
 }
 
-#[cfg(linux_host)]
 pub fn runs_as_root() -> bool {
     // SAFETY: geteuid takes no arguments and cannot fail.
     unsafe { libc::geteuid() == 0 }

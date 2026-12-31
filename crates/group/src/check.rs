@@ -333,28 +333,24 @@ impl Check {
     /// and one the network changed under runs again.
     pub async fn check(&self, owner: &Outbounds) {
         loop {
+            let mut memo = self.round.lock().await;
+            let network = owner.shared.network.current();
+            let fresh = memo.at.is_some_and(|at| {
+                at.elapsed() < SHARE_ROUND
+                    && memo.version == self.version()
+                    && memo.network == network
+            });
+            if fresh {
+                return;
+            }
             let (version, nodes) = self.nodes();
             if nodes.is_empty() {
                 return;
             }
-            {
-                let mut memo = self.round.lock().await;
-                let current = self.version();
-                let network = owner.shared.network.current();
-                let fresh = memo.at.is_some_and(|at| {
-                    at.elapsed() < SHARE_ROUND && memo.version == current && memo.network == network
-                });
-                if !fresh {
-                    let (version, nodes) = self.nodes();
-                    memo.network = owner.run_round(self, version, nodes).await;
-                    memo.version = version;
-                    memo.at = Some(Instant::now());
-                    if memo.network != owner.shared.network.current() {
-                        continue;
-                    }
-                }
-            }
-            if self.version() == version {
+            memo.network = owner.run_round(self, version, nodes).await;
+            memo.version = version;
+            memo.at = Some(Instant::now());
+            if memo.network == owner.shared.network.current() && self.version() == version {
                 return;
             }
         }

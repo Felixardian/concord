@@ -191,15 +191,10 @@ pub async fn youtube_premium(env: &ServiceEnv<'_>) -> ServiceItem {
     };
     item.region = youtube_region(env.patterns, &result.body);
     item.status = if result.body_contains(&[
-        "youtube premium is not available in your country",
         "premium is not available in your country",
         "premium is not available in your region",
     ]) {
         UNSUPPORTED_REGION
-    } else if (200..300).contains(&result.status)
-        && result.body_contains(&["youtube premium", "ad-free", r#""browseid":"spunlimited""#])
-    {
-        AVAILABLE
     } else {
         status_from_code(result.status)
     };

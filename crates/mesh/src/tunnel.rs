@@ -129,7 +129,6 @@ impl Sink for Bridge {
 
     fn ended(&self, reason: String) {
         let _ = self.slot.apply(SlotEvent::Fail {
-            attempt_id: self.attempt.id,
             generation: self.attempt.generation,
             reason: ExitReason::NodeFailed(reason),
         });
@@ -329,7 +328,7 @@ pub(crate) mod tests {
             tracked.tasks.clone(),
         );
         let gen_env = GenerationEnv::new(env, concord_common::SockOpts::default());
-        let (mut attempt, _) = Attempt::new(1, &tracked.tasks);
+        let (mut attempt, _) = Attempt::new(&tracked.tasks);
         let ApplyResult::Started { generation, .. } = slot.apply(SlotEvent::Start(StartRequest {
             attempt: attempt.clone(),
             gen_env: gen_env.clone(),
@@ -408,7 +407,7 @@ pub(crate) mod tests {
             tasks.clone(),
         );
         let gen_env = GenerationEnv::new(test_env(), concord_common::SockOpts::default());
-        let (mut attempt, node_tasks) = Attempt::new(1, tasks);
+        let (mut attempt, node_tasks) = Attempt::new(tasks);
         let ApplyResult::Started { generation, .. } = slot.apply(SlotEvent::Start(StartRequest {
             attempt: attempt.clone(),
             gen_env: gen_env.clone(),

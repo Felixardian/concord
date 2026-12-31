@@ -4837,7 +4837,7 @@ async fn node_udp(relay: Option<&str>) {
     );
     rig.until_claim(NameClaim::No).await;
     if relay.is_none() {
-        send(&peer.with_port(124)).await.unwrap();
+        send(&Address::new("100.64.0.9", 124)).await.unwrap();
     }
     assert_eq!(
         send(&peer).await.unwrap_err().kind(),

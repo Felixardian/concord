@@ -63,12 +63,6 @@ impl Default for ListenSpec {
     }
 }
 
-/// A `user:pass` line, split at the first colon. A line without one is dropped.
-pub fn parse_credential(line: &str) -> Option<(String, String)> {
-    line.split_once(':')
-        .map(|(user, pass)| (user.to_owned(), pass.to_owned()))
-}
-
 #[derive(Debug, Default)]
 pub(crate) struct Authenticator {
     users: HashMap<String, String>,
@@ -327,15 +321,6 @@ mod tests {
         assert!(Policy::from_spec(&spec).admits(ip));
         spec.lan_disallowed_ips = vec![cidr("fd00::1")];
         assert!(!Policy::from_spec(&spec).admits(ip));
-    }
-
-    #[test]
-    fn credentials_split_at_the_first_colon() {
-        assert_eq!(
-            parse_credential("a:b:c"),
-            Some(("a".to_owned(), "b:c".to_owned()))
-        );
-        assert_eq!(parse_credential("nocolon"), None);
     }
 
     #[test]

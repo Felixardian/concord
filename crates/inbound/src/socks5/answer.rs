@@ -89,7 +89,7 @@ impl Answer for Refusal {
 /// closes without a reply. The socket is exposed for splicing only once
 /// answered.
 pub(crate) struct Answering {
-    tcp: Option<TcpStream>,
+    tcp: TcpStream,
     reply: [u8; 3 + 1 + 16 + 2],
     len: usize,
     sent: usize,
@@ -103,7 +103,7 @@ impl Answering {
         let len = write_head(&mut reply, [5, REP_SUCCEEDED, 0], &bound.into()).unwrap_or_default();
         let refusal = Arc::new(AtomicU8::new(REP_SUCCEEDED));
         let answering = Answering {
-            tcp: Some(tcp),
+            tcp,
             reply,
             len,
             sent: 0,
@@ -116,17 +116,11 @@ impl Answering {
         self.sent == self.len
     }
 
-    fn socket(&mut self) -> io::Result<&mut TcpStream> {
-        self.tcp
-            .as_mut()
-            .ok_or_else(|| io::ErrorKind::NotConnected.into())
-    }
-
     fn poll_answer(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         while !self.answered() {
             let reply = self.reply;
             let pending = reply.get(self.sent..self.len).unwrap_or_default();
-            let n = ready!(Pin::new(self.socket()?).poll_write(cx, pending))?;
+            let n = ready!(Pin::new(&mut self.tcp).poll_write(cx, pending))?;
             if n == 0 {
                 return Poll::Ready(Err(io::ErrorKind::WriteZero.into()));
             }
@@ -144,7 +138,7 @@ impl AsyncRead for Answering {
     ) -> Poll<io::Result<()>> {
         let this = self.get_mut();
         ready!(this.poll_answer(cx))?;
-        Pin::new(this.socket()?).poll_read(cx, buf)
+        Pin::new(&mut this.tcp).poll_read(cx, buf)
     }
 }
 
@@ -156,7 +150,7 @@ impl AsyncWrite for Answering {
     ) -> Poll<io::Result<usize>> {
         let this = self.get_mut();
         ready!(this.poll_answer(cx))?;
-        Pin::new(this.socket()?).poll_write(cx, data)
+        Pin::new(&mut this.tcp).poll_write(cx, data)
     }
 
     fn poll_write_vectored(
@@ -166,17 +160,17 @@ impl AsyncWrite for Answering {
     ) -> Poll<io::Result<usize>> {
         let this = self.get_mut();
         ready!(this.poll_answer(cx))?;
-        Pin::new(this.socket()?).poll_write_vectored(cx, bufs)
+        Pin::new(&mut this.tcp).poll_write_vectored(cx, bufs)
     }
 
     fn is_write_vectored(&self) -> bool {
-        self.tcp.as_ref().is_some_and(AsyncWrite::is_write_vectored)
+        self.tcp.is_write_vectored()
     }
 
     fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         let this = self.get_mut();
         ready!(this.poll_answer(cx))?;
-        Pin::new(this.socket()?).poll_flush(cx)
+        Pin::new(&mut this.tcp).poll_flush(cx)
     }
 
     fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
@@ -191,7 +185,7 @@ impl AsyncWrite for Answering {
             this.len = refused.len();
         }
         ready!(this.poll_answer(cx))?;
-        Pin::new(this.socket()?).poll_shutdown(cx)
+        Pin::new(&mut this.tcp).poll_shutdown(cx)
     }
 }
 
@@ -207,30 +201,26 @@ impl Stream for Answering {
         options: ReadBufferOptions,
     ) -> Poll<io::Result<StreamBuffer>> {
         ready!(self.poll_answer(cx))?;
-        self.socket()?.poll_read_buffer(cx, options)
+        self.tcp.poll_read_buffer(cx, options)
     }
 
     fn tcp(&self, _: IoSide) -> Option<&TcpStream> {
-        self.tcp.as_ref().filter(|_| self.answered())
+        self.answered().then_some(&self.tcp)
     }
 
-    fn into_tcp(mut self: Box<Self>) -> Result<OwnedTcp, BoxStream> {
-        match self.tcp.take() {
-            Some(tcp) if self.answered() => Box::new(tcp).into_tcp(),
-            tcp => {
-                self.tcp = tcp;
-                Err(self)
-            }
+    fn into_tcp(self: Box<Self>) -> Result<OwnedTcp, BoxStream> {
+        if self.answered() {
+            Box::new(self.tcp).into_tcp()
+        } else {
+            Err(self)
         }
     }
 
-    fn into_split(mut self: Box<Self>) -> (BoxRead, BoxWrite) {
-        match self.tcp.take() {
-            Some(tcp) if self.answered() => Box::new(tcp).into_split(),
-            tcp => {
-                self.tcp = tcp;
-                split_with_lock(self)
-            }
+    fn into_split(self: Box<Self>) -> (BoxRead, BoxWrite) {
+        if self.answered() {
+            Stream::into_split(Box::new(self.tcp))
+        } else {
+            split_with_lock(self)
         }
     }
 }

@@ -275,27 +275,31 @@ fn escape_class_literals(pattern: &str) -> Option<String> {
     (out != pattern).then_some(out)
 }
 
-fn escape_class(chars: &[char], mut i: usize, out: &mut String) -> usize {
-    if chars.get(i) == Some(&'^') {
-        out.push('^');
-        i += 1;
-    }
+fn escape_class(chars: &[char], i: usize, out: &mut String) -> usize {
+    let mut i = copy_negation(chars, i, out);
+    let mut depth = 1usize;
     let mut first = true;
     let mut in_range = false;
     while let Some(&c) = chars.get(i) {
         if c == ']' && !first {
             out.push(c);
-            return i + 1;
+            i += 1;
+            depth -= 1;
+            if depth == 0 {
+                break;
+            }
+            continue;
         }
         let item = item_at(chars, i);
         i += item.len();
+        let mut opens = false;
         if is_set_escape(item) {
             out.extend(item);
         } else if in_range {
             in_range = false;
             if item == ['['] {
                 out.push('[');
-                i = escape_class(chars, i, out);
+                opens = true;
             } else {
                 push_class_item(item, out);
             }
@@ -306,11 +310,24 @@ fn escape_class(chars: &[char], mut i: usize, out: &mut String) -> usize {
             in_range = true;
         } else if item == ['-'] && chars.get(i) == Some(&'[') && !first {
             out.push_str("-[");
-            i = escape_class(chars, i + 1, out);
+            i += 1;
+            opens = true;
         } else {
             push_class_item(item, out);
         }
-        first = false;
+        if opens {
+            depth += 1;
+            i = copy_negation(chars, i, out);
+        }
+        first = opens;
+    }
+    i
+}
+
+fn copy_negation(chars: &[char], i: usize, out: &mut String) -> usize {
+    if chars.get(i) == Some(&'^') {
+        out.push('^');
+        return i + 1;
     }
     i
 }
@@ -438,6 +455,11 @@ mod tests {
         for (filter, valid) in cases {
             assert_eq!(validate(filter).is_ok(), valid, "filter {filter:?}");
         }
+    }
+
+    #[test]
+    fn deeply_nested_classes_are_refused_without_running_out_of_stack() {
+        assert!(validate(&"[a-".repeat(200_000)).is_err());
     }
 
     #[test]

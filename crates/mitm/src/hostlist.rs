@@ -513,20 +513,20 @@ fn rejected_view(item: &RejectedItem) -> HostEntryView {
     }
 }
 
-impl From<Vec<HostEntryDef>> for HostList {
-    fn from(entries: Vec<HostEntryDef>) -> HostList {
-        HostList {
-            entries,
-            index: OnceLock::new(),
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use concord_config::mitm::parse_host_line;
 
     use super::*;
+
+    impl From<Vec<HostEntryDef>> for HostList {
+        fn from(entries: Vec<HostEntryDef>) -> HostList {
+            HostList {
+                entries,
+                index: OnceLock::new(),
+            }
+        }
+    }
 
     impl HostList {
         pub(crate) fn parse(lines: &[String]) -> (HostList, Vec<String>) {

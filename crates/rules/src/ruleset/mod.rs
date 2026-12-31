@@ -24,7 +24,7 @@ use crate::eval::{Ev, EvResult, Names};
 use crate::geo::{GeoFile, GeoStore};
 use crate::mrs::{self, MrsBehavior, MrsPayload};
 use crate::prog::Prog;
-use crate::program::{CompileEnv, CompileError, Demands};
+use crate::program::{CompileEnv, CompileError};
 
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum RuleSetError {
@@ -46,7 +46,7 @@ enum Body {
     Classical {
         prog: Prog,
         heap_bytes: usize,
-        demands: Demands,
+        http: bool,
         looked_outside: bool,
     },
     /// Bare domains and bare IP ranges in one list; it counts as classical.
@@ -83,14 +83,14 @@ pub struct ParsedRuleSet {
     pub geo_faults: Vec<GeoFault>,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum GeoFault {
     Missing(GeoFile),
     Invalid(GeoFile),
 }
 
 impl GeoFault {
-    pub(crate) fn of(err: &CompileError) -> Option<GeoFault> {
+    pub fn of(err: &CompileError) -> Option<GeoFault> {
         err.missing_geo_file()
             .map(GeoFault::Missing)
             .or_else(|| err.invalid_geo_file().map(GeoFault::Invalid))
@@ -118,7 +118,7 @@ impl RuleSet {
             Behavior::Classical => Body::Classical {
                 prog: Prog::default(),
                 heap_bytes: 0,
-                demands: Demands::default(),
+                http: false,
                 looked_outside: false,
             },
         };
@@ -180,25 +180,8 @@ impl RuleSet {
         self.count
     }
 
-    pub(crate) fn demands(&self) -> Demands {
-        match &self.body {
-            Body::Domain(_) => Demands {
-                domain: true,
-                ..Demands::default()
-            },
-            Body::Ip(_) => Demands {
-                ip: true,
-                resolve_ip: true,
-                ..Demands::default()
-            },
-            Body::Classical { demands, .. } => *demands,
-            Body::Mixed { .. } => Demands {
-                domain: true,
-                ip: true,
-                resolve_ip: true,
-                ..Demands::default()
-            },
-        }
+    pub(crate) fn reads_http(&self) -> bool {
+        matches!(self.body, Body::Classical { http: true, .. })
     }
 
     pub fn from_entries(
@@ -241,7 +224,7 @@ impl RuleSet {
                 Body::Classical {
                     heap_bytes: built.prog.heap_bytes(),
                     prog: built.prog,
-                    demands: built.demands,
+                    http: built.http,
                     looked_outside: built.looked_outside,
                 }
             }

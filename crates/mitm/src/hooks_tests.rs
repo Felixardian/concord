@@ -80,6 +80,7 @@ async fn a_dns_script_answers_or_leaves_the_domain_to_the_resolver() {
             "dns.js",
             "const answers = {\
                'one.test': {address: '203.0.113.1', ttl: 60},\
+               'long.test': {address: '203.0.113.1', ttl: 1e300},\
                'many.test': {addresses: ['203.0.113.2', '2001:db8::2']},\
                'server.test': {server: '192.0.2.53'},\
                'bad.test': {address: 'k8mark'},\
@@ -97,6 +98,13 @@ async fn a_dns_script_answers_or_leaves_the_domain_to_the_resolver() {
         DnsScriptAnswer::Addresses {
             ips: vec![ip("203.0.113.1")],
             ttl: Some(Duration::from_secs(60))
+        }
+    );
+    assert_eq!(
+        hooks.dns("dns", "long.test").await,
+        DnsScriptAnswer::Addresses {
+            ips: vec![ip("203.0.113.1")],
+            ttl: Some(Duration::from_secs(u32::MAX.into()))
         }
     );
     assert_eq!(

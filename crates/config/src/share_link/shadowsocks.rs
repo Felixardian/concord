@@ -8,33 +8,6 @@ use super::urlx::{
 };
 use crate::Map;
 
-const SS_CIPHERS: &[&str] = &[
-    "aes-128-gcm",
-    "aes-192-gcm",
-    "aes-256-gcm",
-    "chacha20-ietf-poly1305",
-    "xchacha20-ietf-poly1305",
-    "2022-blake3-aes-128-gcm",
-    "2022-blake3-aes-256-gcm",
-    "2022-blake3-chacha20-poly1305",
-    "aes-128-ctr",
-    "aes-192-ctr",
-    "aes-256-ctr",
-    "aes-128-cfb",
-    "aes-192-cfb",
-    "aes-256-cfb",
-    "rc4-md5",
-    "chacha20-ietf",
-    "xchacha20",
-    "none",
-    "plain",
-    "dummy",
-];
-
-fn valid_ss_method(cipher: &str) -> bool {
-    SS_CIPHERS.contains(&cipher.to_ascii_lowercase().as_str())
-}
-
 pub(super) fn decode_ss(
     scheme: &str,
     line: &str,
@@ -70,14 +43,6 @@ pub(super) fn decode_ss(
             };
             cipher = c.to_string();
             password = p.to_string();
-            if !valid_ss_method(&cipher) {
-                let alt = decode_base64_std(&cipher_raw).unwrap_or_default();
-                let alt = String::from_utf8_lossy(&alt).into_owned();
-                if let Some((c, p)) = alt.split_once(':') {
-                    cipher = c.to_string();
-                    password = p.to_string();
-                }
-            }
         }
     }
     let mut map = into_map(json!({

@@ -363,7 +363,7 @@ async fn a_short_name_is_found_by_its_address_without_allocating() {
     let (resolver, _) = crate::tests::support::build(&config);
     let (_, pool) = resolver.fake_ip_pools().next().unwrap();
     // No longer than 12 bytes, which a `Host` holds inline on 32-bit targets too.
-    let fake = pool.lookup("www.test.cn").unwrap();
+    let fake = pool.lookup("www.test.cn");
     let real = "93.184.0.1".parse().unwrap();
     resolver.insert_host_by_ip(real, "api.test.cn");
 
@@ -372,7 +372,7 @@ async fn a_short_name_is_found_by_its_address_without_allocating() {
     let by_fake = resolver.find_answer_by_ip(fake);
     let by_real = resolver.find_answer_by_ip(real);
     let (allocs, bytes) = stop();
-    assert_eq!(again, Some(fake));
+    assert_eq!(again, fake);
     assert_eq!(by_fake.unwrap().0, "www.test.cn");
     assert_eq!(by_real.unwrap().0, "api.test.cn");
     assert_eq!(allocs, 0, "{bytes} bytes counted");
