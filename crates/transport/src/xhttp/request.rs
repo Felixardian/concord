@@ -1,5 +1,4 @@
 use std::collections::BTreeMap;
-use std::io;
 
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
@@ -203,12 +202,7 @@ impl RequestFactory {
     }
 
     /// `FillPacketRequest`: the body is returned apart when the data rides in the body.
-    pub fn packet_request(
-        &self,
-        session: &str,
-        seq: u64,
-        data: Vec<u8>,
-    ) -> io::Result<(Built, Vec<u8>)> {
+    pub fn packet_request(&self, session: &str, seq: u64, data: Vec<u8>) -> (Built, Vec<u8>) {
         let mut req = Built::new(
             &self.settings.method,
             &self.opts.side.host,
@@ -240,7 +234,7 @@ impl RequestFactory {
         self.apply_padding(&mut req);
         self.apply_meta(&mut req, session, &seq.to_string());
         req.finish();
-        Ok((req, body))
+        (req, body)
     }
 
     fn chunks(&self, encoded: &str) -> Vec<String> {
@@ -329,7 +323,7 @@ mod tests {
                 data.extend((0..len).map(|i| i as u8));
                 let original = data.as_ptr();
                 let expected = data.clone();
-                let (req, body) = factory.packet_request("sess", 7, data).unwrap();
+                let (req, body) = factory.packet_request("sess", 7, data);
                 assert_eq!(req.path_and_query(), "/xh/sess/7");
                 assert_eq!(
                     req.headers.get("Referer"),
@@ -344,7 +338,7 @@ mod tests {
     #[test]
     fn packet_up_puts_session_and_seq_in_the_path() {
         let f = factory(base());
-        let (req, body) = f.packet_request("sess", 7, b"abc".to_vec()).unwrap();
+        let (req, body) = f.packet_request("sess", 7, b"abc".to_vec());
         assert_eq!(req.path_and_query(), "/xh/sess/7");
         assert_eq!(req.method, "POST");
         assert_eq!(body, b"abc");
@@ -360,7 +354,7 @@ mod tests {
         opts.request.session_placement = IdPlacement::Header;
         opts.request.seq_placement = IdPlacement::Cookie;
         let f = factory(opts);
-        let (req, _) = f.packet_request("sess", 3, b"x".to_vec()).unwrap();
+        let (req, _) = f.packet_request("sess", 3, b"x".to_vec());
         assert_eq!(req.path_and_query(), "/xh?pad=XXXXX");
         assert_eq!(req.headers.get("X-Session"), Some("sess"));
         assert_eq!(req.headers.get("Cookie"), Some("x_seq=3"));
@@ -375,7 +369,7 @@ mod tests {
         opts.request.uplink_chunk_size = "64".into();
         let f = factory(opts);
         let data = vec![7u8; 80];
-        let (req, body) = f.packet_request("s", 0, data.clone()).unwrap();
+        let (req, body) = f.packet_request("s", 0, data.clone());
         assert!(body.is_empty());
         let encoded = URL_SAFE_NO_PAD.encode(&data);
         let joined = format!(
@@ -390,7 +384,7 @@ mod tests {
         opts.request.uplink_data_placement = DataPlacement::Cookie;
         opts.request.uplink_data_key = "d".into();
         opts.request.uplink_chunk_size = "64".into();
-        let (req, body) = factory(opts).packet_request("s", 0, data).unwrap();
+        let (req, body) = factory(opts).packet_request("s", 0, data);
         assert!(body.is_empty());
         let cookie = req.headers.get("Cookie").unwrap();
         assert!(cookie.starts_with("d_0="));

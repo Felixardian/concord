@@ -303,7 +303,7 @@ impl BoringConnector {
     ) -> io::Result<TlsConn> {
         let slot = LogSlot::default();
         let mut stream = self
-            .handshake(name, RecordIo::new(io), Some(slot.clone()))
+            .handshake(name, RecordIo::new(io), slot.clone())
             .await?;
         stream.flush().await?;
         let Some((keys, alpn)) = handoff(stream.ssl(), &slot)? else {
@@ -327,7 +327,7 @@ impl BoringConnector {
     ) -> io::Result<TlsConn> {
         let slot = LogSlot::default();
         let mut stream = self
-            .handshake(name, RecordIo::new(io), Some(slot.clone()))
+            .handshake(name, RecordIo::new(io), slot.clone())
             .await?;
         stream.flush().await?;
         Ok(TlsConn::Buffered(crate::buffered::BufferedTls::boring(
@@ -344,14 +344,14 @@ impl BoringConnector {
     where
         S: AsyncRead + tokio::io::AsyncWrite + Unpin + fmt::Debug,
     {
-        self.handshake(name, io, None).await
+        self.handshake(name, io, LogSlot::default()).await
     }
 
     async fn handshake<S>(
         &self,
         name: ServerName<'static>,
         io: S,
-        log: Option<LogSlot>,
+        log: LogSlot,
     ) -> io::Result<tokio_boring::SslStream<S>>
     where
         S: AsyncRead + tokio::io::AsyncWrite + Unpin + fmt::Debug,
@@ -362,9 +362,7 @@ impl BoringConnector {
             failure: Mutex::new(None),
         });
         ssl.set_ex_data(self.index, cx.clone());
-        if let Some(slot) = log {
-            ssl.set_ex_data(self.log, slot);
-        }
+        ssl.set_ex_data(self.log, log);
         if let ServerName::DnsName(dns) = &name {
             ssl.set_hostname(dns.as_ref()).map_err(io::Error::other)?;
         }

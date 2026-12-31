@@ -544,6 +544,10 @@ async fn a_udp_session_resolves_names_with_the_session_resolver() {
         .await
         .expect("the node never came up");
     assert!(session.is_ok(), "{:?}", session.err());
+    let unknown = Address::new("nowhere.invalid", 53);
+    let failed = node.associate(&cx, &unknown).await.err().unwrap();
+    let failed = failed.to_string();
+    assert_eq!(failed.matches("can't resolve ip").count(), 1, "{failed}");
     drop((session, node));
     assert!(tracked.ended_within(Duration::from_secs(20)).await);
 }

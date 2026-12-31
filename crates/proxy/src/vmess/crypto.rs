@@ -325,6 +325,12 @@ impl BodyEncoder {
         chunked(self.option)
     }
 
+    /// True for unchunked `Security::None` TCP/MUX bodies, matching sing-vmess
+    /// `CreateWriter` (`protocol.go:254-283`) returning `upstream` directly.
+    pub(crate) fn is_raw(&self) -> bool {
+        !self.chunked() && self.security == Security::None
+    }
+
     pub(crate) fn owned_requirements(&self) -> Option<BufferRequirements> {
         self.data.as_ref()?;
         Some(BufferRequirements {

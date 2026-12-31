@@ -164,6 +164,7 @@ impl Server {
                     &[user],
                     Arc::default(),
                     Arc::default(),
+                    Arc::default(),
                 )))
             }
             Server::Ss(cipher) => {

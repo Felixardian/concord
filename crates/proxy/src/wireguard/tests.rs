@@ -13,6 +13,7 @@ use std::future::Future;
 use std::net::{IpAddr, Ipv4Addr};
 use std::pin::Pin;
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 use std::task::Poll;
 use std::time::Duration;
 
@@ -256,8 +257,8 @@ async fn callers_that_wait_for_the_tunnel_share_it_and_mark_it_used() {
     assert!(Arc::ptr_eq(&first, &second.unwrap()));
     assert!(Arc::ptr_eq(&first, &third.unwrap()));
     assert_eq!(
-        first.touch(),
-        3,
+        first.epoch.load(Ordering::Relaxed),
+        2,
         "only the two callers that waited count as uses of the new tunnel"
     );
 }
@@ -870,8 +871,6 @@ impl HostResolver for Failing {
         version: IpVersion,
         initiator: Initiator,
     ) -> std::io::Result<LookupIps> {
-        use std::sync::atomic::Ordering;
-
         if host != "wg.test" {
             return IpOnly.lookup(host, version, initiator).await;
         }

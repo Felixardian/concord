@@ -67,7 +67,6 @@ enum OneUdp {
 
 pub(super) struct Ss {
     kind: CipherKind,
-    context: SharedContext,
     keys: Keys,
     simple_obfs: Option<ObfsMode>,
     kept: Arc<Kept>,
@@ -165,11 +164,9 @@ pub(super) fn build(
             }
         }
     };
-    let context = kept.context.clone();
     let simple_obfs = server.simple_obfs.map(obfs_mode);
     Ok(Arc::new(Ss {
         kind,
-        context,
         keys,
         simple_obfs,
         kept: kept.clone(),
@@ -204,19 +201,23 @@ impl Ss {
     ) -> Option<(ServerStream<BoxStream>, Address, Option<Arc<str>>)> {
         let (mut server, named) = match &self.keys {
             Keys::One { key, .. } => (
-                ProxyServerStream::from_stream(self.context.clone(), stream, self.kind, key),
+                ProxyServerStream::from_stream(self.kept.context.clone(), stream, self.kind, key),
                 None,
             ),
             Keys::Tried(users) => {
                 let (name, key, head) = self.tried(users, &mut stream).await?;
                 let replayed: BoxStream = Box::new(PeekedStream::new(head, stream));
-                let server =
-                    ProxyServerStream::from_stream(self.context.clone(), replayed, self.kind, &key);
+                let server = ProxyServerStream::from_stream(
+                    self.kept.context.clone(),
+                    replayed,
+                    self.kind,
+                    &key,
+                );
                 (server, name)
             }
             Keys::Identified { psk, manager, .. } => (
                 ProxyServerStream::from_stream_with_user_manager(
-                    self.context.clone(),
+                    self.kept.context.clone(),
                     stream,
                     self.kind,
                     psk,

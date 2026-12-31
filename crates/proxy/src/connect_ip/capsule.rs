@@ -1,7 +1,7 @@
 use std::io;
 
 use bytes::{Buf, BytesMut};
-use concord_netstack::wire::{finish, sum_bytes};
+use concord_netstack::wire::{IPV4_HEADER, finish, sum_bytes};
 use quinn_proto::VarInt;
 use quinn_proto::coding::Codec;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
@@ -90,7 +90,11 @@ pub(super) fn prepend(packet: &mut BytesMut, head: &[u8]) -> io::Result<()> {
 pub(crate) fn decrement_hop(packet: &mut [u8]) -> bool {
     match packet.first().map(|b| b >> 4) {
         Some(4) => {
-            let Some(header) = packet.first_chunk_mut::<20>() else {
+            let Some((header, rest)) = packet.split_first_chunk_mut::<IPV4_HEADER>() else {
+                return false;
+            };
+            let options = (usize::from(header[0] & 0x0f) * 4).checked_sub(IPV4_HEADER);
+            let Some(options) = options.and_then(|len| rest.get(..len)) else {
                 return false;
             };
             if header[8] <= 1 {
@@ -98,7 +102,7 @@ pub(crate) fn decrement_hop(packet: &mut [u8]) -> bool {
             }
             header[8] -= 1;
             header[10..12].fill(0);
-            let sum = finish(sum_bytes(0, header));
+            let sum = finish(sum_bytes(sum_bytes(0, header), options));
             header[10..12].copy_from_slice(&sum.to_be_bytes());
             true
         }

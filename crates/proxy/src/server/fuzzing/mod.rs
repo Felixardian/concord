@@ -153,18 +153,24 @@ pub(super) fn opened(serve: Serve<'_>, bytes: &[u8], cuts: &[usize]) -> Option<(
 }
 
 fn trojan() -> Trojan {
-    Trojan::new(&[TrojanUser {
-        username: USER.to_owned(),
-        password: PASSWORD.to_owned(),
-    }])
+    Trojan::new(
+        &[TrojanUser {
+            username: USER.to_owned(),
+            password: PASSWORD.to_owned(),
+        }],
+        Arc::default(),
+    )
 }
 
 fn vless() -> Vless {
-    Vless::new(&[VlessUser {
-        username: USER.to_owned(),
-        uuid: UUID.to_owned(),
-        flow: String::new(),
-    }])
+    Vless::new(
+        &[VlessUser {
+            username: USER.to_owned(),
+            uuid: UUID.to_owned(),
+            flow: String::new(),
+        }],
+        Arc::default(),
+    )
 }
 
 fn anytls() -> Option<AnyTls> {

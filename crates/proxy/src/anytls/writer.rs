@@ -99,19 +99,12 @@ impl FrameWriter {
         if self.framer.buffering {
             self.framer.buffer.extend_from_slice(&syn);
             self.framer.buffering = false;
-            if head.is_empty() {
-                return Ok(());
-            }
             for write in self.framer.push(frame(CMD_PSH, sid, &head)) {
                 self.sink.write_all(&write).await?;
             }
             return self.sink.flush().await;
         }
         if self.framer.passes_through() {
-            if head.is_empty() {
-                self.sink.write_all(&syn).await?;
-                return self.sink.flush().await;
-            }
             let psh = header(CMD_PSH, sid, head.len());
             if self.sink.is_write_vectored() {
                 write_all_slices(&mut self.sink, [&syn, &psh, &head]).await?;
@@ -127,10 +120,8 @@ impl FrameWriter {
         for write in self.framer.push(syn.to_vec()) {
             self.sink.write_all(&write).await?;
         }
-        if !head.is_empty() {
-            for write in self.framer.push(frame(CMD_PSH, sid, &head)) {
-                self.sink.write_all(&write).await?;
-            }
+        for write in self.framer.push(frame(CMD_PSH, sid, &head)) {
+            self.sink.write_all(&write).await?;
         }
         self.sink.flush().await
     }

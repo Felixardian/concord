@@ -20,14 +20,16 @@ use crate::node::Link;
 struct GostRelay {
     info: OutboundInfo,
     link: Link,
-    opts: GostRelayOpts,
+    forward: bool,
+    username: String,
+    password: String,
 }
 
 impl GostRelay {
     async fn open(&self, cx: &DialCx<'_>, target: &Address, udp: bool) -> io::Result<BoxStream> {
         let mut stream = self.link.open(cx).await?;
-        let target = (!self.opts.forward).then_some(target);
-        let request = wire::request(target, udp, &self.opts.username, &self.opts.password)?;
+        let target = (!self.forward).then_some(target);
+        let request = wire::request(target, udp, &self.username, &self.password)?;
         stream.write_all(&request).await?;
         stream.flush().await?;
         Ok(wire::response_first(stream))
@@ -116,6 +118,8 @@ pub(crate) fn build(
             def.common.udp,
         ),
         link,
-        opts: opts.clone(),
+        forward: opts.forward,
+        username: opts.username.clone(),
+        password: opts.password.clone(),
     }))
 }

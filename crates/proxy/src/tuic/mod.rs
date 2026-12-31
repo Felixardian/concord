@@ -73,15 +73,10 @@ impl Tuic {
         }
         send.write_all(&head).await.map_err(io_error)?;
         let mut answer = [0u8; 3];
-        let read = recv.read_exact(&mut answer);
-        let read = if self.request_timeout.is_zero() {
-            read.await
-        } else {
-            tokio::time::timeout(self.request_timeout, read)
-                .await
-                .map_err(|_| io::Error::from(io::ErrorKind::TimedOut))?
-        };
-        read.map_err(io_error)?;
+        tokio::time::timeout(self.request_timeout, recv.read_exact(&mut answer))
+            .await
+            .map_err(|_| io::Error::from(io::ErrorKind::TimedOut))?
+            .map_err(io_error)?;
         check_response(&answer)?;
         Ok(Box::new(QuicStream::new(
             send,

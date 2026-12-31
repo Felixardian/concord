@@ -17,7 +17,7 @@ use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 use std::time::Duration;
 
-use concord_common::{BoxRead, BoxWrite, Stream, Tasks};
+use concord_common::{BoxRead, BoxWrite, Guarded, Stream, Tasks};
 use quinn::congestion::{CubicConfig, NewRenoConfig};
 use quinn::{AsyncUdpSocket, Endpoint, RecvStream, SendStream};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
@@ -28,7 +28,7 @@ pub use self::obfs::GeckoRange;
 use self::obfs::{Gecko, Salamander, WeChat, XPlus};
 pub use self::release::{Released, release_endpoint};
 pub use self::session_socket::SessionSocket;
-pub use self::sessions::{Fragment, Inbox, Sessions};
+pub use self::sessions::{Fragment, Inbox, Registration, Sessions};
 pub use self::shared::{DatagramHub, SharedConn};
 pub use self::socket::{Hop, SocketOpener};
 use self::socket::{Obfs, WrappedSocket};
@@ -269,54 +269,11 @@ impl Stream for QuicStream {
 
     fn into_split(self: Box<Self>) -> (BoxRead, BoxWrite) {
         let QuicStream { send, recv, _hold } = *self;
-        let hold: Arc<dyn Send + Sync> = Arc::from(_hold);
+        let hold: Option<Arc<dyn Send + Sync>> = Some(Arc::from(_hold));
         (
-            Box::new(QuicRead {
-                recv,
-                _hold: hold.clone(),
-            }),
-            Box::new(QuicWrite { send, _hold: hold }),
+            Box::new(Guarded::new(recv, hold.clone())),
+            Box::new(Guarded::new(send, hold)),
         )
-    }
-}
-
-struct QuicRead {
-    recv: RecvStream,
-    _hold: Arc<dyn Send + Sync>,
-}
-
-impl AsyncRead for QuicRead {
-    fn poll_read(
-        self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-        buf: &mut ReadBuf<'_>,
-    ) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.get_mut().recv).poll_read(cx, buf)
-    }
-}
-
-struct QuicWrite {
-    send: SendStream,
-    _hold: Arc<dyn Send + Sync>,
-}
-
-impl AsyncWrite for QuicWrite {
-    fn poll_write(
-        self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-        data: &[u8],
-    ) -> Poll<io::Result<usize>> {
-        Pin::new(&mut self.get_mut().send)
-            .poll_write(cx, data)
-            .map_err(io::Error::from)
-    }
-
-    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.get_mut().send).poll_flush(cx)
-    }
-
-    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.get_mut().send).poll_shutdown(cx)
     }
 }
 

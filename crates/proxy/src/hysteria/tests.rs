@@ -11,7 +11,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use bytes::Bytes;
-use concord_common::{Address, DialCx, Initiator, Outbound, PacketBuf, send_packet};
+use concord_common::{Address, DialCx, Initiator, Outbound, PacketBuf, PacketSession, send_packet};
 use concord_config::proxy::ProxyKind;
 use concord_config::{Capabilities, ProxyParse, parse_proxy};
 use concord_quic::{ObfsSpec, wrap_socket};
@@ -35,6 +35,8 @@ struct Behavior {
     refuse: Option<&'static str>,
     obfs: Option<ObfsSpec>,
     accepted: Arc<AtomicUsize>,
+    /// Every UDP session gets number 1, and the first ends as soon as it is granted.
+    reuses_session: bool,
 }
 
 impl Default for Behavior {
@@ -44,6 +46,7 @@ impl Default for Behavior {
             refuse: None,
             obfs: None,
             accepted: Arc::default(),
+            reuses_session: false,
         }
     }
 }
@@ -106,7 +109,9 @@ async fn session(conn: quinn::Connection, behavior: Behavior) {
     let mut next_session = 0u32;
     while let Ok((send, recv)) = conn.accept_bi().await {
         let (conn, sessions, behavior) = (conn.clone(), sessions.clone(), behavior.clone());
-        next_session += 1;
+        if !behavior.reuses_session || next_session == 0 {
+            next_session += 1;
+        }
         tokio::spawn(request(conn, send, recv, behavior, sessions, next_session));
     }
 }
@@ -137,8 +142,12 @@ async fn request(
     }
     if udp {
         let socket = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
-        sessions.lock().await.insert(id, socket.clone());
+        let earlier = sessions.lock().await.insert(id, socket.clone());
         send.write_all(&respond(true, id, "")).await.unwrap();
+        if behavior.reuses_session && earlier.is_none() {
+            let _ = send.finish();
+            return;
+        }
         let replier = tokio::spawn(async move {
             let mut buf = vec![0u8; 65536];
             while let Ok((n, from)) = socket.recv_from(&mut buf).await {
@@ -284,14 +293,18 @@ async fn echo_udp(outbound: &dyn Outbound, target: SocketAddr) {
     let env = test_env();
     let cx = DialCx::new(&env, Initiator::Direct, None);
     let session = outbound.associate(&cx, &dst(target)).await.unwrap();
+    echo_over(&*session, target).await;
+}
+
+async fn echo_over(session: &dyn PacketSession, target: SocketAddr) {
     for size in [10usize, 1100, 3000] {
         let data: Vec<u8> = (0..size).map(|i| (i % 249) as u8).collect();
         let mut packet = PacketBuf::with_headroom(session.headroom());
         packet.extend_from_slice(&data);
-        send_packet(&*session, &mut packet, &dst(target))
+        send_packet(session, &mut packet, &dst(target))
             .await
             .unwrap();
-        let (got, from) = tokio::time::timeout(Duration::from_secs(10), recv_in_place(&*session))
+        let (got, from) = tokio::time::timeout(Duration::from_secs(10), recv_in_place(session))
             .await
             .unwrap();
         assert_eq!(got, data, "{size} bytes");
@@ -312,6 +325,27 @@ async fn tcp_and_udp_cross_the_wire() {
     let outbound = client(port, json!({})).unwrap();
     echo_tcp(&*outbound, tcp).await.unwrap();
     echo_udp(&*outbound, udp).await;
+}
+
+#[tokio::test]
+async fn an_ended_session_leaves_the_next_one_of_its_number_alone() {
+    let behavior = Behavior {
+        reuses_session: true,
+        ..Behavior::default()
+    };
+    let (port, _server) = running(behavior).await;
+    let target = udp_echo().await;
+    let outbound = client(port, json!({})).unwrap();
+    let env = test_env();
+    let cx = DialCx::new(&env, Initiator::Direct, None);
+    let ended = outbound.associate(&cx, &dst(target)).await.unwrap();
+    let over = std::future::poll_fn(|cx| ended.poll_lend(cx, &mut |_, _, _| Ok(())));
+    let over = tokio::time::timeout(Duration::from_secs(10), over).await;
+    assert!(over.unwrap().is_err());
+    let next = outbound.associate(&cx, &dst(target)).await.unwrap();
+    ended.close();
+    drop(ended);
+    echo_over(&*next, target).await;
 }
 
 #[tokio::test]

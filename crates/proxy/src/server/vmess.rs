@@ -73,7 +73,12 @@ impl AuthIds {
 }
 
 impl Vmess {
-    pub(super) fn new(users: &[VmessUser], seen: Arc<AuthIds>, clock: Arc<ClockOffset>) -> Self {
+    pub(super) fn new(
+        users: &[VmessUser],
+        seen: Arc<AuthIds>,
+        clock: Arc<ClockOffset>,
+        mux: Arc<MuxServe>,
+    ) -> Self {
         let accounts = users
             .iter()
             .map(|entry| {
@@ -90,14 +95,8 @@ impl Vmess {
             accounts,
             seen,
             clock,
-            mux: Arc::default(),
+            mux,
         }
-    }
-
-    /// The listener's `mux-option`; without it, sing-mux sessions neither pad nor run Brutal.
-    pub(super) fn with_mux(mut self, mux: Arc<MuxServe>) -> Self {
-        self.mux = mux;
-        self
     }
 
     fn account(&self, auth_id: &[u8; 16]) -> Option<&Account> {
@@ -219,6 +218,7 @@ mod tests {
             }],
             Arc::default(),
             Arc::default(),
+            Arc::default(),
         );
         let cfg = Arc::new(VmessCfg::new(
             uuid,
@@ -294,6 +294,7 @@ mod tests {
             }],
             Arc::default(),
             Arc::default(),
+            Arc::default(),
         );
         let cfg = Arc::new(VmessCfg::new(
             uuid,
@@ -321,7 +322,7 @@ mod tests {
             alter_id: 0,
         }];
         for (seen, fresh) in [(server.seen.clone(), false), (Arc::default(), true)] {
-            let reloaded = Vmess::new(&users, seen, Arc::default());
+            let reloaded = Vmess::new(&users, seen, Arc::default(), Arc::default());
             let mut buffered = BufReader::new(replay(&wire).await);
             assert_eq!(reloaded.request(&mut buffered).await.is_some(), fresh);
         }
@@ -331,6 +332,7 @@ mod tests {
                 uuid: "00000000-0000-0000-0000-000000000001".into(),
                 alter_id: 0,
             }],
+            Arc::default(),
             Arc::default(),
             Arc::default(),
         );
@@ -365,7 +367,7 @@ mod tests {
                 uuid: uuid.into(),
                 alter_id: 0,
             }];
-            let server = Vmess::new(&users, Arc::default(), clock);
+            let server = Vmess::new(&users, Arc::default(), clock, Arc::default());
             let mut buffered = BufReader::new(replay(&wire).await);
             assert_eq!(server.request(&mut buffered).await.is_some(), accepted);
         }
@@ -507,7 +509,7 @@ mod tests {
                 uuid: known.into(),
                 alter_id: 0,
             }];
-            let server = Vmess::new(&users, Arc::default(), Arc::default());
+            let server = Vmess::new(&users, Arc::default(), Arc::default(), Arc::default());
             let now = SystemTime::now()
                 .duration_since(UNIX_EPOCH)
                 .unwrap()
@@ -539,6 +541,7 @@ mod tests {
                 uuid: uuid.into(),
                 alter_id: 0,
             }],
+            Arc::default(),
             Arc::default(),
             Arc::default(),
         );
@@ -587,7 +590,7 @@ mod tests {
         // 1. Controlled clock ±120 s (accepted) vs ±121 s (rejected) on both sides.
         let fixed_now: u64 = 1_800_000_000;
         let auth_cipher = AuthIdCipher::new(&cmd_key);
-        let win_server = Vmess::new(&users, Arc::default(), Arc::default());
+        let win_server = Vmess::new(&users, Arc::default(), Arc::default(), Arc::default());
         for (delta, accepted, rnd) in [
             (-121i64, false, [1, 0, 0, 1]),
             (-120i64, true, [1, 0, 0, 2]),
@@ -613,7 +616,12 @@ mod tests {
             .duration_since(UNIX_EPOCH)
             .unwrap()
             .as_secs();
-        let server = Arc::new(Vmess::new(&users, Arc::default(), Arc::default()));
+        let server = Arc::new(Vmess::new(
+            &users,
+            Arc::default(),
+            Arc::default(),
+            Arc::default(),
+        ));
 
         // Helper running production Vmess::handle without closing the client write half,
         // proving early stop, zero response bytes, and zero flow dispatches.
@@ -667,7 +675,7 @@ mod tests {
         let valid_wire1 = req1
             .seal_aead_with_rng(&cmd_key, i64::try_from(now).unwrap(), &mut SeqRng(0x41))
             .unwrap();
-        let fresh1 = Vmess::new(&users, Arc::default(), Arc::default());
+        let fresh1 = Vmess::new(&users, Arc::default(), Arc::default(), Arc::default());
         let mut ok_ctrl1 = BufReader::new(replay(&valid_wire1).await);
         assert!(fresh1.request(&mut ok_ctrl1).await.is_some());
 
@@ -690,7 +698,7 @@ mod tests {
         let valid_wire2 = req2
             .seal_aead_with_rng(&cmd_key, i64::try_from(now).unwrap(), &mut SeqRng(0x61))
             .unwrap();
-        let fresh2 = Vmess::new(&users, Arc::default(), Arc::default());
+        let fresh2 = Vmess::new(&users, Arc::default(), Arc::default(), Arc::default());
         let mut ok_ctrl2 = BufReader::new(replay(&valid_wire2).await);
         assert!(fresh2.request(&mut ok_ctrl2).await.is_some());
 

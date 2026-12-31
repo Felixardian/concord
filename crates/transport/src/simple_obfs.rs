@@ -14,6 +14,7 @@ use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use crate::http_obfs::wrap_with;
 use crate::http1::HeaderMap;
 use crate::outgoing::Outgoing;
+use crate::read_byte::poll_within;
 
 const CHUNK: usize = 1 << 14;
 const SERVER_HELLO_PREFIX: usize = 105;
@@ -356,20 +357,7 @@ impl ReadLayer for TlsRead {
                         self.0 = then.next();
                         continue;
                     }
-                    let take = (*left).min(buf.remaining());
-                    if take == 0 {
-                        return Poll::Ready(Ok(()));
-                    }
-                    let target = buf.initialize_unfilled_to(take);
-                    let mut window = ReadBuf::new(target);
-                    ready!(Pin::new(&mut *io).poll_read(cx, &mut window))?;
-                    let got = window.filled().len();
-                    if got == 0 {
-                        return Poll::Ready(Err(io::ErrorKind::UnexpectedEof.into()));
-                    }
-                    buf.advance(got);
-                    *left -= got;
-                    return Poll::Ready(Ok(()));
+                    return poll_within(io, cx, buf, left);
                 }
             }
         }

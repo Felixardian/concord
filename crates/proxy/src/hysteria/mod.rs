@@ -184,14 +184,19 @@ impl Outbound for Hysteria {
                 response.message
             )));
         }
+        let incoming = conn
+            .shared
+            .hub
+            .register(response.session)
+            .ok_or_else(|| io::Error::other("hysteria: the UDP session cannot be opened"))?;
         Ok(Arc::new(Hy1Packets::new(
             conn.shared.quic.conn.clone(),
-            conn.shared.hub.clone(),
+            incoming,
             response.session,
             stream,
             conn,
             &self.link.tasks,
-        )?))
+        )))
     }
 
     fn reset_sessions(&self) {

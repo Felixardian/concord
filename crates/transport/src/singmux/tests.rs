@@ -31,13 +31,12 @@ fn stream_requests_carry_all_three_address_families() {
 
 #[test]
 fn session_request_layout() {
-    assert_eq!(encode_request(0, 2, false), [0, 2]);
-    let padded = encode_request(1, 1, true);
+    assert_eq!(encode_request(2, false), [0, 2]);
+    let padded = encode_request(1, true);
     assert_eq!(&padded[..3], [1, 1, 1]);
     let len = usize::from(u16::from_be_bytes([padded[3], padded[4]]));
     assert!((256..768).contains(&len));
     assert_eq!(padded.len(), 5 + len);
-    assert_eq!(encode_request(1, 0, false), [1, 0, 0]);
 }
 
 #[tokio::test]

@@ -175,16 +175,14 @@ pub fn build(
         ListenerKind::Trojan(server) => {
             let front = Front::build(&server.security, &server.carriers, env)?;
             let kept = env.kept();
-            let conn = trojan::Trojan::new(&server.users)
-                .with_ss(server.ss.as_ref(), &kept.trojan_salts)?
-                .with_mux(MuxServe::new(&server.mux));
+            let conn = trojan::Trojan::new(&server.users, MuxServe::new(&server.mux))
+                .with_ss(server.ss.as_ref(), &kept.trojan_salts)?;
             (InboundKind::Trojan, Fronted::service(front, conn))
         }
         ListenerKind::Vless(server) => {
             let front = Front::build(&server.security, &server.carriers, env)?;
-            let conn = vless::Vless::new(&server.users)
-                .with_decryption(server.decryption.as_deref())?
-                .with_mux(MuxServe::new(&server.mux));
+            let conn = vless::Vless::new(&server.users, MuxServe::new(&server.mux))
+                .with_decryption(server.decryption.as_deref())?;
             (InboundKind::Vless, Fronted::service(front, conn))
         }
         ListenerKind::AnyTls(server) => {
@@ -196,9 +194,12 @@ pub fn build(
         }
         ListenerKind::Vmess(server) => {
             let front = Front::build(&server.security, &server.carriers, env)?;
-            let conn =
-                vmess::Vmess::new(&server.users, env.kept().vmess.clone(), env.clock.clone())
-                    .with_mux(MuxServe::new(&server.mux));
+            let conn = vmess::Vmess::new(
+                &server.users,
+                env.kept().vmess.clone(),
+                env.clock.clone(),
+                MuxServe::new(&server.mux),
+            );
             (InboundKind::Vmess, Fronted::service(front, conn))
         }
         ListenerKind::Shadowsocks(server) => {

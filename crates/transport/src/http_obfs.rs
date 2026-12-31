@@ -23,7 +23,7 @@ fn pick(items: &[String]) -> Option<&str> {
         .map(String::as_str)
 }
 
-pub(crate) type RequestBuilder = Box<dyn Fn(&[u8]) -> Vec<u8> + Send>;
+pub(crate) type RequestBuilder = Box<dyn FnOnce(&[u8]) -> Vec<u8> + Send>;
 
 pub(crate) fn wrap(io: BoxStream, opts: &HttpOptions, host: &str) -> BoxStream {
     let opts = opts.clone();
@@ -137,16 +137,14 @@ impl ReadLayer for HeadStrip {
 
 /// The first write goes out through `build`; everything after is raw.
 pub(crate) struct FirstRequest {
-    build: RequestBuilder,
-    written: bool,
+    build: Option<RequestBuilder>,
     out: Outgoing,
 }
 
 impl FirstRequest {
     pub(crate) fn new(build: RequestBuilder) -> Self {
         FirstRequest {
-            build,
-            written: false,
+            build: Some(build),
             out: Outgoing::new(),
         }
     }
@@ -159,15 +157,15 @@ impl WriteLayer for FirstRequest {
         cx: &mut Context<'_>,
         data: &[u8],
     ) -> Poll<io::Result<usize>> {
-        if self.written {
+        if self.build.is_none() {
             return self.out.poll_write_passthrough(io, cx, data);
         }
-        let build = &self.build;
-        let written = &mut self.written;
+        let build = &mut self.build;
         self.out
             .poll_write_record(io, cx, data, usize::MAX, |out, chunk| {
-                *out = build(chunk);
-                *written = true;
+                if let Some(build) = build.take() {
+                    *out = build(chunk);
+                }
             })
     }
 

@@ -289,13 +289,14 @@ impl HeadReader {
         io: &mut S,
     ) -> Poll<io::Result<Vec<u8>>> {
         loop {
-            if let Some(end) = self.scan.advance(&self.buf, self.line_check)? {
+            let within = self.buf.get(..self.limit).unwrap_or(&self.buf);
+            if let Some(end) = self.scan.advance(within, self.line_check)? {
                 let rest = self.buf.split_off(end);
                 let head = std::mem::replace(&mut self.buf, rest);
                 self.scan = HeadScan::default();
                 return Poll::Ready(Ok(head));
             }
-            if self.buf.len() > self.limit {
+            if self.buf.len() >= self.limit {
                 return Poll::Ready(Err(invalid("HTTP head too large")));
             }
             let mut chunk = [0u8; READ_CHUNK];
@@ -415,6 +416,19 @@ mod tests {
         );
         assert_eq!(find_head_end(b"HTTP/1.1 200 OK\nA: b\n\nrest"), Some(22));
         assert_eq!(find_head_end(b"HTTP/1.1 200 OK\r\nA: b\r\n"), None);
+    }
+
+    #[tokio::test]
+    async fn the_head_limit_holds_however_the_head_arrives() {
+        let head = b"GET / HTTP/1.1\r\n\r\n";
+        for cut in [1, head.len() - 2, head.len()] {
+            for (limit, fits) in [(head.len(), true), (head.len() - 1, false)] {
+                let (first, last) = head.split_at(cut);
+                let mut io = tokio::io::AsyncReadExt::chain(first, last);
+                let read = HeadReader::with_limit(limit).read_head(&mut io).await;
+                assert_eq!(read.is_ok(), fits, "{cut} of {limit}");
+            }
+        }
     }
 
     #[test]

@@ -253,28 +253,6 @@ pub(crate) fn parse_alpn_single(data: &[u8]) -> Option<&[u8]> {
     protos.next().is_none().then_some(proto)
 }
 
-/// Zero-allocation iterator over `OfferedPsks.identities` (RFC 8446 §4.2.11).
-pub(crate) struct PskIdentities<'a>(Cursor<'a>);
-
-impl<'a> Iterator for PskIdentities<'a> {
-    type Item = Option<&'a [u8]>;
-
-    fn next(&mut self) -> Option<Self::Item> {
-        if self.0.is_empty() {
-            return None;
-        }
-        let Some(label) = self.0.try_vec16().filter(|id| !id.is_empty()) else {
-            self.0 = Cursor::new(&[]);
-            return Some(None);
-        };
-        if self.0.try_take(4).is_none() {
-            self.0 = Cursor::new(&[]);
-            return Some(None);
-        }
-        Some(Some(label))
-    }
-}
-
 /// Zero-allocation iterator over `OfferedPsks.binders` (RFC 8446 §4.2.11).
 /// Yields borrowed slices into the original message so callers can derive exact byte offsets.
 pub(crate) struct PskBinders<'a>(Cursor<'a>);
@@ -295,18 +273,15 @@ impl<'a> Iterator for PskBinders<'a> {
 }
 
 /// Parses a `pre_shared_key` ClientHello extension payload (RFC 8446 §4.2.11: non-empty
-/// identities list followed by non-empty binders list, exact).
-pub(crate) fn parse_psk_offer(data: &[u8]) -> Option<(PskIdentities<'_>, PskBinders<'_>)> {
+/// identities list followed by non-empty binders list, exact) for its binders.
+pub(crate) fn parse_psk_binders(data: &[u8]) -> Option<PskBinders<'_>> {
     let mut ext = Cursor::new(data);
     let identities = ext.try_vec16()?;
     let binders = ext.try_vec16()?;
     if !ext.is_empty() || identities.is_empty() || binders.is_empty() {
         return None;
     }
-    Some((
-        PskIdentities(Cursor::new(identities)),
-        PskBinders(Cursor::new(binders)),
-    ))
+    Some(PskBinders(Cursor::new(binders)))
 }
 
 /// Zero-allocation borrowed view of a TLS ServerHello message, read once for both the outbound

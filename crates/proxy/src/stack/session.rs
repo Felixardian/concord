@@ -176,9 +176,7 @@ impl<T: SessionTunnel<R>, R: Copy + Send + Into<UdpIp>> PacketSession for StackS
         }
         let (from, data) = ready!(self.port.poll_recv(cx))?;
         if take(cx, UdpPayload::Borrowed(&data), Address::from(from)).is_err() {
-            if let Some(slot) = lock(&self.port.stack.inner).udp.get_mut(&self.port.port) {
-                slot.refused = Some((from, data));
-            }
+            self.port.put_back(from, data);
             return Poll::Pending;
         }
         Poll::Ready(Ok(()))

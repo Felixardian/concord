@@ -44,7 +44,6 @@ enum Engine {
 pub struct TlsConnector {
     server_name: Option<String>,
     engine: Engine,
-    fingerprint: Option<ClientFingerprint>,
     ech: Option<Box<LazyEch>>,
     retry: EchRetry,
 }
@@ -108,7 +107,6 @@ impl TlsConnector {
             return Ok(Self {
                 server_name,
                 engine: Engine::Tls13(RealityClient::jls(&options, trust)?),
-                fingerprint: options.client_fingerprint,
                 ech: None,
                 retry: EchRetry::default(),
             });
@@ -135,7 +133,6 @@ impl TlsConnector {
             return Ok(Self {
                 server_name,
                 engine: Engine::Tls13(client),
-                fingerprint: options.client_fingerprint,
                 ech: None,
                 retry: EchRetry::default(),
             });
@@ -162,7 +159,6 @@ impl TlsConnector {
             return Ok(Self {
                 server_name,
                 engine: Engine::Boring(connector),
-                fingerprint: Some(used),
                 ech: None,
                 retry,
             });
@@ -183,7 +179,6 @@ impl TlsConnector {
         Ok(Self {
             server_name,
             engine: Engine::Rustls(config),
-            fingerprint: None,
             ech: None,
             retry,
         })
@@ -207,15 +202,9 @@ impl TlsConnector {
         Ok(Self {
             server_name: options.server_name.filter(|name| !name.is_empty()),
             engine: Engine::Rustls(config),
-            fingerprint: None,
             ech: None,
             retry: EchRetry::default(),
         })
-    }
-
-    /// The fingerprint the hello follows, `None` for the plain rustls hello.
-    pub fn fingerprint(&self) -> Option<ClientFingerprint> {
-        self.fingerprint
     }
 
     fn name_text<'a>(&'a self, sni_fallback: &'a str) -> &'a str {

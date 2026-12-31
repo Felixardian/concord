@@ -196,25 +196,40 @@ trait SessionOwner: Send + Sync {
     fn remove_instance(&self, id: u32, generation: u64);
 }
 
-/// Receives assembled datagrams for one registered session and releases its slot on drop.
-pub struct Inbox {
-    rx: mpsc::Receiver<(Address, Bytes)>,
+#[derive(Clone)]
+pub struct Registration {
     owner: Weak<dyn SessionOwner>,
     id: u32,
     generation: u64,
+}
+
+impl Registration {
+    /// Gives the id up unless a later session holds it. What the inbox has queued stays readable.
+    pub fn release(&self) {
+        if let Some(owner) = self.owner.upgrade() {
+            owner.remove_instance(self.id, self.generation);
+        }
+    }
+}
+
+pub struct Inbox {
+    rx: mpsc::Receiver<(Address, Bytes)>,
+    registration: Registration,
 }
 
 impl Inbox {
     pub fn poll_recv(&mut self, cx: &mut Context<'_>) -> Poll<Option<(Address, Bytes)>> {
         self.rx.poll_recv(cx)
     }
+
+    pub fn registration(&self) -> Registration {
+        self.registration.clone()
+    }
 }
 
 impl Drop for Inbox {
     fn drop(&mut self) {
-        if let Some(owner) = self.owner.upgrade() {
-            owner.remove_instance(self.id, self.generation);
-        }
+        self.registration.release();
     }
 }
 
@@ -294,9 +309,11 @@ impl<A: AddrCost + Send + 'static> Sessions<A> {
             id,
             Inbox {
                 rx,
-                owner,
-                id,
-                generation,
+                registration: Registration {
+                    owner,
+                    id,
+                    generation,
+                },
             },
         ))
     }

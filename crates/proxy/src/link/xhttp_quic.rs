@@ -50,7 +50,7 @@ pub(super) fn dial(
         server_name: Some(sni),
         crypto: quic_crypto(&options, ctx.trust.clone(), &["h3"])?,
         transport: {
-            let mut transport = H3Settings::new(reuse).transport()?;
+            let mut transport = transport(reuse)?;
             concord_quic::limit_windows(&mut transport, ctx.quic_windows);
             LinkTransport::Fixed(Arc::new(transport))
         },
@@ -77,38 +77,21 @@ pub(super) fn dial(
 const IDLE_TIMEOUT: Duration = Duration::from_secs(300);
 const KEEP_ALIVE: Duration = Duration::from_secs(10);
 
-#[derive(Debug, PartialEq, Eq)]
-struct H3Settings {
-    idle: Duration,
-    keep_alive: Option<Duration>,
-    server_bidi: u32,
-    datagram_buffer: Option<usize>,
+fn transport(reuse: Option<&XhttpReuse>) -> Result<quinn::TransportConfig, BuildError> {
+    let idle = IDLE_TIMEOUT
+        .try_into()
+        .map_err(|err| BuildError::invalid(format!("xhttp idle timeout: {err}")))?;
+    let mut transport = transport_config();
+    transport
+        .max_concurrent_bidi_streams(0u32.into())
+        .max_idle_timeout(Some(idle))
+        .keep_alive_interval(keep_alive(reuse))
+        .datagram_receive_buffer_size(None);
+    Ok(transport)
 }
 
-impl H3Settings {
-    fn new(reuse: Option<&XhttpReuse>) -> Self {
-        Self {
-            idle: IDLE_TIMEOUT,
-            keep_alive: XhttpReuse::keep_alive(reuse, KEEP_ALIVE)
-                .map(|period| period.min(IDLE_TIMEOUT / 2)),
-            server_bidi: 0,
-            datagram_buffer: None,
-        }
-    }
-
-    fn transport(self) -> Result<quinn::TransportConfig, BuildError> {
-        let idle = self
-            .idle
-            .try_into()
-            .map_err(|err| BuildError::invalid(format!("xhttp idle timeout: {err}")))?;
-        let mut transport = transport_config();
-        transport
-            .max_concurrent_bidi_streams(self.server_bidi.into())
-            .max_idle_timeout(Some(idle))
-            .keep_alive_interval(self.keep_alive)
-            .datagram_receive_buffer_size(self.datagram_buffer);
-        Ok(transport)
-    }
+fn keep_alive(reuse: Option<&XhttpReuse>) -> Option<Duration> {
+    XhttpReuse::keep_alive(reuse, KEEP_ALIVE).map(|period| period.min(IDLE_TIMEOUT / 2))
 }
 
 #[cfg(test)]
@@ -168,21 +151,13 @@ mod tests {
     }
 
     #[test]
-    fn xhttp_h3_quic_settings_match_reference() {
+    fn xhttp_h3_keep_alive_matches_reference() {
         for (period, seconds) in [(0, Some(10)), (37, Some(37)), (400, Some(150)), (-1, None)] {
             let reuse = XhttpReuse {
                 h_keep_alive_period: period,
                 ..Default::default()
             };
-            assert_eq!(
-                H3Settings::new(Some(&reuse)),
-                H3Settings {
-                    idle: Duration::from_secs(300),
-                    keep_alive: seconds.map(Duration::from_secs),
-                    server_bidi: 0,
-                    datagram_buffer: None,
-                }
-            );
+            assert_eq!(keep_alive(Some(&reuse)), seconds.map(Duration::from_secs));
         }
     }
 

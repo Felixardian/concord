@@ -1,5 +1,5 @@
 use std::io;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::UNIX_EPOCH;
 
 use aes::Aes128;
@@ -160,7 +160,7 @@ impl Session {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(PartialEq, Eq)]
 pub(super) enum Kind {
     Origin,
     Sha1V4,
@@ -175,7 +175,6 @@ pub(super) struct ProtocolFactory {
     pub(super) user: UserData,
     pub(super) auth: Mutex<AuthData>,
     pub(super) clock: Clock,
-    pub(super) sizes: Option<(Vec<usize>, Vec<usize>)>,
 }
 
 fn user_data(param: &str, key: &[u8], derive: impl Fn(&str) -> Vec<u8>) -> UserData {
@@ -215,7 +214,10 @@ impl ProtocolFactory {
             "auth_aes128_md5" => (Kind::Aes(Hash::Md5), 9),
             "auth_aes128_sha1" => (Kind::Aes(Hash::Sha1), 9),
             "auth_chain_a" => (Kind::Chain(ChainKind::A), 4),
-            "auth_chain_b" => (Kind::Chain(ChainKind::B), 4),
+            "auth_chain_b" => {
+                let sizes = Arc::new(chain::data_sizes(&key));
+                (Kind::Chain(ChainKind::B(sizes)), 4)
+            }
             other => {
                 return Err(BuildError::invalid(format!(
                     "ssr initialize protocol error: protocol {other} not supported"
@@ -234,8 +236,6 @@ impl ProtocolFactory {
             key,
             overhead: obfs_overhead + overhead,
         };
-        let sizes =
-            (kind == Kind::Chain(ChainKind::B)).then(|| super::chain::data_sizes(&base.key));
         Ok(ProtocolFactory {
             kind,
             base,
@@ -245,7 +245,6 @@ impl ProtocolFactory {
                 connection_id: 0,
             }),
             clock,
-            sizes,
         })
     }
 
@@ -288,10 +287,8 @@ impl ProtocolFactory {
                     AesDecoder(AesKeys::new(hash, &self.user.key)),
                 ))
             }
-            Kind::Chain(kind) => {
-                let sizes = self.sizes.clone();
-                let (encoder, decoder) =
-                    chain::codecs(kind, &self.base, &self.user, sizes, &session);
+            Kind::Chain(ref kind) => {
+                let (encoder, decoder) = chain::codecs(kind, &self.base, &self.user, &session);
                 Box::new(codec(io, encoder, decoder))
             }
         }

@@ -126,6 +126,10 @@ async fn hello_on_the_wire(fingerprint: ClientFingerprint) -> Vec<u8> {
         TrustStore::from_parts(Vec::new(), b"", Vec::new()),
     )
     .unwrap();
+    first_hello(connector).await
+}
+
+pub(super) async fn first_hello(connector: TlsConnector) -> Vec<u8> {
     let (client, mut server) = duplex(1 << 16);
     let attempt = tokio::spawn(async move {
         let _ = connector.connect(Box::new(client), "").await;

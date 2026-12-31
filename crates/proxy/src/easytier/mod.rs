@@ -148,10 +148,7 @@ impl Outbound for EasyTier {
             },
         );
         if let Address::Domain(host, _) = hint {
-            session
-                .seed(host)
-                .await
-                .map_err(|err| context(err, "can't resolve ip"))?;
+            session.seed(host).await?;
         }
         Ok(Arc::new(session))
     }

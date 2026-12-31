@@ -17,7 +17,7 @@ use crate::error::invalid_data;
 use crate::fingerprints::{GROUP_P256, GROUP_X25519, GROUP_X25519_MLKEM768};
 use crate::server::ServeOutcome;
 use crate::tls13::finish::{FinishedDue, client_finished_direct};
-use crate::tls13::flight::{AwaitingFinished, ServerFlight, TrafficSecrets};
+use crate::tls13::flight::{AwaitingFinished, ServerFlight, ServerSigner, TrafficSecrets};
 use crate::tls13::schedule::{CHANGE_CIPHER_SPEC, CT_HANDSHAKE, RecordKey, Suite};
 use crate::tls13::share::server_share;
 use crate::tls13::stream::Tls13Stream;
@@ -25,7 +25,6 @@ use crate::tls13::wire::{
     HS_NEW_SESSION_TICKET, HS_SERVER_HELLO, handshake_record, put_len16, put_u24,
 };
 
-pub(super) const SIG_ECDSA_P256_SHA256: u16 = 0x0403;
 /// TLS alert descriptions of RFC 8446 §6.2, which QUIC carries as `0x100 + alert` (RFC 9001 §4.8).
 const ALERT_HANDSHAKE_FAILURE: u8 = 40;
 const ALERT_ILLEGAL_PARAMETER: u8 = 47;
@@ -39,7 +38,6 @@ const TICKET_BASE_LEN: usize = 73;
 /// The groups of `jls-tls` `defaults.go:16-21` that real clients send a key share for, in its
 /// preference order.
 const SERVER_GROUPS: [u16; 3] = [GROUP_X25519_MLKEM768, GROUP_X25519, GROUP_P256];
-const CHACHA20_POLY1305: u16 = 0x1303;
 /// `jls-tls` `common.go:68` `maxUselessRecords = 16`.
 const MAX_USELESS: usize = 16;
 
@@ -211,7 +209,7 @@ impl JlsCore {
                 ))?,
             ),
         };
-        if !hello.signature_algorithms.contains(&SIG_ECDSA_P256_SHA256) {
+        if !hello.signature_algorithms.contains(&self.cert.scheme()) {
             return Err(post_auth(
                 ALERT_HANDSHAKE_FAILURE,
                 "JLS: no usable signature algorithm",
@@ -343,7 +341,7 @@ impl JlsServer {
 /// The client's order, except that a machine without AES-GCM hardware takes ChaCha20-Poly1305
 /// whenever it is offered.
 fn pick_suite(offered: &[u16], aes_gcm_hardware: bool) -> Option<Suite> {
-    if !aes_gcm_hardware && offered.contains(&CHACHA20_POLY1305) {
+    if !aes_gcm_hardware && offered.contains(&Suite::ChaCha20Poly1305.id()) {
         return Some(Suite::ChaCha20Poly1305);
     }
     offered.iter().find_map(|&id| Suite::from_id(id))
@@ -496,6 +494,7 @@ mod tests {
     };
     use tokio::io::{AsyncReadExt, AsyncWriteExt, duplex};
 
+    use super::super::cert::SCHEME_ECDSA_P256_SHA256;
     use super::*;
     use crate::tls13::schedule::CT_CHANGE_CIPHER_SPEC;
     use crate::{ClientFingerprint, TlsConnector, TlsOptions, TrustStore};
@@ -868,7 +867,7 @@ mod tests {
         let mut ch = raw_client_hello(
             "jls.test",
             (GROUP_X25519, key.compute_public_key().unwrap().as_ref()),
-            &[SIG_ECDSA_P256_SHA256],
+            &[SCHEME_ECDSA_P256_SHA256],
             true,
         );
         auth.seal(&mut ch).unwrap();
@@ -977,7 +976,7 @@ mod tests {
             let mut ch = raw_client_hello(
                 "jls.test",
                 (GROUP_X25519, key.compute_public_key().unwrap().as_ref()),
-                &[SIG_ECDSA_P256_SHA256],
+                &[SCHEME_ECDSA_P256_SHA256],
                 false,
             );
             auth.seal(&mut ch).unwrap();
@@ -1026,7 +1025,7 @@ mod tests {
                     GROUP_X25519,
                     secret_key.compute_public_key().unwrap().as_ref(),
                 ),
-                &[SIG_ECDSA_P256_SHA256],
+                &[SCHEME_ECDSA_P256_SHA256],
                 offer_psk_dhe,
             );
             auth.seal(&mut ch).unwrap();

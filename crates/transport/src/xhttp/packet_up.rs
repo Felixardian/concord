@@ -135,7 +135,7 @@ async fn upload_loop(shared: &Shared, up: Launcher) -> io::Result<()> {
             std::mem::take(&mut state.buf)
         };
         shared.space.wake();
-        let (request, body) = up.factory.packet_request(&up.session, seq, payload)?;
+        let (request, body) = up.factory.packet_request(&up.session, seq, payload);
         let status = up.transport.fixed(&request, body, &up.scope).await?;
         if status != 200 {
             return Err(io::Error::other(format!(
