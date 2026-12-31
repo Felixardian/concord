@@ -573,9 +573,7 @@ pub(crate) fn build(
 ) -> Result<Arc<dyn Outbound>, BuildError> {
     let link = Link::plain(def, &opts.server, opts.port, &ctx.tasks);
     Ok(Arc::new(Cns {
-        info: link
-            .egress
-            .info(def, &opts.server, opts.port),
+        info: link.egress.info(def, &opts.server, opts.port),
         link,
         opts: opts.clone(),
         password: Arc::from(opts.password.as_bytes()),
