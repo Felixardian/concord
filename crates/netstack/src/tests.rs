@@ -1166,7 +1166,12 @@ async fn closed_still_delivers(batched: bool) {
     use concord_common::DirectIo;
     use std::task::{Context, Poll};
 
+    let up = pattern(250_000, 7);
+    // All of it and the FIN fit in the window, so the connection closes before the socket is read.
+    let mut config = StackConfig::default();
+    config.tcp.recv_buffer = 2 * up.len();
     let mut link = Link::new(0, 0);
+    link.server = TcpStack::new(config);
     link.batched = batched;
     let (client_addr, server_addr) = addrs();
     let mut client = link
@@ -1177,22 +1182,32 @@ async fn closed_still_delivers(batched: bool) {
     let mut server = link.accepted.pop().unwrap();
     let (near, mut far) = small_buffer_pair(4096).await;
     let mut attached = server.attach_owned(&mut Some(near.into())).unwrap();
-    let up = pattern(250_000, 7);
-    let (sent_tx, mut sent) = tokio::sync::oneshot::channel();
-    {
+    let client_task = {
         let up = up.clone();
         tokio::spawn(async move {
             client.write_all(&up).await.unwrap();
             client.shutdown().await.unwrap();
-            let _ = sent_tx.send(());
             let mut rest = Vec::new();
             client.read_to_end(&mut rest).await.unwrap();
-        });
-    }
-    drive(&mut link, |_| sent.try_recv().is_ok(), 10).await;
+        })
+    };
+    let client_fin = |link: &mut Link| {
+        link.delivered.iter().any(|(to_server, packet)| {
+            let Ok(Parsed::Packet(view)) = parse_packet(packet) else {
+                return false;
+            };
+            *to_server && parse_tcp(view.l4).is_ok_and(|seg| seg.has(FLAG_FIN))
+        })
+    };
+    drive(&mut link, client_fin, 10).await;
     run_for(&mut link, Duration::from_millis(300)).await;
     far.shutdown().await.unwrap();
     run_for(&mut link, Duration::from_millis(300)).await;
+    assert!(client_task.is_finished(), "both sides have closed");
+    assert!(
+        !cfg!(target_os = "linux") || attached.moved().0 < up.len() as u64,
+        "the socket has no room for the tail; other kernels may take it all unread"
+    );
     let reader = tokio::spawn(async move {
         let mut got = Vec::new();
         far.read_to_end(&mut got).await.unwrap();
