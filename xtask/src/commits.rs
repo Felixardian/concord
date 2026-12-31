@@ -1,10 +1,13 @@
 //! `xtask check-commits <git log revisions>`: holds commit messages to `rules.md`, Commits: a Conventional
 //! Commits subject with a scope, no trailer or line that credits or links a coding agent, none of the
-//! internal coordination names the published tree keeps out (`internal_marks`), and no published
+//! private names the published tree keeps out (`private_names`), and no published
 //! third-party module's mark or link (`module_marks`). Commits older than the one that added this file
 //! are skipped: published history, which other repositories pin, cannot be reworded.
 
+use std::path::Path;
 use std::process::Command;
+
+use crate::private_names::{self, Deny};
 
 const SELF: &str = "xtask/src/commits.rs";
 
@@ -31,6 +34,7 @@ pub fn check(revisions: &[String]) -> Result<(), String> {
     if revisions.is_empty() {
         return Err("usage: xtask check-commits <git log revisions, e.g. origin/dev..HEAD>".into());
     }
+    let deny = private_names::load(&Path::new(env!("CARGO_MANIFEST_DIR")).join(".."))?;
     let mut command = Command::new("git");
     command
         .args(["log", "--no-merges", "--format=%H%x00%B%x1e"])
@@ -55,7 +59,7 @@ pub fn check(revisions: &[String]) -> Result<(), String> {
     for record in log.split('\x1e').map(str::trim).filter(|r| !r.is_empty()) {
         let (hash, message) = record.split_once('\0').unwrap_or((record, ""));
         count += 1;
-        for problem in message_problems(message) {
+        for problem in message_problems(message, &deny) {
             problems.push(format!("{}: {problem}", &hash[..hash.len().min(12)]));
         }
     }
@@ -90,7 +94,7 @@ fn baseline() -> Result<Option<String>, String> {
         .map(str::to_owned))
 }
 
-fn message_problems(message: &str) -> Vec<String> {
+fn message_problems(message: &str, deny: &[Deny]) -> Vec<String> {
     let mut problems = Vec::new();
     let subject = message.lines().next().unwrap_or("");
     if !subject_ok(subject) {
@@ -104,8 +108,8 @@ fn message_problems(message: &str) -> Vec<String> {
         }
     }
     for line in message.lines() {
-        for (name, kind) in crate::internal_marks::internal_marks(line) {
-            problems.push(format!("`{name}` is {kind}; say what it is or measured"));
+        for name in private_names::find(line, deny) {
+            problems.push(format!("{name}; say what it is or measured"));
         }
     }
     problems.extend(crate::module_marks::message_problems(message));
@@ -151,6 +155,11 @@ fn credits_an_agent(line: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::private_names::tests::{DENIED, PASSED, fake_deny};
+
+    fn message_problems(message: &str) -> Vec<String> {
+        super::message_problems(message, &[])
+    }
 
     #[test]
     fn the_baseline_is_a_commit_that_has_this_file() {
@@ -204,18 +213,21 @@ mod tests {
     }
 
     #[test]
-    fn internal_names_in_a_message_are_reported() {
-        for (line, kind) in crate::internal_marks::tests::INTERNAL_LINES {
-            let found = message_problems(&format!("fix(tun): keep the queue whole\n\n{line}\n"));
-            assert_eq!(found.len(), 1, "{line}: {found:?}");
-            assert!(found[0].contains(kind), "{line}: {found:?}");
+    fn a_private_name_in_a_message_is_reported() {
+        for (line, category) in DENIED {
+            for message in [
+                format!("fix(tun): keep the queue whole\n\n{line}\n"),
+                format!("fix(tun): {line}"),
+            ] {
+                let found = super::message_problems(&message, &fake_deny());
+                assert_eq!(found.len(), 1, "{message}: {found:?}");
+                assert!(found[0].contains(category), "{message}: {found:?}");
+            }
         }
-        for (line, _) in crate::internal_marks::tests::INTERNAL_LINES {
-            assert_eq!(
-                message_problems(&format!("fix(tun): {line}")).len(),
-                1,
-                "{line}"
-            );
+        for line in PASSED {
+            let message = format!("fix(tun): keep the queue whole\n\n{line}\n");
+            let found = super::message_problems(&message, &fake_deny());
+            assert_eq!(found, Vec::<String>::new(), "{line}");
         }
     }
 
@@ -242,14 +254,6 @@ mod tests {
             let found = message_problems(&message);
             assert_eq!(found.len(), 1, "{message}: {found:?}");
             assert!(found[0].starts_with(&format!("`{marker}`")), "{found:?}");
-        }
-    }
-
-    #[test]
-    fn messages_with_names_shaped_like_internal_ones_pass() {
-        for line in crate::internal_marks::tests::PUBLIC_LINES {
-            let message = format!("fix(tun): keep the queue whole\n\n{line}\n");
-            assert_eq!(message_problems(&message), Vec::<String>::new(), "{line}");
         }
     }
 

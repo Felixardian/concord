@@ -553,7 +553,9 @@ async fn a_client_outlives_a_stop_until_the_users_it_came_in_by_change() {
 async fn shadow_tls_listeners_serve_concord_clients_past_a_real_handshake() {
     let tcp = tcp_echo().await;
     let udp = udp_echo().await;
-    let (decoy, _, _) = tls13_echo().await;
+    let (decoy, _, _) = tls13_echo(2).await;
+    // A v2 client reads a ticket that comes after its handshake as data.
+    let (ticketless, _, _) = tls13_echo(0).await;
     let handshake = format!("handshake: {{dest: '{decoy}', proxy: DIRECT}}");
     let v3 = format!(
         "shadow-tls: {{enable: true, version: 3, users: [{{name: sam, password: one}}], {handshake}}}"
@@ -580,7 +582,7 @@ async fn shadow_tls_listeners_serve_concord_clients_past_a_real_handshake() {
         ),
         (
             format!(
-                "{{name: in, type: vmess, listen: 127.0.0.1, port: PORT, ws-path: /ws, users: [{{uuid: {UUID}, alterId: 0}}], shadow-tls: {{enable: true, version: 2, password: pw, {handshake}}}}}"
+                "{{name: in, type: vmess, listen: 127.0.0.1, port: PORT, ws-path: /ws, users: [{{uuid: {UUID}, alterId: 0}}], shadow-tls: {{enable: true, version: 2, password: pw, handshake: {{dest: '{ticketless}', proxy: DIRECT}}}}}}"
             ),
             format!(
                 "{{name: out, type: vmess, server: 127.0.0.1, port: PORT, uuid: {UUID}, alterId: 0, cipher: auto, udp: true, tls: true, {decoy_tls}, network: ws, ws-opts: {{path: /ws}}, shadow-tls-opts: {{password: pw, version: 2}}}}"
@@ -678,6 +680,7 @@ async fn serves_in_a_profile(
     .await
     .unwrap_or_else(|err| panic!("{listener}: {err:?}"));
     rig.engine.start_listeners().await;
+    assert_eq!(rig.engine.faults(), [], "{listener}: did not start");
 
     // The listener and its handshake decoy can still be settling when the
     // first dial lands, so a refusal is retried rather than failing the case.
@@ -690,7 +693,7 @@ async fn serves_in_a_profile(
                     attempts += 1;
                     tokio::time::sleep(std::time::Duration::from_millis(100)).await;
                 }
-                Err(err) => panic!("{listener}: {err}"),
+                Err(err) => panic!("{listener}: {err}\n{}", flows(&rig)),
             }
         }
     };
@@ -842,20 +845,23 @@ fn flows(rig: &Rig) -> String {
 }
 
 /// A TLS 1.3 echo server, so that a Vision flow to it hands both directions to the socket,
-/// and the records it read and wrote.
-async fn tls13_echo() -> (
+/// and the records it read and wrote. It sends `tickets` once a client's handshake is done.
+async fn tls13_echo(
+    tickets: usize,
+) -> (
     SocketAddr,
     rustls_pki_types::CertificateDer<'static>,
     concord_test_support::tap::Seen,
 ) {
     let made = rcgen::generate_simple_self_signed(vec!["inner.test".to_owned()]).unwrap();
     let key = rustls_pki_types::PrivateKeyDer::try_from(made.signing_key.serialize_der()).unwrap();
-    let config = tokio_rustls::rustls::ServerConfig::builder_with_protocol_versions(&[
+    let mut config = tokio_rustls::rustls::ServerConfig::builder_with_protocol_versions(&[
         &tokio_rustls::rustls::version::TLS13,
     ])
     .with_no_client_auth()
     .with_single_cert(vec![made.cert.der().clone()], key)
     .unwrap();
+    config.send_tls13_tickets = tickets;
     let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(config));
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
     let addr = listener.local_addr().unwrap();
@@ -880,7 +886,7 @@ async fn tls13_echo() -> (
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_vision_listener_carries_an_inner_tls13_connection_both_ways() {
-    let (echo, inner, echoed) = tls13_echo().await;
+    let (echo, inner, echoed) = tls13_echo(2).await;
     let port = port_to_bind_later();
     let (relay, outer) =
         concord_test_support::tap::tap(SocketAddr::from((Ipv4Addr::LOCALHOST, port))).await;
@@ -1651,7 +1657,7 @@ async fn jls_listeners_serve_concord_clients_and_fall_back_strangers() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn vless_decryption_vision_direct_and_restart_ticket_recovery() {
-    let (echo, inner, echoed) = tls13_echo().await;
+    let (echo, inner, echoed) = tls13_echo(2).await;
     let tcp = tcp_echo().await;
     let port = port_to_bind_later();
     let (relay, outer) =

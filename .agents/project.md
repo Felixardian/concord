@@ -13,8 +13,8 @@ there. Toolchain: Rust as pinned in `rust-toolchain.toml`, edition 2024.
   deleted; a setting that maps onto an existing mechanism is mapped, not rebuilt.
 - **Modern.** Old protocols, ciphers and fingerprints are not replicated for their own sake. What is not supported is
   reported as a clear config warning.
-- Fix a functional defect directly. A change with a trade-off or a visible side effect goes to the user as a judgment
-  with the evidence, and the user decides.
+- Fix a functional defect directly. Ask before a change with a trade-off or a visible side effect, with the evidence for
+  both sides.
 
 ## Scope
 

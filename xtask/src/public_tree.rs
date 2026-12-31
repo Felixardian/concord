@@ -1,7 +1,6 @@
 //! Holds the published tree to what a reader outside the project can use. The docs state the current
 //! rule, choice or number: no commit hash of this repository, no date, and no pointer into the
-//! git-ignored `docs/private/` beyond one line in `AGENTS.md`. No tracked file outside `vendor/` names
-//! a home directory or the project's internal coordination (`internal_marks`), and no tracked file that
+//! git-ignored `docs/private/`. No tracked file outside `vendor/` names a home directory, and none that
 //! is not Rust source names a public IPv4 host outside the documentation ranges and the public
 //! resolvers. When `docs/private/public-tree-deny.txt` exists, no tracked file outside `vendor/` uses
 //! the names it lists either.
@@ -10,7 +9,7 @@ use std::net::Ipv4Addr;
 use std::path::Path;
 use std::process::{Command, Stdio};
 
-use crate::internal_marks;
+use crate::private_names::{self, Deny};
 
 const DOC_FILES: &[&str] = &[
     "AGENTS.md",
@@ -20,14 +19,13 @@ const DOC_FILES: &[&str] = &[
     "xtask/tunables.txt",
 ];
 const DOC_DIRS: &[&str] = &[".agents", "docs"];
-const POINTER_HOME: &str = "AGENTS.md";
 const PRIVATE_DIR: &str = "docs/private";
-const DENY_FILE: &str = "docs/private/public-tree-deny.txt";
+const PATCHES: &str = "vendor/PATCHES.md";
 /// Years a dated note could carry; a date outside them is a spec example, such as `1900-01-01`.
 const HISTORY_YEARS: std::ops::RangeInclusive<u16> = 2020..=2039;
 const HOMES: &[&str] = &["/Users/", "/home/"];
 /// The checks themselves, which spell out what they look for.
-const EXEMPT: &[&str] = &["xtask/src/public_tree.rs", "xtask/src/internal_marks.rs"];
+const EXEMPT: &str = "xtask/src/public_tree.rs";
 const PUBLIC_RESOLVERS: &[Ipv4Addr] = &[
     Ipv4Addr::new(1, 1, 1, 1),
     Ipv4Addr::new(1, 0, 0, 1),
@@ -81,15 +79,12 @@ pub(crate) fn check(root: &Path) -> Result<(), String> {
         .map(str::to_string)
         .collect();
     let commits = concord_commits(root, &candidates);
-    let deny = load_deny(root)?;
+    let deny = private_names::load(root)?;
     for (path, text) in &docs {
         problems.extend(doc_problems(path, text, &commits));
     }
     for path in tracked(root) {
-        if path.starts_with("vendor/")
-            || path.ends_with("Cargo.lock")
-            || EXEMPT.contains(&path.as_str())
-        {
+        if !is_checked(&path) {
             continue;
         }
         let Ok(text) = std::fs::read_to_string(root.join(&path)) else {
@@ -104,61 +99,14 @@ pub(crate) fn check(root: &Path) -> Result<(), String> {
     }
 }
 
-/// A name the private deny list keeps out of the tree. A pattern ending in `_` or `-` matches a word
-/// that starts with it, one ending in `/` a path that starts with it, and any other a whole word.
-struct Deny {
-    pattern: String,
-    category: String,
-}
-
-impl Deny {
-    fn matches(&self, line: &str) -> bool {
-        if self.pattern.ends_with('/') {
-            return line.match_indices(self.pattern.as_str()).any(|(start, _)| {
-                !line[..start].ends_with(|c: char| c.is_ascii_alphanumeric() || "_/".contains(c))
-            });
-        }
-        let prefix = self.pattern.ends_with(['_', '-']);
-        internal_marks::words(line).any(|word| {
-            if prefix {
-                word.len() > self.pattern.len() && word.starts_with(self.pattern.as_str())
-            } else {
-                word == self.pattern
-            }
-        })
-    }
-}
-
-/// Reads `<pattern> [category]` lines; `#` starts a comment. No file, no names.
-fn load_deny(root: &Path) -> Result<Vec<Deny>, String> {
-    let text = match std::fs::read_to_string(root.join(DENY_FILE)) {
-        Ok(text) => text,
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
-        Err(err) => return Err(format!("{DENY_FILE}: {err}")),
-    };
-    Ok(text
-        .lines()
-        .map(|line| line.split_once('#').map_or(line, |(body, _)| body).trim())
-        .filter(|line| !line.is_empty())
-        .map(|line| {
-            let (pattern, category) = line.split_once(char::is_whitespace).unwrap_or((line, ""));
-            let category = category.trim();
-            Deny {
-                pattern: pattern.to_string(),
-                category: if category.is_empty() {
-                    "a private name"
-                } else {
-                    category
-                }
-                .to_string(),
-            }
-        })
-        .collect())
+fn is_checked(path: &str) -> bool {
+    (path == PATCHES || !path.starts_with("vendor/"))
+        && !path.ends_with("Cargo.lock")
+        && path != EXEMPT
 }
 
 fn doc_problems(path: &str, text: &str, commits: &[String]) -> Vec<String> {
     let mut problems = Vec::new();
-    let mut pointers = 0;
     for (index, line) in text.lines().enumerate() {
         let at = format!("{path}:{}", index + 1);
         for word in hex_words(line) {
@@ -174,26 +122,8 @@ fn doc_problems(path: &str, text: &str, commits: &[String]) -> Vec<String> {
             ));
         }
         if line.contains(PRIVATE_DIR) {
-            pointers += 1;
-            if path != POINTER_HOME || pointers > 1 {
-                problems.push(format!(
-                    "{at}: `{PRIVATE_DIR}` is git-ignored; only one line in {POINTER_HOME} may name it"
-                ));
-            }
-        }
-    }
-    problems
-}
-
-fn denied(path: &str, text: &str, deny: &[Deny]) -> Vec<String> {
-    let mut problems = Vec::new();
-    for (index, line) in text.lines().enumerate() {
-        for name in deny.iter().filter(|name| name.matches(line)) {
             problems.push(format!(
-                "{path}:{}: `{}` is {}",
-                index + 1,
-                name.pattern,
-                name.category
+                "{at}: `{PRIVATE_DIR}` is git-ignored; say here what a reader needs"
             ));
         }
     }
@@ -201,14 +131,12 @@ fn denied(path: &str, text: &str, deny: &[Deny]) -> Vec<String> {
 }
 
 fn file_problems(path: &str, text: &str, deny: &[Deny]) -> Vec<String> {
-    let mut problems = denied(path, text, deny);
+    let mut problems = Vec::new();
     let is_rust = path.ends_with(".rs");
     for (index, line) in text.lines().enumerate() {
         let at = format!("{path}:{}", index + 1);
-        for (name, kind) in internal_marks::internal_marks(line) {
-            problems.push(format!(
-                "{at}: `{name}` is {kind}; say what it is, not where the project keeps it"
-            ));
+        for name in private_names::find(line, deny) {
+            problems.push(format!("{at}: {name}"));
         }
         for home in HOMES {
             if line.contains(home) {
@@ -278,7 +206,7 @@ fn ipv4s(line: &str) -> Vec<(Ipv4Addr, bool)> {
         let start = start + (token.len() - token.trim_start_matches('.').len());
         let token = token.trim_matches('.');
         if token.split('.').count() != 4
-            || line[..start].ends_with(|c: char| c.is_ascii_alphabetic())
+            || line[..start].ends_with(|c: char| c.is_ascii_alphabetic() || c == '§')
         {
             continue;
         }
@@ -365,27 +293,10 @@ pub(crate) fn tracked(root: &Path) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    const FAKE_DENY: &str = "# fake names\n\
-                             zzq_ an internal run name\n\
-                             zzqres/ an internal result directory\n\
-                             Zzqboss a coordination name\n\
-                             zzq-ledger.md\n\
-                             ZZQPLAN- a coordination file\n";
-
-    fn fake_deny() -> Vec<Deny> {
-        let root = tempfile::tempdir().unwrap();
-        std::fs::create_dir_all(root.path().join("docs/private")).unwrap();
-        std::fs::write(root.path().join(DENY_FILE), FAKE_DENY).unwrap();
-        load_deny(root.path()).unwrap()
-    }
+    use crate::private_names::tests::{DENIED, fake_deny};
 
     fn doc(path: &str, text: &str) -> Vec<String> {
         doc_problems(path, text, &["abc1234".to_string()])
-    }
-
-    fn denied(line: &str) -> Vec<String> {
-        file_problems("crates/x/src/lib.rs", line, &fake_deny())
     }
 
     #[test]
@@ -411,13 +322,13 @@ mod tests {
             .collect();
         assert_eq!(problems.len(), 1, "{problems:#?}");
         assert!(problems[0].starts_with(&format!("{deep}/pacing.md:1")));
-        assert!(problems[0].contains("only one line"));
+        assert!(problems[0].contains("git-ignored"));
     }
 
     #[test]
     fn present_tense_docs_pass() {
-        let text = "sing-tun `611d83b7` reads 34 kB (`stack_go.go:12`, `client_cores`, v1.19.33).\n\
-                    Maintainers may keep notes in `docs/private/`.\n";
+        let text =
+            "sing-tun `611d83b7` reads 34 kB (`stack_go.go:12`, `client_cores`, v1.19.33).\n";
         assert_eq!(doc("AGENTS.md", text), Vec::<String>::new());
     }
 
@@ -441,57 +352,24 @@ mod tests {
     }
 
     #[test]
-    fn a_private_pointer_outside_its_one_line_is_reported() {
-        assert!(doc(".agents/x.md", "see `docs/private/x`")[0].contains("only one line"));
-        let twice = "`docs/private/`\n`docs/private/`\n";
-        assert_eq!(doc("AGENTS.md", twice).len(), 1);
-    }
-
-    #[test]
-    fn every_tracked_file_is_held_to_the_internal_names() {
-        for (line, kind) in internal_marks::tests::INTERNAL_LINES {
-            let found = file_problems("crates/x/src/lib.rs", line, &[]);
-            assert_eq!(found.len(), 1, "{line}: {found:?}");
-            assert!(found[0].contains(kind), "{line}: {found:?}");
-        }
-        for line in internal_marks::tests::PUBLIC_LINES {
-            assert_eq!(
-                file_problems("crates/x/src/lib.rs", line, &[]),
-                Vec::<String>::new(),
-                "{line}"
-            );
+    fn a_private_pointer_is_reported() {
+        for path in ["AGENTS.md", ".agents/x.md"] {
+            assert!(doc(path, "see `docs/private/x`")[0].contains("git-ignored"));
         }
     }
 
     #[test]
-    fn the_private_deny_list_reports_its_names_by_category() {
-        for (line, category) in [
-            ("`zzq_rec_land_2`", "an internal run name"),
-            ("(`zzq_diag_{6,9b}`)", "an internal run name"),
-            ("read in `zzqres/refs/x`", "an internal result directory"),
-            ("the Zzqboss approves", "a coordination name"),
-            ("the `zzq-ledger.md` entry", "a private name"),
-            ("see ZZQPLAN-T-TUN.md", "a coordination file"),
-        ] {
-            let found = denied(line);
-            assert_eq!(found.len(), 1, "{line}");
-            assert!(found[0].ends_with(category), "{line}: {found:?}");
-        }
-        for line in [
-            "`zzq_` alone",
-            "a/zzqres/x",
-            "Zzqbosses",
-            "`zzqx_run`",
-            "ZZQPLAN-",
-        ] {
-            assert_eq!(denied(line), Vec::<String>::new(), "{line}");
-        }
+    fn only_the_patch_notes_are_checked_under_vendor() {
+        assert!(is_checked("vendor/PATCHES.md"));
+        assert!(!is_checked("vendor/quinn/README.md"));
     }
 
     #[test]
-    fn without_a_deny_list_no_names_are_denied() {
-        let root = tempfile::tempdir().unwrap();
-        assert!(load_deny(root.path()).unwrap().is_empty());
+    fn a_private_name_is_reported_in_any_file() {
+        let (line, category) = DENIED[0];
+        let found = file_problems("crates/x/src/lib.rs", line, &fake_deny());
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert!(found[0].contains(category), "{found:?}");
     }
 
     #[test]
@@ -509,7 +387,7 @@ mod tests {
             "route: 128.0.0.0/1",
             "fake-ip-range: 198.18.0.1/16",
             "10.0.0.2 127.0.0.1 100.64.0.1 0.0.0.0",
-            "build 10.0.26300.9818, v1.19.33.1",
+            "build 10.0.26300.9818, v1.19.33.1, RFC 9000 §13.4.2.1",
         ] {
             assert_eq!(
                 file_problems("c.yaml", ok, &[]),

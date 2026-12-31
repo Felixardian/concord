@@ -23,14 +23,14 @@ held to and what goes wrong when measuring.
 - **Landing gate for a change.** A change lands when it is, taken as a whole, no worse than the reference core, or no
   worse than `main` built from the same tree and run in the same session. As a whole means that what it gains is worth
   what it gives up: correctness first, then CPU, then throughput, then memory, and what a user notices before a peak
-  figure. A trade is stated in one line of the review entry and recorded as a known gap. A change that is worse than
-  both does not land. The maintainers decide when it is unclear, or when the change itself leaves a metric clearly
-  behind the reference core, by about 10% or more. A functional error, lost data, a lost connection or memory that
-  keeps growing is fixed first.
+  figure. A trade is stated in one line of the change's description and recorded as a known gap. A change that is worse
+  than both does not land. Ask first when it is unclear, or when the change itself leaves a metric clearly behind the
+  reference core, by about 10% or more. A functional error, lost data, a lost connection or memory that keeps growing is
+  fixed first.
   - Metrics: throughput, core and server CPU per GB, RR p99, fairness (Jain and the slowest flow) and memory.
     Diagnostics (context switches, p999 and other tail extremes, busy-core share, interval variance) only explain them.
     One slow round is recorded and decides nothing.
-  - A change that only removes copies lands on its review and tests, and is measured together with others like it.
+  - A change that only removes copies lands on its tests, and is measured together with others like it.
   - The checks Test Scope in `commands.md` gives its final commit pass, and the bench tier the change's reach calls for
     ran (below).
 - **Bench tier by reach.** What the changed code can execute decides the tier, not the size of the diff:
@@ -44,27 +44,27 @@ held to and what goes wrong when measuring.
     matters, say), not every protocol.
   - *Global*: code or settings every case runs through, such as the runtime, relay, engine, buffers, allocator, a
     dependency or a build setting all protocols link. Write the predicted side effects (which cases, which metrics,
-    which direction) before measuring. When each is predictable, sound in theory and in line with mainstream
-    practice (argued in the review entry; matching one reference is not the test), the quick workloads on the cases the
+    which direction) before measuring. When each is predictable, sound in theory and in line with mainstream practice
+    (argued in the change's description; matching one reference is not the test), the quick workloads on the cases the
     predictions name are enough; otherwise the standard quick tier as well. When those runs have no unexplained
-    regression, the change lands before the full tier, marked as such: the mark names the change, what it reaches, the
-    runs, and the side effects it could still have.
+    regression, the change lands without the full tier; its description names what it reaches, the runs, and the side
+    effects it could still have.
 - **Heaviest cell first, widen on a surprise.** Within its reach, a plan first measures, for each code path the change
   reaches, the one workload that loads that path hardest (full rate, the most bytes or operations through the changed
   code), plus one control case that does not run it. Other load modes (rate-limited, keep-awake), other cases on the
   same path and repeat runs are added only when those first cells show an unpredicted change, or when the cost the
   change adds does not grow with the load the heaviest cell applies (timers, wakeups, idle work). The plan names its
-  first cells and the triggers for adding more before measuring; the review entry lists the cells not run and why, and
-  Known Gaps records the conditions left unmeasured when the change lands.
+  first cells and the triggers for adding more before measuring; the change's description lists the cells not run and
+  why, and Known Gaps records the conditions left unmeasured when the change lands.
 - **Each change measures its own reach, the same way on every platform.** Reach is the cases and
   workloads its code paths execute, on each platform those paths run on, and nothing beyond it; a branch behind a
   condition reaches only the cases that can meet it (next rule). A path the change
   touches (TUN, a BoringSSL fingerprint, a mux, UDP over a stream, WireGuard) is part of its reach and measured by
-  the change itself. The review entry lists the reach as platform × case × workload; a Global change lists the
+  the change itself. The change's description lists the reach as platform × case × workload; a Global change lists the
   representative set.
 - **A gated branch is measured where it can fire.** When a change adds behaviour behind a condition (a size, a
   count, a mode) and a case's workload provably never meets it, that case is outside the new behaviour's reach: a
-  test, or a counter from a diagnostic run, shows the branch is not taken there, and the review entry names the
+  test, or a counter from a diagnostic run, shows the branch is not taken there, and the change's description names the
   condition and that evidence in place of a bench run. The check itself still runs in that case; when it is a
   constant-time comparison with no allocation, lock, copy or dynamic dispatch, it needs no bench either. Cases
   where the branch can fire are measured as usual, and so is any case where the evidence is missing or the check
@@ -83,18 +83,10 @@ held to and what goes wrong when measuring.
   Linux only: one job builds the same commit with the old and the new toolchain as two arms and runs them in the same
   rounds. Windows, macOS and Android are not measured for it; the full gate still runs everywhere it runs for any
   change.
-- **The full tier runs only when the maintainers ask for it**; neither a landing nor a release calls for
-  it. A gate on it comes after the known gaps are cleared and the methods settled.
-- **Clearing a mark**, whichever comes first:
-  - each listed side effect is ruled out, by reasoning from the code in the review entry or by a run that measures
-    that effect;
-  - later runs on `main` from other work (baselines, landing runs) cover the listed effects with nothing pointing
-    at the change.
-  Time on `main` alone clears nothing. A full tier on `main`, when one is asked for, clears every mark. A
-  regression found later is bisected over the marked commits first.
+- **Neither a landing nor a release calls for the full tier.**
 - **A result the code does not explain** is measured once more on that case alone: a regression where the change
   cannot run, or one nobody predicted. One that repeats is traced to its shared cause (binary layout, a shared crate,
-  the build) or recorded as a known gap; one that does not is noted in the review entry.
+  the build) or recorded as a known gap; one that does not is noted in the change's description.
 - **A correctness fix** is judged on its regression test and an argument from the protocol specification or a
   mainstream implementation, not on a figure. What it costs is recorded as a known gap. A perf claim made for it still
   needs a run.
@@ -111,7 +103,7 @@ held to and what goes wrong when measuring.
 A known gap is a gap against the reference core, or a regression against `main` accepted at landing, that is still owed.
 Its record gives the numbers, the core, platform, case and workload that measured them, the reason and the evidence for
 it, the next lead to try, and what would make it urgent. A change that adds or edits a known gap gives that text in its
-review entry. A figure measured on an earlier `main` is measured again before it is read as a gap.
+description. A figure measured on an earlier `main` is measured again before it is read as a gap.
 
 A recorded figure, here or in `reference-choices.md`, stays with the core it was measured against. Where that is not the
 reference core for the item, the item is measured against the reference core when it is next worked on, or before the
@@ -157,11 +149,11 @@ Size the rounds from the effect sought, not by habit. Take the per-round spread 
 minus `main`, same round) for that metric and case, from an earlier run or a short run of `main` against itself. With
 minimum effect `d`, about `8 × (s / d)²` rounds give an 80% chance that a real effect of `d` shows with its interval
 excluding zero. Plan that many, split by case when long. The minimum effect `d` is at least 5%: the known gaps are
-mostly larger, and a smaller effect costs tens of rounds on the one measurement machine. A change worth less than that
-lands on its argument (Landing gate, The Standard), not on a long run to prove it. A run of more than about 12
-rounds is argued for before it starts. When a run's interval spans zero and its point is at or beyond the target, the
-run was too small, not a finding of no effect. Record it as underpowered. The next step is a new run sized for it and
-planned before it starts, not more rounds on the same run.
+mostly larger, and a smaller effect costs tens of rounds. A change worth less than that lands on its argument (Landing
+gate, The Standard), not on a long run to prove it. A run of more than about 12 rounds is argued for before it starts.
+When a run's interval spans zero and its point is at or beyond the target, the run was too small, not a finding of no
+effect. Record it as underpowered. The next step is a new run sized for it and planned before it starts, not more rounds
+on the same run.
 
 ## Evidence
 
@@ -197,8 +189,8 @@ planned before it starts, not more rounds on the same run.
 - A VM's numbers drift between runs, and the host's other load (another VM, a build) moves them a lot. Run on a quiet
   host and compare Concord with `main` only within one run. The reference arm may be left out only for a case listed
   under "Fixed references" in `benchmarking.md`, read as that section says; everywhere else trust same-run ratios only.
-  A link-bound run on a second machine (`benchmarking.md`) is not such load: in the calibration it moved neither the
-  VM's arm ratios nor its single arms. A build on the host is: at nice 19 with two jobs it moved both arms by about
+  A link-bound run in another VM (`benchmarking.md`, Isolation) is not such load: in the calibration it moved neither
+  the VM's arm ratios nor its single arms. A build on the host is: at nice 19 with two jobs it moved both arms by about
   4%, so builds never overlap a measurement.
 
 - WAN `tuic` `tcp-up`: when a mihomo arm runs after a Concord arm in the round, its throughput falls to about 0.035

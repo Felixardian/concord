@@ -52,11 +52,11 @@ in `.agents/`.
   results ignore it too or the host owns it, with that reason beside its list and an entry in `docs/compatibility.md`.
 - Keep the layering: `cargo xtask check-layers` holds each crate to its exact dependencies and release `opt-level`.
   Every outbound socket goes through `concord_net::Sockets`; `clippy.toml` rejects the bypasses.
-- Run the checks Test Scope in `commands.md` gives each stage of a change: static checks for a review round, tests once
-  the review has accepted it, never the full gate. Name any check you could not run and why.
+- Run the checks Test Scope in `commands.md` gives for what you changed, never the full gate. Name any check you could
+  not run and why.
 - Worktrees share the main checkout's `target/`, each build under its own `--cfg` (Target Directory And Disk in
   `commands.md`); clean what you build when you are done with it.
 - Comments carry only what the code cannot say; see `rules.md`. No agent trailers in commits, and no machine-local
-  paths, user names, host names or personal emails anywhere in the repository.
-
-Maintainers may keep local notes in the git-ignored `docs/private/`; read its `README.md` if it exists.
+  paths, user names, host names or personal emails anywhere in the repository. Write only what a contributor who does
+  not know the maintainers can use to change the code: who decided something, how the work was divided or reviewed, and
+  the maintainers' own machines, accounts and private notes stay out.
