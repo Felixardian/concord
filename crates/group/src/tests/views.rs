@@ -47,7 +47,7 @@ async fn the_group_list_puts_global_first_and_keeps_config_order() {
 }
 
 #[tokio::test]
-async fn proxies_list_builtins_nodes_provider_nodes_and_groups_without_ghosts() {
+async fn proxies_list_builtins_nodes_provider_nodes_and_groups() {
     let rig = Rig::new(CONFIG);
     let views = rig.out.views(&Excerpt::default(), None);
     let keys: Vec<&str> = views
@@ -56,11 +56,22 @@ async fn proxies_list_builtins_nodes_provider_nodes_and_groups_without_ghosts() 
         .map(|(name, _)| name.as_ref())
         .collect();
     for expected in [
-        "DIRECT", "REJECT", "a", "b", "n1", "GLOBAL", "sel", "ut", "lb", "fb",
+        "DIRECT", "REJECT", "a", "b", "n1", "ts", "GLOBAL", "sel", "ut", "lb", "fb",
     ] {
         assert!(keys.contains(&expected), "{expected} missing from {keys:?}");
     }
-    assert!(!keys.contains(&"ts"));
+    let unavailable = views.proxies.iter().filter_map(|(name, view)| match view {
+        ProxyView::Node(node) => Some((name.as_ref(), &*node.kind, node.unavailable.as_deref()?)),
+        ProxyView::Group(_) => None,
+    });
+    assert_eq!(
+        unavailable.collect::<Vec<_>>(),
+        [(
+            "ts",
+            "ZeroTier",
+            "proxy type 'zerotier' is not supported by this core"
+        )]
+    );
     assert_eq!(keys.iter().filter(|name| **name == "a").count(), 1);
 }
 
@@ -89,7 +100,7 @@ async fn a_selector_view_lists_members_and_hides_the_default_test_url() {
         .iter()
         .map(|name| name.as_ref())
         .collect();
-    assert_eq!(all, ["a", "b", "n1", "a"]);
+    assert_eq!(all, ["a", "b", "n1", "ts", "a"]);
     assert_eq!(view.test_url, "");
     assert_eq!(view.expected_status, None);
     assert_eq!(view.empty_fallback.as_ref(), "COMPATIBLE");
@@ -122,7 +133,7 @@ async fn a_load_balancer_has_no_now_and_the_hidden_flag_follows_the_config() {
 }
 
 #[tokio::test]
-async fn an_emptied_group_lists_its_fallback_and_one_of_ghosts_lists_nothing() {
+async fn an_emptied_group_lists_its_fallback_and_one_of_unavailable_nodes_lists_them() {
     let rig = Rig::new(
         "proxy-providers:
   p:
@@ -146,12 +157,13 @@ proxy-groups:
         ["COMPATIBLE"]
     );
     let gone = group(&rig, "gone");
-    assert!(gone.all.as_ref().unwrap().is_empty());
+    let listed = gone.all.iter().flatten().map(|name| name.as_ref());
+    assert_eq!(listed.collect::<Vec<_>>(), ["ts"]);
     assert_eq!(gone.now.as_deref(), Some("ts"));
 }
 
 #[tokio::test]
-async fn node_states_skips_group_listings_and_matches_views_order_and_ghost_shadowing() {
+async fn node_states_skips_group_listings_and_matches_views_order() {
     let rig = Rig::new(
         "proxies:
   - {name: a, type: direct}
@@ -175,7 +187,7 @@ proxy-groups:
   - {name: inner, type: select, proxies: [a, b]}
   - {name: nested, type: select, proxies: [inner]}
   - {name: gone, type: select, use: [first], filter: shadow_live}
-  - {name: nested_ghost, type: select, proxies: [gone]}
+  - {name: nested_gone, type: select, proxies: [gone]}
   - {name: empty_g, type: select, use: [second], filter: zzz}
   - {name: lb, type: load-balance, proxies: [a, b]}
 ",
@@ -190,13 +202,14 @@ proxy-groups:
         "PASS-RULE",
         "a",
         "b",
+        "shadow_live",
         "second_only",
         "p_clash",
         "shadow_group",
         "inner",
         "nested",
         "gone",
-        "nested_ghost",
+        "nested_gone",
         "empty_g",
         "lb",
         "GLOBAL",
@@ -226,8 +239,8 @@ proxy-groups:
     };
     assert_eq!(udp_of("nested"), Some(true));
     assert_eq!(udp_of("empty_g"), Some(true));
-    assert_eq!(udp_of("gone"), Some(false));
-    assert_eq!(udp_of("nested_ghost"), Some(false));
+    assert_eq!(udp_of("gone"), Some(true));
+    assert_eq!(udp_of("nested_gone"), Some(true));
 
     let targeted = rig.out.node_states(Some(&[
         "b".to_string(),
@@ -291,7 +304,7 @@ proxy-groups:
 }
 
 #[tokio::test]
-async fn provider_winners_keep_the_live_items_position_after_renaming() {
+async fn a_provider_name_belongs_to_its_first_node_after_renaming() {
     let rig = Rig::new(
         "proxy-providers:
   p:
@@ -312,12 +325,12 @@ proxy-groups: [{name: g, type: select, use: [p]}]",
         .filter(|(name, _)| matches!(&**name, "same" | "between"))
         .map(|(name, _)| name.to_string())
         .collect();
-    assert_eq!(names, ["between", "same"]);
-    assert!(matches!(rig.resolve("same"), Resolved::Route(_)));
+    assert_eq!(names, ["same", "between"]);
+    assert!(rig.out.node("same").unwrap().is_unavailable());
 }
 
 #[tokio::test]
-async fn a_node_the_core_does_not_run_hides_no_provider_node_of_its_name() {
+async fn an_unavailable_node_of_the_profile_hides_a_provider_node_of_its_name() {
     let rig = Rig::new(
         "proxies:
   - {name: E, type: zerotier}
@@ -334,7 +347,7 @@ proxy-groups: [{name: g, type: select, use: [p]}]",
     let Some((_, ProxyView::Node(node))) = named else {
         panic!("E is not listed");
     };
-    assert_eq!(node.provider.as_deref(), Some("p"));
+    assert!(node.provider.is_none() && node.unavailable.is_some());
     rig.out.select("g", "E").await.unwrap();
     assert_eq!(group(&rig, "g").now.as_deref(), Some("E"));
 }
@@ -386,9 +399,9 @@ proxy-groups:
   - {name: picked, type: select, include-all: true, filter: 'q`n'}
   - {name: empty, type: select, use: [p], filter: nothing}
   - {name: empty named, type: select, use: [p], filter: nothing, empty-fallback: REJECT}
-  - {name: ghosts, type: select, use: [p], filter: ts}
+  - {name: unusable, type: select, use: [p], filter: ts}
   - {name: refused, type: select, proxies: [gone]}
-  - {name: nested, type: select, proxies: [ghosts, sel, refused]}
+  - {name: nested, type: select, proxies: [unusable, sel, refused]}
   - {name: stale pick, type: select, proxies: [a, b], default-selected: b}
   - {name: stale default, type: select, proxies: [a, b], default-selected: no such}
   - {name: dropped pick, type: select, use: [p], default-selected: ts2}

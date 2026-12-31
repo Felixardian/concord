@@ -1138,7 +1138,7 @@ fn a_snell_listener_reads_versions_obfs_and_validates_v6_options() {
 
     assert!(error(json!([{"name": "s", "type": "snell"}])).contains("psk"));
     assert!(
-        skipped(json!({"name": "s", "type": "snell", "psk": "pw", "version": 7}))
+        error(json!([{"name": "s", "type": "snell", "psk": "pw", "version": 7}]))
             .contains("version 7")
     );
     assert!(
@@ -1280,55 +1280,62 @@ fn a_mieru_listener_parses_options_and_validates_fields() {
             .contains("users")
     );
     assert!(
-        skipped(json!({
+        error(json!([{
             "name": "m", "type": "mieru", "port": 2014,
             "transport": "QUIC", "users": {"a": "b"},
-        }))
+        }]))
         .contains("TCP or UDP")
     );
     assert!(
-        skipped(json!({
+        error(json!([{
             "name": "m", "type": "mieru",
             "transport": "TCP", "users": {"a": "b"},
-        }))
+        }]))
         .contains("port is not set")
     );
     assert!(
-        skipped(json!({
+        error(json!([{
             "name": "m", "type": "mieru", "port": 2014,
             "transport": "TCP", "users": {},
-        }))
+        }]))
         .contains("users is empty")
     );
     assert!(
-        skipped(json!({
+        error(json!([{
             "name": "m", "type": "mieru", "port": 2014,
             "transport": "TCP", "users": {"": "b"},
-        }))
+        }]))
         .contains("username is empty")
     );
     assert!(
-        skipped(json!({
+        error(json!([{
             "name": "m", "type": "mieru", "port": 2014,
             "transport": "TCP", "users": {"a": ""},
-        }))
+        }]))
         .contains("password is empty")
     );
     let long = "x".repeat(65);
     assert!(
-        skipped(json!({
+        error(json!([{
             "name": "m", "type": "mieru", "port": 2014,
             "transport": "TCP", "users": {long: "b"},
-        }))
+        }]))
         .contains("64 bytes")
     );
     assert!(
-        skipped(json!({
+        error(json!([{
             "name": "m", "type": "mieru", "port": 2014,
             "transport": "TCP", "users": {"a": "x".repeat(65)},
-        }))
+        }]))
         .contains("64 bytes")
     );
+    for pattern in ["%%%", "CA==", "GgIQZQ=="] {
+        let refused = error(json!([{
+            "name": "m", "type": "mieru", "port": 2014,
+            "transport": "TCP", "users": {"a": "b"}, "traffic-pattern": pattern,
+        }]));
+        assert!(refused.contains("traffic-pattern"), "{refused}");
+    }
     assert!(
         skipped(json!({
             "name": "m", "type": "mieru", "port": 2014,

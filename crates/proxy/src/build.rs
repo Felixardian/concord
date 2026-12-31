@@ -1,6 +1,6 @@
 use std::sync::Arc;
 
-use concord_common::{Outbound, OutboundKind};
+use concord_common::{Outbound, OutboundKind, Unavailable};
 use concord_config::proxy::{ProxyDef, ProxyKind};
 
 use crate::ctx::{BuildCtx, BuildError};
@@ -8,9 +8,25 @@ use crate::direct::{self, Direct};
 use crate::dns::Dns;
 use crate::node::Egress;
 use crate::reject::Reject;
+use crate::unavailable::unavailable;
 
-/// One arm per protocol module; a new protocol adds a module and a line here.
 pub fn build_outbound(def: &ProxyDef, ctx: &BuildCtx) -> Result<Arc<dyn Outbound>, BuildError> {
+    match build_usable(def, ctx) {
+        Err(BuildError::Unavailable(reason)) => Ok(unavailable(
+            &def.name,
+            Unavailable {
+                type_name: def.kind.outbound_kind().wire_name().into(),
+                reason: reason.into(),
+            },
+        )),
+        built => built,
+    }
+}
+
+pub(crate) fn build_usable(
+    def: &ProxyDef,
+    ctx: &BuildCtx,
+) -> Result<Arc<dyn Outbound>, BuildError> {
     let outbound = build_kind(def, ctx)?;
     if outbound.info().kind == OutboundKind::Rematch {
         return Ok(outbound);
@@ -61,5 +77,6 @@ fn build_kind(def: &ProxyDef, ctx: &BuildCtx) -> Result<Arc<dyn Outbound>, Build
         ProxyKind::ShadowQuic(opts) => crate::shadowquic::build(def, opts, ctx),
         ProxyKind::Mieru(opts) => crate::mieru::build(def, opts, ctx),
         ProxyKind::EasyTier(opts) => crate::easytier::build(def, opts, ctx),
+        ProxyKind::Unavailable(why) => Ok(unavailable(&def.name, why.clone())),
     }
 }

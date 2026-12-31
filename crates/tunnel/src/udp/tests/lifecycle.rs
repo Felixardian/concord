@@ -11,8 +11,7 @@ use concord_common::{
 };
 use concord_download::{FetchError, FetchErrorKind, FetchHead, FetchRequest, Fetcher};
 use concord_group::{
-    BuildFailure, Built, Builtin, GroupDeps, NoDefaults, NodeFactory, Outbounds, RouteMoved,
-    SelectionStore,
+    Builtin, GroupDeps, NoDefaults, NodeFactory, Outbounds, RouteMoved, SelectionStore,
 };
 use concord_platform::{HomeDir, NativePlatform, Platform};
 use concord_rules::geo::GeoStore;
@@ -1053,7 +1052,7 @@ impl NodeFactory for StaticFactory {
     fn build_def(
         &self,
         def: &concord_config::proxy::ProxyDef,
-    ) -> Result<Arc<dyn Outbound>, BuildFailure> {
+    ) -> Result<Arc<dyn Outbound>, concord_config::ConfigError> {
         let node = GateOutbound::node(&def.name, false);
         Ok(match def.name.strip_prefix("carried:") {
             Some(by) => Arc::new(Carried {
@@ -1071,13 +1070,11 @@ impl NodeFactory for StaticFactory {
         &self,
         _map: &serde_json::Map<String, serde_json::Value>,
         _parsed: &mut dyn FnMut(&mut concord_config::proxy::ProxyDef),
-    ) -> Result<Built, String> {
-        Ok(Built::Node(
-            match _map.get("name").and_then(|n| n.as_str()) {
-                Some(TAILSCALE) => GateOutbound::node(TAILSCALE, false),
-                _ => self.0.clone(),
-            },
-        ))
+    ) -> Result<Arc<dyn Outbound>, concord_config::ConfigError> {
+        Ok(match _map.get("name").and_then(|n| n.as_str()) {
+            Some(TAILSCALE) => GateOutbound::node(TAILSCALE, false),
+            _ => self.0.clone(),
+        })
     }
 }
 

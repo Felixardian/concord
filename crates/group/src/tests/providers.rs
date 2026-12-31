@@ -77,7 +77,7 @@ async fn restoring_a_file_member_waits_for_the_provider_and_yields_to_a_new_pick
 }
 
 #[tokio::test]
-async fn a_saved_pick_a_late_provider_brings_as_a_dropped_node_is_refused() {
+async fn a_saved_pick_a_late_provider_brings_as_an_unavailable_node_is_kept() {
     let rig = Rig::new(FILE_PROVIDER);
     rig.out.restore_selections([("g".into(), "ts".into())]);
     write_file(
@@ -86,7 +86,7 @@ async fn a_saved_pick_a_late_provider_brings_as_a_dropped_node_is_refused() {
     );
     rig.out.provider("p").unwrap().initial().await.unwrap();
     let _members = names(&rig, "g");
-    assert_eq!(rig.leaf("g"), "<rejected>");
+    assert_eq!(rig.leaf("g"), "ts");
 }
 
 #[tokio::test]
@@ -575,22 +575,22 @@ proxy-groups:
 }
 
 #[tokio::test]
-async fn an_unsupported_node_in_a_provider_is_listed_nowhere_but_still_named() {
+async fn an_unavailable_node_of_a_provider_is_a_member_like_any_other() {
     let rig = Rig::new(
         "proxy-providers:
   p:
     type: inline
     payload:
       - {name: ok, type: direct}
-      - {name: ghost, type: zerotier}
+      - {name: ts, type: zerotier}
 proxy-groups:
   - {name: g, type: select, use: [p]}
 ",
     );
-    assert_eq!(names(&rig, "g"), ["ok"]);
-    let group = rig.out.group("g").unwrap();
-    assert_eq!(group.members().ghosts().len(), 1);
-    assert!(matches!(rig.resolve("ghost"), Resolved::Rejected(_)));
+    assert_eq!(names(&rig, "g"), ["ok", "ts"]);
+    let provider = rig.out.provider("p").unwrap();
+    assert_eq!(provider.nodes().len(), 2);
+    assert_eq!(rig.leaf("ts"), "ts");
 }
 
 fn extra_interval(group: &str) -> Duration {
@@ -1117,7 +1117,7 @@ impl NodeFactory for PauseFactory {
     fn build_def(
         &self,
         def: &concord_config::proxy::ProxyDef,
-    ) -> Result<Arc<dyn Outbound>, BuildFailure> {
+    ) -> Result<Arc<dyn Outbound>, ConfigError> {
         self.inner.build_def(def)
     }
 
@@ -1125,7 +1125,7 @@ impl NodeFactory for PauseFactory {
         &self,
         map: &serde_json::Map<String, serde_json::Value>,
         parsed: &mut dyn FnMut(&mut concord_config::proxy::ProxyDef),
-    ) -> Result<Built, String> {
+    ) -> Result<Arc<dyn Outbound>, ConfigError> {
         if map.get("name").and_then(serde_json::Value::as_str) == Some(self.pause_name) {
             self.entered.notify_one();
             let mut open = lock(&self.release.0);

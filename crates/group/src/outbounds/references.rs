@@ -6,7 +6,7 @@ use concord_common::{Address, Network, Underlay};
 
 use super::{Outbounds, dummy_flow};
 use crate::check::identity;
-use crate::group::{Pick, Touch};
+use crate::group::Touch;
 use crate::node::{Leaf, Node};
 
 /// By identity. Holding the nodes keeps an identity from passing to another one.
@@ -57,8 +57,8 @@ impl Outbounds {
                     if group.is_load_balance() {
                         let members = group.members();
                         pending.extend(group.listed(&members).iter().cloned());
-                    } else if let Pick::Node(picked) = group.pick(&flow, None, Touch::Peek) {
-                        pending.push(picked);
+                    } else {
+                        pending.push(group.pick(&flow, None, Touch::Peek));
                     }
                 }
                 Node::Leaf(leaf) => {

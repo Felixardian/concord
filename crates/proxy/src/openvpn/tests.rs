@@ -62,13 +62,11 @@ async fn the_hosts_tcp_buffer_ceilings_reach_the_stack() {
         "name": "vpn", "type": "openvpn", "server": "127.0.0.1", "port": 1194,
         "cipher": "AES-128-GCM", "auth": "SHA256", "ca": ca(), "username": "u", "password": "p",
     });
-    let concord_config::proxy::ProxyParse::Ok(def) = concord_config::proxy::parse_proxy(
+    let def = concord_config::proxy::parse_proxy(
         node.as_object().unwrap(),
         &concord_config::proxy::Capabilities::full(),
     )
-    .unwrap() else {
-        unreachable!()
-    };
+    .unwrap();
     let mut ctx = crate::ctx::BuildCtx::new(
         concord_tls::TrustStore::new(b"", vec![]),
         crate::testing::test_tasks(),

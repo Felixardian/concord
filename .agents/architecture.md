@@ -205,8 +205,9 @@ trade-offs against sing-tun's engine goroutine are under "TUN driver scheduling"
 `concord-engine` owns home, platform, the event hub, `ConnTable`, selections, route counters, options, listeners and
 the current runtime. An apply is serialized: load the profile, compile the route program, build the runtime, swap it,
 then reconcile listeners, TUN and DNS; providers load afterwards and report `loaded`. A rejected profile falls back to
-the built-in empty config and says so. Background tasks belong to the engine's `TaskTracker` and are awaited on
-shutdown, up to a bound. Every other crate registers its tasks there through `concord_common::Tasks`. A config's
+the built-in empty config and says so, except that a core running its own profile keeps the config it runs.
+Background tasks belong to the engine's `TaskTracker` and are awaited on shutdown, up to a bound. Every other crate
+registers its tasks there through `concord_common::Tasks`. A config's
 nodes, resolver and groups get one whose tasks end when that part is dropped or the engine stops; the tunnel and the
 connection table get one the stop leaves alone, because closing every connection ends their flows. The listeners,
 the TUN stack and MITM outlive a shutdown, so they take the config's `Tasks` each time they start or apply, not once:

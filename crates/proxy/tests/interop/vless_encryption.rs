@@ -136,9 +136,7 @@ async fn vless_encryption_1rtt_and_0rtt_interoperate_with_mihomo() {
         let sent = Arc::new(AtomicUsize::new(0));
         let mut env = env();
         env.nodes = Arc::new(Counts(sent.clone()));
-        let Ok(ProxyParse::Ok(def)) =
-            parse_proxy(case.proxy.as_object().unwrap(), &Capabilities::full())
-        else {
+        let Ok(def) = parse_proxy(case.proxy.as_object().unwrap(), &Capabilities::full()) else {
             panic!("{} parse failed", case.name);
         };
         let outbound = build_outbound(&def, &ctx).unwrap();
@@ -205,8 +203,7 @@ async fn rejected_vless_ticket_is_dropped_and_next_connection_uses_1rtt() {
         let sent = Arc::new(AtomicUsize::new(0));
         let mut env = env();
         env.nodes = Arc::new(Counts(sent.clone()));
-        let Ok(ProxyParse::Ok(def)) =
-            parse_proxy(cases[0].proxy.as_object().unwrap(), &Capabilities::full())
+        let Ok(def) = parse_proxy(cases[0].proxy.as_object().unwrap(), &Capabilities::full())
         else {
             panic!("parse failed");
         };

@@ -1,3 +1,4 @@
+use std::io;
 use std::sync::Arc;
 
 use concord_common::Address;
@@ -151,7 +152,7 @@ fn shadow_tls_client(
         },
         ctx.trust.clone(),
     )
-    .map_err(|err| BuildError::invalid(err.to_string()))?;
+    .map_err(|err| BuildError::unavailable(err.to_string()))?;
     Ok(Arc::new(client))
 }
 
@@ -590,7 +591,10 @@ fn xhttp_layer(
     };
     let client =
         XhttpClient::with_windows(options, dial, download, ctx.tasks.clone(), ctx.h2_windows)
-            .map_err(|err| BuildError::invalid(err.to_string()))?;
+            .map_err(|err| match err.kind() {
+                io::ErrorKind::Unsupported => BuildError::unavailable(err.to_string()),
+                _ => BuildError::invalid(err.to_string()),
+            })?;
     Ok(Layer::Xhttp(client))
 }
 
@@ -608,13 +612,14 @@ mod tests {
         Address, BoxStream, CoreError, DialCx, Initiator, NodeDialer, Outbound, PacketSession,
     };
     use concord_config::proxy::{ProxyDef, ProxyKind};
-    use concord_config::{Capabilities, ProxyParse, parse_proxy};
+    use concord_config::{Capabilities, parse_proxy};
     use concord_tls::TrustStore;
     use concord_transport::Layer;
     use serde_json::{Value, json};
     use tokio::sync::Barrier;
 
     use super::{Flavor, LinkSpec, build_link};
+    use crate::build::build_usable;
     use crate::node::Link;
     use crate::testing::test_env_with;
     use crate::{BuildCtx, build_outbound};
@@ -635,10 +640,10 @@ mod tests {
         let Some(map) = node.as_object() else {
             return Err("not an object".into());
         };
-        let Ok(ProxyParse::Ok(def)) = parse_proxy(map, &Capabilities::full()) else {
+        let Ok(def) = parse_proxy(map, &Capabilities::full()) else {
             return Err("does not parse".into());
         };
-        Ok(*def)
+        Ok(def)
     }
 
     fn build_node(node: Value, extra: Value) -> Result<(), String> {
@@ -647,7 +652,7 @@ mod tests {
             TrustStore::new(b"", Vec::new()),
             crate::testing::test_tasks(),
         );
-        build_outbound(&def, &ctx)
+        build_usable(&def, &ctx)
             .map(drop)
             .map_err(|err| err.to_string())
     }
@@ -911,7 +916,7 @@ mod tests {
             node.extend(network.clone());
         }
         let map = node.as_object().unwrap();
-        let Ok(ProxyParse::Ok(def)) = parse_proxy(map, &Capabilities::full()) else {
+        let Ok(def) = parse_proxy(map, &Capabilities::full()) else {
             panic!("does not parse");
         };
         build_outbound(
@@ -1217,8 +1222,7 @@ mod tests {
         if http1 {
             node["alpn"] = json!(["http/1.1"]);
         }
-        let Ok(ProxyParse::Ok(def)) = parse_proxy(node.as_object().unwrap(), &Capabilities::full())
-        else {
+        let Ok(def) = parse_proxy(node.as_object().unwrap(), &Capabilities::full()) else {
             panic!("xhttp packet-up node did not parse");
         };
         build_outbound(
@@ -1439,9 +1443,7 @@ mod tests {
             if http1 {
                 node["alpn"] = json!(["http/1.1"]);
             }
-            let Ok(ProxyParse::Ok(def)) =
-                parse_proxy(node.as_object().unwrap(), &Capabilities::full())
-            else {
+            let Ok(def) = parse_proxy(node.as_object().unwrap(), &Capabilities::full()) else {
                 panic!("smux xhttp packet-up node did not parse");
             };
             let outbound = build_outbound(
@@ -1540,7 +1542,7 @@ mod tests {
 #[cfg(test)]
 mod jls_tests {
     use crate::{BuildCtx, build_outbound};
-    use concord_config::{Capabilities, ProxyParse, parse_proxy};
+    use concord_config::{Capabilities, parse_proxy};
     use concord_tls::TrustStore;
     use serde_json::json;
 
@@ -1607,11 +1609,7 @@ mod jls_tests {
                 "snell" => value["obfs-opts"] = auth,
                 _ => value["jls-opts"] = auth,
             }
-            let ProxyParse::Ok(def) =
-                parse_proxy(value.as_object().unwrap(), &Capabilities::full()).unwrap()
-            else {
-                panic!("quarantined {kind}");
-            };
+            let def = parse_proxy(value.as_object().unwrap(), &Capabilities::full()).unwrap();
             assert!(
                 build_outbound(
                     &def,
@@ -1630,23 +1628,19 @@ mod ws_reality_tests {
     use std::time::Duration;
 
     use concord_common::{Address, DialCx, Initiator};
-    use concord_config::{Capabilities, ProxyParse, parse_proxy};
+    use concord_config::{Capabilities, parse_proxy};
     use concord_tls::TrustStore;
     use serde_json::json;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
+    use crate::build::build_usable;
     use crate::{BuildCtx, build_outbound};
 
     const KEY: &str = "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8";
     const UUID: &str = "b831381d-6324-4d53-ad4f-8cda48b30811";
 
-    fn parse(value: serde_json::Value) -> Box<concord_config::proxy::ProxyDef> {
-        let ProxyParse::Ok(def) =
-            parse_proxy(value.as_object().unwrap(), &Capabilities::full()).unwrap()
-        else {
-            panic!("quarantined: {value}");
-        };
-        def
+    fn parse(value: serde_json::Value) -> concord_config::proxy::ProxyDef {
+        parse_proxy(value.as_object().unwrap(), &Capabilities::full()).unwrap()
     }
 
     #[allow(clippy::disallowed_methods, reason = "loopback test server")]
@@ -1769,7 +1763,7 @@ mod ws_reality_tests {
                 "tls": false, "network": "ws",
                 "reality-opts": {"public-key": KEY},
             }));
-            let err = build_outbound(
+            let err = build_usable(
                 &def,
                 &BuildCtx::new(
                     TrustStore::new(b"", Vec::new()),
@@ -1787,7 +1781,7 @@ mod ws_reality_tests {
             "reality-opts": {"public-key": KEY},
             "shadow-tls-opts": {"password": "pw", "version": 3},
         }));
-        let err = build_outbound(
+        let err = build_usable(
             &conflict,
             &BuildCtx::new(
                 TrustStore::new(b"", Vec::new()),

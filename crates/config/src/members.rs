@@ -1,4 +1,3 @@
-use std::borrow::Cow;
 use std::collections::HashSet;
 
 use indexmap::IndexMap;
@@ -13,53 +12,10 @@ pub trait Candidate: Clone {
     fn type_name(&self) -> &str;
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Emptiness {
-    NotEmpty,
-    /// Nothing to pick, and the empty fallback answers.
-    Fallback,
-    /// Every member that would match is a node the core dropped.
-    Quarantined,
-}
-
-impl Emptiness {
-    pub fn of(is_empty: bool, any_dropped: bool, explicit_fallback: bool) -> Emptiness {
-        match (is_empty, any_dropped && !explicit_fallback) {
-            (false, _) => Emptiness::NotEmpty,
-            (true, true) => Emptiness::Quarantined,
-            (true, false) => Emptiness::Fallback,
-        }
-    }
-
-    pub fn listed<T: Clone>(self, members: &[T], fallback: impl FnOnce() -> T) -> Cow<'_, [T]> {
-        match self {
-            Emptiness::NotEmpty => members.into(),
-            Emptiness::Fallback => vec![fallback()].into(),
-            Emptiness::Quarantined => Vec::new().into(),
-        }
-    }
-}
-
-/// Fails with the name of one the core dropped: another would be a node nobody chose.
-pub fn selected<'a, T>(
-    pick: &'a str,
-    default: &'a str,
-    first: T,
-    find: impl Fn(&str) -> Option<T>,
-    is_dropped: impl Fn(&str) -> bool,
-) -> std::result::Result<T, &'a str> {
-    for name in [pick, default] {
-        if name.is_empty() {
-            continue;
-        }
-        if let Some(member) = find(name) {
-            return Ok(member);
-        }
-        if is_dropped(name) {
-            return Err(name);
-        }
-    }
-    Ok(first)
+/// The member a manual group uses: the one picked, else its default, else the first.
+pub fn selected<T>(pick: &str, default: &str, first: T, find: impl Fn(&str) -> Option<T>) -> T {
+    let mut named = [pick, default].into_iter().filter(|name| !name.is_empty());
+    named.find_map(find).unwrap_or(first)
 }
 
 /// How a group picks and orders its members.

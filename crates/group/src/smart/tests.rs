@@ -42,6 +42,22 @@ impl TestCands {
         TestCands { members, probes }
     }
 
+    /// With the member at `index` unavailable.
+    pub fn without(self, index: usize) -> Self {
+        let mut nodes = self.members.nodes().to_vec();
+        let map = serde_json::json!({"name": &**nodes[index].name(), "type": "zerotier"});
+        let caps = concord_config::Capabilities::full();
+        let def = concord_config::parse_proxy(map.as_object().unwrap(), &caps).unwrap();
+        let outbound = crate::tests::unavailable_node(&def);
+        nodes[index] = crate::node::Node::Leaf(crate::node::Leaf::new(outbound, None));
+        let factors = vec![1.0; nodes.len()].into();
+        let id = self.members.id();
+        TestCands {
+            members: crate::group::Members::new(id, nodes.into(), factors, Vec::new(), None),
+            ..self
+        }
+    }
+
     pub fn view(&self) -> CandidateView<'_> {
         CandidateView {
             members: &self.members,

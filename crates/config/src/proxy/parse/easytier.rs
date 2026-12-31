@@ -118,9 +118,9 @@ mod tests {
 
     use super::*;
     use crate::proxy::easytier::DEFAULT_LISTENER;
-    use crate::proxy::{Capabilities, ProxyKind, ProxyParse, parse_proxy};
+    use crate::proxy::{Capabilities, ProxyDef, ProxyKind, parse_proxy};
 
-    fn parse_node(node: Value) -> Result<ProxyParse, ConfigError> {
+    fn parse_node(node: Value) -> Result<ProxyDef, ConfigError> {
         parse_proxy(node.as_object().unwrap(), &Capabilities::full())
     }
 
@@ -130,7 +130,7 @@ mod tests {
         node.as_object_mut()
             .unwrap()
             .extend(extra.as_object().unwrap().clone());
-        let Ok(ProxyParse::Ok(def)) = parse_node(node) else {
+        let Ok(def) = parse_node(node) else {
             panic!("the node does not parse");
         };
         let ProxyKind::EasyTier(opts) = def.kind else {

@@ -33,13 +33,11 @@ pub use cache::{
 pub use check::Check;
 pub use concord_common::{DEFAULT_TEST_URL, TestUrl};
 pub use concord_config::builtin::Builtin;
-pub use deps::{
-    BuildFailure, Built, EnvFactory, GroupDeps, NoDefaults, NodeFactory, RouteMoved, TestDefaults,
-};
+pub use deps::{EnvFactory, GroupDeps, NoDefaults, NodeFactory, RouteMoved, TestDefaults};
 pub use error::{GroupError, ProviderError};
-pub use group::{Emptiness, Group, Members, Pick, Policy, Touch};
+pub use group::{Group, Members, Policy, Touch};
 pub use health::{DelayRecord, HealthSnapshot, NodeHealth, Outcome, StatusRanges, UrlHealth};
-pub use node::{Ghost, Item, Leaf, Node};
+pub use node::{Leaf, Node};
 pub use outbounds::{
     Before, DialFailure, Outbounds, Prepared, Resolved, Route, SelectError, SmartAttempt,
     SmartDial, Staged, node_exit,

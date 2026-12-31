@@ -633,7 +633,7 @@ async fn hysteria_talks_to_the_reference_server() {
             continue;
         };
         let def = match concord_config::parse_proxy(map, &concord_config::Capabilities::full()) {
-            Ok(concord_config::ProxyParse::Ok(def)) => def,
+            Ok(def) => def,
             other => {
                 failures.push(format!("{name}: config: {}", other.is_ok()));
                 continue;
@@ -674,8 +674,7 @@ async fn hysteria_talks_to_the_reference_server() {
         "up": "100", "down": "100", "auth-str": "nope", "sni": "localhost", "skip-cert-verify": true,
     });
     if let Some(map) = wrong.as_object()
-        && let Ok(concord_config::ProxyParse::Ok(def)) =
-            concord_config::parse_proxy(map, &concord_config::Capabilities::full())
+        && let Ok(def) = concord_config::parse_proxy(map, &concord_config::Capabilities::full())
         && let Ok(outbound) = concord_proxy::build_outbound(&def, &ctx)
     {
         let cx = concord_common::DialCx::new(&env, concord_common::Initiator::Direct, None);
@@ -706,9 +705,7 @@ async fn shadowquic_with_a_wrong_password_does_not_connect() {
         concord_common::Tasks::current(Default::default(), Default::default()),
     );
     let map = cases[0].proxy.as_object().unwrap();
-    let Ok(concord_config::ProxyParse::Ok(def)) =
-        concord_config::parse_proxy(map, &concord_config::Capabilities::full())
-    else {
+    let Ok(def) = concord_config::parse_proxy(map, &concord_config::Capabilities::full()) else {
         panic!("the proxy did not parse");
     };
     let outbound = concord_proxy::build_outbound(&def, &ctx).unwrap();
@@ -728,7 +725,7 @@ async fn mieru_transports_move_bulk_data() {
     use std::time::Instant;
 
     use concord_common::{Address, DialCx, Initiator};
-    use concord_config::{Capabilities, ProxyParse, parse_proxy};
+    use concord_config::{Capabilities, parse_proxy};
     use concord_proxy::{BuildCtx, build_outbound};
     use concord_tls::TrustStore;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -756,7 +753,7 @@ async fn mieru_transports_move_bulk_data() {
     let source = bulk_source(data.clone()).await;
     for case in &cases {
         let map = case.proxy.as_object().unwrap();
-        let Ok(ProxyParse::Ok(def)) = parse_proxy(map, &Capabilities::full()) else {
+        let Ok(def) = parse_proxy(map, &Capabilities::full()) else {
             panic!("{} does not parse", case.name);
         };
         let outbound = build_outbound(&def, &ctx).unwrap();

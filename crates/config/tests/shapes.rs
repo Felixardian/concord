@@ -124,6 +124,15 @@ fn a_wrongly_typed_tun_value_is_refused_on_read() {
         ("tun: {exclude-src-port: [70000]}", "tun.exclude-src-port"),
         ("tun: {exclude-dst-port: [{}]}", "tun.exclude-dst-port"),
         ("tun: {route-address: [x]}", "tun.route-address"),
+        ("tun: {auto-redirect: []}", "tun.auto-redirect"),
+        (
+            "tun: {auto-redirect-input-mark: -1}",
+            "tun.auto-redirect-input-mark",
+        ),
+        ("tun: {route-address-set: {}}", "tun.route-address-set"),
+        ("tun: {stack: []}", "tun.stack"),
+        ("tun: {inet6-address: {}}", "tun.inet6-address"),
+        ("tun: {loopback-address: 5}", "tun.loopback-address"),
         (
             "tun: {route-exclude-address: {}}",
             "tun.route-exclude-address",
@@ -279,20 +288,13 @@ fn what_the_host_keeps_of_an_enabled_dns_section_is_refused_on_read() {
 }
 
 #[test]
-fn an_auto_redirect_key_is_judged_by_the_platform_that_applies_it() {
-    for (key, value) in [
-        ("auto-redirect-input-mark", "-1"),
-        ("auto-redirect-output-mark", "x"),
-        ("auto-redirect-iproute2-fallback-rule-index", "[1]"),
-        ("route-address-set", "{}"),
-        ("route-exclude-address-set", "[1]"),
-    ] {
-        let text = format!("tun: {{enable: true, auto-redirect: true, {key}: {value}}}");
-        assert_eq!(read(&text), None, "{text}");
-        let err = apply_on(&text, Platform::Linux).expect_err(&text);
-        assert!(err.to_string().contains(key), "{text}: {err}");
-        apply_on(&text, Platform::Android).unwrap_or_else(|err| panic!("{text}: {err}"));
-    }
+fn a_fallback_rule_index_below_zero_is_judged_by_the_platform_that_applies_it() {
+    let key = "auto-redirect-iproute2-fallback-rule-index";
+    let text = format!("tun: {{enable: true, auto-redirect: true, {key}: -1}}");
+    assert_eq!(read(&text), None);
+    let err = apply_on(&text, Platform::Linux).unwrap_err();
+    assert!(err.to_string().contains(key), "{err}");
+    apply_on(&text, Platform::Android).unwrap();
 }
 
 #[test]
@@ -319,8 +321,6 @@ fn values_the_load_does_not_refuse_still_read_and_load() {
         "tuic-server: {enable: []}",
         "ss-config: []\nvmess-config: {}",
         "sniffer: {sniff: {TLS: [], HTTP: {override-destination: []}}}",
-        "tun: {auto-redirect: [], stack: [], inet6-address: {}, loopback-address: 5}",
-        "tun: {auto-redirect-input-mark: x, route-address-set: {}}",
         "iptables: []\nexternal-ui: []\ngeodata-mode: []",
         "dns: {some-future-key: []}\nsome-future-section: []",
     ]);

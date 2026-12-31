@@ -2981,8 +2981,8 @@ async fn provider_definition_follows_the_live_winner_and_its_published_content()
 proxy-groups: [{name: g, type: select, use: [p]}]
 ";
     let body = "proxies:
-  - {name: n-a, type: zerotier}
-  - {name: n-b, type: socks5, server: 192.0.2.1, port: 1080}
+  - {name: n-a, type: zerotier, server: 192.0.2.1}
+  - {name: n-b, type: socks5, server: 192.0.2.3, port: 1080}
 ";
     let file = home.path().join("p.yaml");
     std::fs::write(home.path().join("config.yaml"), config).unwrap();
@@ -2997,6 +2997,7 @@ proxy-groups: [{name: g, type: select, use: [p]}]
     provider.initial().await.unwrap();
     let winner = out.node("same").unwrap();
     assert_eq!(winner.provider().map(AsRef::as_ref), Some("p"));
+    assert_eq!(winner.type_name(), "ZeroTier");
     let definition = || engine.proxy_definition("same".into());
     assert_eq!(definition().await.unwrap().unwrap()["server"], "192.0.2.1");
     let changed = body.replace("192.0.2.1", "192.0.2.2");

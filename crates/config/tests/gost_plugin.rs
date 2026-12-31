@@ -1,16 +1,12 @@
 use concord_config::proxy::{ProxyKind, SsPlugin};
-use concord_config::{Capabilities, ProxyParse, parse_proxy};
+use concord_config::{Capabilities, parse_proxy};
 use serde_json::json;
 
 #[test]
 fn gost_plugin_defaults_and_tls_options_are_preserved() {
     let mut value = json!({"name":"g", "type":"ss", "server":"server", "port":443,
         "cipher":"aes-128-gcm", "password":"pw", "plugin":"gost-plugin", "plugin-opts":{"mode":"websocket"}});
-    let ProxyParse::Ok(def) =
-        parse_proxy(value.as_object().unwrap(), &Capabilities::full()).unwrap()
-    else {
-        panic!("quarantined")
-    };
+    let def = parse_proxy(value.as_object().unwrap(), &Capabilities::full()).unwrap();
     let ProxyKind::Ss(ss) = def.kind else {
         panic!("not SS")
     };
@@ -22,11 +18,7 @@ fn gost_plugin_defaults_and_tls_options_are_preserved() {
     value["plugin-opts"] = json!({"mode":"websocket", "mux":false, "tls":true,
         "headers":{"Host":"edge.example"}, "certificate":"cert", "private-key":"key",
         "name-cert-verify":"verify.example", "fingerprint":"pin", "skip-cert-verify":true});
-    let ProxyParse::Ok(def) =
-        parse_proxy(value.as_object().unwrap(), &Capabilities::full()).unwrap()
-    else {
-        panic!("quarantined")
-    };
+    let def = parse_proxy(value.as_object().unwrap(), &Capabilities::full()).unwrap();
     let ProxyKind::Ss(ss) = def.kind else {
         panic!("not SS")
     };
@@ -52,10 +44,8 @@ fn gost_plugin_ignores_ech_without_tls_and_prefixes_decode_errors() {
     let mut value = json!({"name":"g", "type":"ss", "server":"server", "port":443,
         "cipher":"aes-128-gcm", "password":"pw", "plugin":"gost-plugin",
         "plugin-opts":{"mode":"websocket", "tls":false, "ech-opts":42}});
-    assert!(matches!(
-        parse_proxy(value.as_object().unwrap(), &Capabilities::full()).unwrap(),
-        ProxyParse::Ok(_)
-    ));
+    let def = parse_proxy(value.as_object().unwrap(), &Capabilities::full()).unwrap();
+    assert!(matches!(def.kind, ProxyKind::Ss(_)));
     value["plugin-opts"]["tls"] = json!(true);
     let error = parse_proxy(value.as_object().unwrap(), &Capabilities::full()).unwrap_err();
     assert!(
@@ -81,9 +71,7 @@ fn v2ray_plugin_ignores_ech_without_tls() {
         let value = json!({"name":"v", "type":"ss", "server":"server", "port":443,
             "cipher":"aes-128-gcm", "password":"pw", "plugin":"v2ray-plugin",
             "plugin-opts":{"mode":"websocket", "tls":false, "ech-opts": ech}});
-        let ProxyParse::Ok(def) = parse_proxy(value.as_object().unwrap(), &caps).unwrap() else {
-            panic!("expected Ok for ech-opts {ech}");
-        };
+        let def = parse_proxy(value.as_object().unwrap(), &caps).unwrap();
         let ProxyKind::Ss(ss) = def.kind else {
             panic!("not SS");
         };

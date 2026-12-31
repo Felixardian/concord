@@ -63,27 +63,14 @@ fn notices(text: &str) -> Vec<String> {
 
 fn trigger(cause: Cause) -> (&'static str, &'static str, &'static [Platform]) {
     match cause {
-        Cause::ProxyQuarantined => (
+        Cause::ProxyUnavailable => (
             "proxies:\n  - {name: ts, type: zerotier}\n",
             "proxies.ts",
             EVERYWHERE,
         ),
-        Cause::GroupMembersDropped => (
-            "proxies:\n  - {name: ts, type: zerotier}\n\
-             proxy-groups:\n  - {name: g, type: select, proxies: [DIRECT, ts]}\n",
-            "proxy-groups.g",
-            EVERYWHERE,
-        ),
-        Cause::GroupRefused => (
-            "proxies:\n  - {name: ts, type: zerotier}\n\
-             proxy-groups:\n  - {name: g, type: select, proxies: [ts]}\n",
-            "proxy-groups.g",
-            EVERYWHERE,
-        ),
-        Cause::GroupDefaultIgnored => (
-            "proxies:\n  - {name: ts, type: zerotier}\n\
-             proxy-groups:\n  - {name: g, type: select, proxies: [DIRECT, ts], default-selected: ts}\n",
-            "proxy-groups.g",
+        Cause::ProxyMiswritten => (
+            "proxies:\n  - {name: t, type: tuic, server: a.test, port: 1, uuid: abc, password: p}\n",
+            "proxies[0]",
             EVERYWHERE,
         ),
         Cause::ProviderEmptied => (
@@ -131,7 +118,6 @@ fn trigger(cause: Cause) -> (&'static str, &'static str, &'static [Platform]) {
             "tun.inet6-address",
             DESKTOP,
         ),
-        Cause::TunInvalid => ("tun: {auto-redirect: bad}", "tun.auto-redirect", EVERYWHERE),
         Cause::TunCapture => (
             "tun: {include-uid-range: ['1:2']}\n",
             "tun.include-uid-range",
@@ -175,27 +161,20 @@ fn every_cause_warns_only_where_mihomo_does_what_was_asked() {
 
 #[test]
 fn each_tun_key_warns_where_mihomo_reads_it() {
-    let table: [(&[Platform], &[&str]); 2] = [
-        (DESKTOP, &["inet6-address", "loopback-address"]),
-        (
-            NOWHERE,
-            &[
-                "include-package",
-                "exclude-package",
-                "include-android-user",
-                "iproute2-table-index",
-            ],
-        ),
-    ];
-    for (platforms, keys) in table {
-        for key in keys {
-            assert_warns_on(
-                &format!("tun:\n  {key}: true\n"),
-                "unsupported_key",
-                &format!("tun.{key}"),
-                platforms,
-            );
-        }
+    for (key, value, platforms) in [
+        ("inet6-address", "['fdfe::1/126']", DESKTOP),
+        ("loopback-address", "[10.7.0.1]", DESKTOP),
+        ("include-package", "[a]", NOWHERE),
+        ("exclude-package", "[a]", NOWHERE),
+        ("include-android-user", "[1]", NOWHERE),
+        ("iproute2-table-index", "9", NOWHERE),
+    ] {
+        assert_warns_on(
+            &format!("tun:\n  {key}: {value}\n"),
+            "unsupported_key",
+            &format!("tun.{key}"),
+            platforms,
+        );
     }
 }
 
@@ -296,32 +275,6 @@ fn an_inet6_address_with_ipv6_off_is_info() {
 }
 
 #[test]
-fn invalid_capture_filters_warn_even_when_inactive() {
-    for (key, values) in [
-        ("include-mac-address", "[false]"),
-        ("exclude-mac-address", "[1]"),
-        ("include-uid-range", "[true]"),
-        ("exclude-uid-range", "[null]"),
-        ("exclude-src-port-range", "[1]"),
-        ("exclude-dst-port-range", "true"),
-        ("auto-redirect", "'true'"),
-        ("route-address-set", "[false]"),
-        ("route-exclude-address-set", "routes"),
-    ] {
-        for flags in [
-            "auto-route: false",
-            "auto-redirect: true, route-address-set: [x]",
-        ] {
-            if flags.contains(key) {
-                continue;
-            }
-            let text = format!("tun: {{{flags}, {key}: {values}}}");
-            assert_warns_on(&text, "unsupported_key", &format!("tun.{key}"), EVERYWHERE);
-        }
-    }
-}
-
-#[test]
 fn linux_warns_for_capture_lists_even_when_the_filter_is_inactive() {
     for (key, item) in [
         ("include-mac-address", "02:00:00:00:00:01"),
@@ -375,45 +328,11 @@ fn tun_non_boolean_ipv6_keeps_the_desktop_warning() {
 }
 
 #[test]
-fn tun_invalid_prefixes_warn_even_with_ipv6_off() {
-    for value in [
-        "['not-a-prefix']",
-        "['fdfe::1/126', 'fdfe::2/129']",
-        "'fdfe::1/126'",
-    ] {
-        let text = format!("ipv6: false\ntun: {{inet6-address: {value}}}\n");
-        assert_warns_on(&text, "unsupported_key", "tun.inet6-address", DESKTOP);
-    }
-}
-
-fn check_invalid_route_set(key: &str) {
-    for value in ["routes", "[routes, {name: other}]"] {
-        let text = format!("tun: {{auto-redirect: false, {key}: {value}}}\n");
-        assert_warns_on(&text, "unsupported_key", &format!("tun.{key}"), EVERYWHERE);
-    }
-}
-
-#[test]
-fn tun_invalid_route_set_warns_even_without_redirect() {
-    check_invalid_route_set("route-address-set");
-}
-
-#[test]
-fn tun_invalid_excluded_route_set_warns_even_without_redirect() {
-    check_invalid_route_set("route-exclude-address-set");
-}
-
-#[test]
-fn an_unusable_redirect_number_is_reported_and_loads_while_redirect_is_off() {
-    for key in [
-        "auto-redirect-input-mark",
-        "auto-redirect-output-mark",
-        "auto-redirect-iproute2-fallback-rule-index",
-    ] {
-        for flags in ["enable: false", "enable: true, auto-redirect: false"] {
-            let text = format!("tun: {{{flags}, {key}: -1}}\n");
-            assert_warns_on(&text, "unsupported_key", &format!("tun.{key}"), EVERYWHERE);
-        }
+fn a_fallback_rule_index_below_zero_is_info_while_redirect_is_off() {
+    let key = "auto-redirect-iproute2-fallback-rule-index";
+    for flags in ["enable: false", "enable: true, auto-redirect: false"] {
+        let text = format!("tun: {{{flags}, {key}: -1}}\n");
+        assert_warns_on(&text, "unsupported_key", &format!("tun.{key}"), NOWHERE);
     }
 }
 
@@ -425,15 +344,6 @@ fn a_boolean_redirect_and_its_marks_are_not_reported() {
         "tun: {auto-redirect: true, auto-redirect-input-mark: 1, auto-redirect-output-mark: 2, auto-redirect-iproute2-fallback-rule-index: 3}\n",
     ] {
         assert!(notices(text).is_empty(), "{text}");
-    }
-}
-
-#[test]
-fn tun_non_boolean_redirect_warns_on_every_platform() {
-    let text = "tun: {auto-redirect: bad, route-address-set: [a], route-exclude-address-set: [b]}";
-    assert_warns_on(text, "unsupported_key", "tun.auto-redirect", EVERYWHERE);
-    for key in ["route-address-set", "route-exclude-address-set"] {
-        assert_warns_on(text, "unsupported_key", &format!("tun.{key}"), NOWHERE);
     }
 }
 
@@ -538,18 +448,6 @@ fn a_note_on_the_default_tuic_listener_is_about_it() {
         Linux,
     );
     assert_eq!(about(&found), ("listener", "DEFAULT-TUIC"));
-}
-
-#[test]
-fn a_node_set_aside_for_its_dialer_is_named() {
-    let found = notice(
-        "proxies:\n  - {name: ts, type: zerotier}\n  \
-         - {name: b, type: socks5, server: 127.0.0.1, port: 1, dialer-proxy: ts}\n",
-        "proxy_quarantined",
-        "proxies.b",
-        Linux,
-    );
-    assert_eq!(about(&found), ("node", "b"));
 }
 
 #[test]

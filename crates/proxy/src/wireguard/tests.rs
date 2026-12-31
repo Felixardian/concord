@@ -24,7 +24,7 @@ use concord_common::{
     recv_packet, send_packet,
 };
 use concord_config::proxy::ProxyKind;
-use concord_config::{Capabilities, ProxyParse, parse_proxy};
+use concord_config::{Capabilities, parse_proxy};
 use gotatun::device::{Device, DeviceBuilder, Peer};
 use gotatun::udp::socket::{UdpSocket, UdpSocketFactory};
 use gotatun::udp::{UdpTransportFactory, UdpTransportFactoryParams};
@@ -157,9 +157,7 @@ fn client_with(
     let Some(map) = proxy.as_object() else {
         unreachable!()
     };
-    let ProxyParse::Ok(def) = parse_proxy(map, &Capabilities::full()).unwrap() else {
-        unreachable!()
-    };
+    let def = parse_proxy(map, &Capabilities::full()).unwrap();
     let ProxyKind::WireGuard(opts) = &def.kind else {
         unreachable!()
     };
@@ -1001,10 +999,7 @@ async fn the_hosts_tcp_buffer_ceilings_reach_the_stack() {
         "server": "127.0.0.1", "port": 51820,
         "public-key": b64(&[3; 32]),
     });
-    let ProxyParse::Ok(def) = parse_proxy(map.as_object().unwrap(), &Capabilities::full()).unwrap()
-    else {
-        unreachable!()
-    };
+    let def = parse_proxy(map.as_object().unwrap(), &Capabilities::full()).unwrap();
     let ProxyKind::WireGuard(opts) = &def.kind else {
         unreachable!()
     };

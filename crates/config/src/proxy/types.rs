@@ -711,7 +711,8 @@ impl ProxyDef {
             ProxyKind::Direct(_)
             | ProxyKind::Reject(_)
             | ProxyKind::Dns(_)
-            | ProxyKind::Rematch(_) => false,
+            | ProxyKind::Rematch(_)
+            | ProxyKind::Unavailable(_) => false,
             ProxyKind::Ss(_)
             | ProxyKind::Vmess(_)
             | ProxyKind::Vless(_)
@@ -737,21 +738,4 @@ impl ProxyDef {
             | ProxyKind::EasyTier(_) => true,
         }
     }
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum ProxyParse {
-    Ok(Box<ProxyDef>),
-    Quarantined {
-        name: String,
-        kind: String,
-        reason: String,
-    },
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Quarantined {
-    pub name: String,
-    pub kind: String,
-    pub reason: String,
 }

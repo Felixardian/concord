@@ -15,7 +15,7 @@ use bytes::Bytes;
 use concord_common::sync::lock;
 use concord_common::{Address, DialCx, Initiator, Outbound, PacketBuf, recv_packet, send_packet};
 use concord_config::proxy::ProxyKind;
-use concord_config::{Capabilities, ProxyParse, parse_proxy};
+use concord_config::{Capabilities, parse_proxy};
 use concord_quic::{BbrProfile, DatagramHub, ObfsSpec};
 use concord_test_support::udp_echo;
 use concord_tls::{TlsOptions, TrustStore};
@@ -26,7 +26,7 @@ use tokio::net::{TcpListener, UdpSocket};
 use super::wire::{control_entry, datagram, read_control_entry, split_datagram};
 use super::{Settings, ShadowPackets, ShadowQuic, Shared};
 use crate::addr_codec::SOCKS;
-use crate::ctx::BuildCtx;
+use crate::ctx::{BuildCtx, BuildError};
 use crate::node::Egress;
 use crate::quic::{Crypto, LinkTransport, QuicLink, controller};
 use crate::testing::{HeldLookup, quic_server, quic_server_tuned, test_env};
@@ -735,11 +735,7 @@ fn built(extra: Value) -> Result<(), crate::ctx::BuildError> {
     if let (Some(base), Some(more)) = (proxy.as_object_mut(), extra.as_object()) {
         base.extend(more.clone());
     }
-    let ProxyParse::Ok(def) =
-        parse_proxy(proxy.as_object().unwrap(), &Capabilities::full()).unwrap()
-    else {
-        panic!("quarantined");
-    };
+    let def = parse_proxy(proxy.as_object().unwrap(), &Capabilities::full()).unwrap();
     let ProxyKind::ShadowQuic(opts) = &def.kind else {
         unreachable!()
     };
@@ -760,7 +756,7 @@ fn build_options_follow_the_go_adapter() {
     assert!(built(json!({"quic-versions": ["V1", "rfc-9000", "v2"]})).is_ok());
     assert!(built(json!({"quic-versions": ["v3"]})).is_err());
     let v2 = built(json!({"quic-versions": ["v2"]})).err().unwrap();
-    assert!(v2.is_unsupported());
+    assert!(matches!(v2, BuildError::Unavailable(_)));
     assert!(built(json!({"congestion-controller": "bbr", "up": "5 Mbps", "alpn": ["h3"]})).is_ok());
 }
 
@@ -769,11 +765,7 @@ async fn a_server_that_cannot_prove_itself_is_refused() {
     let (port, _seen, _server) = running(Quirks::default()).await;
     let proxy = json!({"name": "s", "type": "shadowquic", "server": "127.0.0.1", "port": port,
         "username": "u", "password": "p", "sni": "localhost"});
-    let ProxyParse::Ok(def) =
-        parse_proxy(proxy.as_object().unwrap(), &Capabilities::full()).unwrap()
-    else {
-        panic!("quarantined");
-    };
+    let def = parse_proxy(proxy.as_object().unwrap(), &Capabilities::full()).unwrap();
     let ProxyKind::ShadowQuic(opts) = &def.kind else {
         unreachable!()
     };

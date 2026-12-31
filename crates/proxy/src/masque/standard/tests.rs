@@ -15,7 +15,7 @@ use std::time::Duration;
 use bytes::Bytes;
 use concord_common::{Address, DialCx, Initiator, Outbound, PacketBuf, PacketSession, send_packet};
 use concord_config::proxy::ProxyKind;
-use concord_config::{Capabilities, ProxyParse, parse_proxy};
+use concord_config::{Capabilities, parse_proxy};
 use concord_test_support::{localhost_tls, port_to_bind_later};
 use concord_tls::TrustStore;
 use concord_transport::HeadReader;
@@ -130,9 +130,7 @@ impl Server {
             "skip-cert-verify": true, "network": network, "udp": true,
         });
         let parsed = parse_proxy(raw.as_object().unwrap(), &Capabilities::full()).unwrap();
-        let ProxyParse::Ok(def) = parsed else {
-            panic!("the node was quarantined");
-        };
+        let def = parsed;
         let ProxyKind::ConnectIp(opts) = &def.kind else {
             panic!("the node is no CONNECT-IP one");
         };

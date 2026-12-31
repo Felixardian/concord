@@ -16,7 +16,7 @@ use self::control::Control;
 use self::punch::Metadata;
 use crate::ctx::{BuildCtx, BuildError};
 use crate::node::Egress;
-use crate::tlsmap::{TlsSpec, tls_options};
+use crate::tlsmap::{TlsSpec, check_identity, tls_options};
 
 pub(crate) const DEFAULT_STUN_PORT: u16 = 3478;
 
@@ -48,6 +48,7 @@ impl Realm {
             private_key: opts.private_key.clone(),
             ..Default::default()
         };
+        check_identity(&tls, ctx)?;
         let options = tls_options(
             &tls,
             TlsSpec {

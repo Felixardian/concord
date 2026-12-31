@@ -22,10 +22,10 @@ use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use indexmap::IndexMap;
 use serde_json::Value;
 
-use concord_common::IpVersion;
+use concord_common::{IpVersion, Unavailable};
 
-use super::ProxyKind;
 use super::types::*;
+use super::{ProxyKind, wire_type};
 use crate::Map;
 use crate::congestion::{bbr_profile, congestion_controller};
 use crate::error::{ConfigError, Result};
@@ -111,7 +111,8 @@ impl Default for Capabilities {
 
 enum Fail {
     Hard(ConfigError),
-    Quarantine(String),
+    /// The rest of the profile loads, and the node fails with this whatever it is used for.
+    Unavailable(String),
 }
 
 impl From<ConfigError> for Fail {
@@ -143,8 +144,36 @@ fn tlsmirror_asked(f: &mut Fields<'_>) -> R<bool> {
     Ok(!o.string("primary-key")?.is_empty())
 }
 
-fn quarantine<T>(reason: impl Into<String>) -> R<T> {
-    Err(Fail::Quarantine(reason.into()))
+fn unavailable<T>(reason: impl Into<String>) -> R<T> {
+    Err(Fail::Unavailable(reason.into()))
+}
+
+fn reject<T>(message: impl Into<String>) -> R<T> {
+    Err(Fail::Hard(ConfigError::new(message)))
+}
+
+/// The congestion controller `ip-stack` names. There is one stack here, so its `mode` is only
+/// checked.
+pub(super) fn ip_stack(f: &mut Fields<'_>) -> Result<String> {
+    let Some(mut stack) = f.sub("ip-stack")? else {
+        return Ok(String::new());
+    };
+    let mode = stack.string("mode")?.to_ascii_lowercase();
+    if !matches!(mode.as_str(), "" | "auto" | "gvisor" | "mips") {
+        return Err(ConfigError::new(format!(
+            "invalid IP stack mode {mode:?}; expected auto, gvisor, or mips"
+        )));
+    }
+    stack.string("congestion-controller")
+}
+
+/// `remote-dns-resolve` and `dns`, whose servers mihomo reads only when it is on.
+pub(super) fn remote_dns(f: &mut Fields<'_>) -> Result<(bool, Vec<String>)> {
+    let (resolve, servers) = (f.boolean("remote-dns-resolve")?, f.strings("dns")?);
+    if resolve {
+        crate::dns::check_upstreams(&servers)?;
+    }
+    Ok((resolve, servers))
 }
 
 fn uot_version(f: &mut Fields<'_>, key: &str) -> R<u8> {
@@ -156,46 +185,55 @@ fn uot_version(f: &mut Fields<'_>, key: &str) -> R<u8> {
     })
 }
 
-pub fn parse_proxy(map: &Map, caps: &Capabilities) -> Result<ProxyParse> {
+pub fn parse_proxy(map: &Map, caps: &Capabilities) -> Result<ProxyDef> {
     let Some(Value::String(type_name)) = map.get("type") else {
         return Err(ConfigError::new("missing type"));
     };
     let mut f = Fields::tracked(map, true);
     f.require("name");
     let name = f.string("name")?;
-    match parse_typed(&mut f, type_name) {
-        Ok((kind, mut common, smux)) => {
-            // Provider overrides can set these even on protocols that do not read them.
-            f.note_unknown(|key| {
-                matches!(
-                    key,
-                    "type"
-                        | "udp-over-tcp"
-                        | "skip-cert-verify"
-                        | "up"
-                        | "down"
-                        | "name-cert-verify"
-                        | "standalone"
-                )
-            });
-            let mut ignored = f.take_ignored();
-            f.finish()?;
-            ignored.extend(HostSettings::of(caps.platform).node(&mut common));
-            Ok(ProxyParse::Ok(Box::new(ProxyDef {
+    let (kind, mut common, smux) = match parse_typed(&mut f, type_name) {
+        Ok(parsed) => parsed,
+        Err(Fail::Hard(err)) => return Err(err),
+        Err(Fail::Unavailable(reason)) => {
+            f.unset()?;
+            let type_name =
+                wire_type(type_name).map_or_else(|| type_name.clone().into(), Into::into);
+            return Ok(ProxyDef {
                 name,
-                common,
-                kind,
-                smux,
-                ignored,
-            })))
+                common: CommonOpts::default(),
+                kind: ProxyKind::Unavailable(Unavailable {
+                    type_name,
+                    reason: reason.into(),
+                }),
+                smux: None,
+                ignored: Vec::new(),
+            });
         }
-        Err(Fail::Quarantine(reason)) => Ok(ProxyParse::Quarantined {
-            name,
-            kind: type_name.clone(),
-            reason,
-        }),
-        Err(Fail::Hard(err)) => Err(err),
-    }
+    };
+    // Provider overrides can set these even on protocols that do not read them.
+    f.note_unknown(|key| {
+        matches!(
+            key,
+            "type"
+                | "udp-over-tcp"
+                | "skip-cert-verify"
+                | "up"
+                | "down"
+                | "name-cert-verify"
+                | "standalone"
+        )
+    });
+    let mut ignored = f.take_ignored();
+    f.finish()?;
+    ignored.extend(HostSettings::of(caps.platform).node(&mut common));
+    Ok(ProxyDef {
+        name,
+        common,
+        kind,
+        smux,
+        ignored,
+    })
 }
 
 fn parse_typed(
@@ -203,18 +241,18 @@ fn parse_typed(
     type_name: &str,
 ) -> R<(ProxyKind, CommonOpts, Option<SmuxOpts>)> {
     if T2_PROXY_TYPES.contains(&type_name) {
-        return quarantine(if type_name == "tailscale" {
+        return unavailable(if type_name == "tailscale" {
             "proxy type 'tailscale' is not supported; use 'mesh.tailscale' instead".into()
         } else {
             format!("proxy type '{type_name}' is not supported by this core")
         });
     }
     if !proxy_type_names().any(|name| name == type_name) {
-        return quarantine(format!("unknown proxy type '{type_name}'"));
+        return unavailable(format!("unknown proxy type '{type_name}'"));
     }
     if matches!(type_name, "vmess" | "vless" | "trojan" | "anytls") {
         if restls_asked(f)? {
-            return quarantine("option 'restls-opts' is not supported by this core");
+            return unavailable("option 'restls-opts' is not supported by this core");
         }
     } else {
         f.ignore("shadow-tls-opts", "this type does not use ShadowTLS");
@@ -223,13 +261,16 @@ fn parse_typed(
     }
     if type_name == "vmess" {
         if tlsmirror_asked(f)? {
-            return quarantine("option 'tlsmirror-opts' is not supported by this core");
+            return unavailable("option 'tlsmirror-opts' is not supported by this core");
         }
     } else {
         f.ignore("tlsmirror-opts", "this type does not use TLSMirror");
     }
     let common = common_opts(f)?;
     let smux = smux_opts(f)?;
+    if type_name == "direct" {
+        f.ignore("dialer-proxy", "a direct node connects by itself");
+    }
     let kind = match type_name {
         "direct" => ProxyKind::Direct(DirectOpts),
         "reject" => ProxyKind::Reject(RejectOpts),
@@ -257,7 +298,7 @@ fn parse_typed(
         "naive" => ProxyKind::Naive(Box::new(naive::parse(f)?)),
         "trusttunnel" => ProxyKind::TrustTunnel(Box::new(trusttunnel::parse(f)?)),
         "easytier" => ProxyKind::EasyTier(Box::new(easytier::parse(f)?)),
-        _ => return quarantine(format!("unknown proxy type '{type_name}'")),
+        _ => return unavailable(format!("unknown proxy type '{type_name}'")),
     };
     Ok((kind, common, smux))
 }
@@ -482,9 +523,6 @@ fn parse_tuic(f: &mut Fields<'_>) -> R<TuicOpts> {
         udp_over_stream: f.boolean("udp-over-stream")?,
         udp_over_stream_version: uot_version(f, "udp-over-stream-version")?,
     };
-    if out.token.is_empty() && (out.uuid.is_empty() || out.password.is_empty()) {
-        return quarantine("tuic: either 'token' or both 'uuid' and 'password' must be set");
-    }
     Ok(out)
 }
 
@@ -545,7 +583,7 @@ fn parse_hysteria(f: &mut Fields<'_>) -> R<HysteriaOpts> {
     let port = f.u16("port")?;
     let ports = f.string("ports")?;
     if port == 0 && ports.is_empty() {
-        return quarantine("hysteria: either 'port' or 'ports' must be set");
+        return unavailable("hysteria: either 'port' or 'ports' must be set");
     }
     let mut tls = tls_without_reality(f, "sni")?;
     tls.enabled = true;
@@ -601,7 +639,7 @@ fn parse_snell(f: &mut Fields<'_>) -> R<SnellOpts> {
         out.mode = f.string("mode")?;
         out.userkey = f.string("userkey")?;
         if out.userkey.len() > 255 {
-            return quarantine("snell userkey must be at most 255 bytes");
+            return reject("snell userkey must be at most 255 bytes");
         }
     } else {
         f.ignore("userkey", "only snell version 6 reads it");
@@ -684,7 +722,7 @@ mod tests {
 
     use super::*;
 
-    fn parse(value: Value) -> Result<ProxyParse> {
+    fn parse(value: Value) -> Result<ProxyDef> {
         match value {
             Value::Object(map) => parse_proxy(&map, &Capabilities::full()),
             _ => Err(ConfigError::new("not a map")),
@@ -696,17 +734,16 @@ mod tests {
         ignored.chain(crate::proxy::proxy_notes(def)).collect()
     }
 
-    fn def(value: Value) -> ProxyDef {
-        match parse(value) {
-            Ok(ProxyParse::Ok(def)) => *def,
-            other => panic!("expected a proxy, got {other:?}"),
-        }
+    pub(super) fn def(value: Value) -> ProxyDef {
+        let def = parse(value).unwrap();
+        assert!(!matches!(def.kind, ProxyKind::Unavailable(_)), "{def:?}");
+        def
     }
 
-    fn quarantined(value: Value) -> String {
-        match parse(value) {
-            Ok(ProxyParse::Quarantined { reason, .. }) => reason,
-            other => panic!("expected quarantine, got {other:?}"),
+    fn unusable(value: Value) -> String {
+        match parse(value).map(|def| def.kind) {
+            Ok(ProxyKind::Unavailable(why)) => why.reason.to_string(),
+            other => panic!("expected an unavailable node, got {other:?}"),
         }
     }
 
@@ -797,10 +834,10 @@ mod tests {
     }
 
     #[test]
-    fn download_settings_with_a_tls_layer_this_core_lacks_set_the_node_aside() {
+    fn download_settings_with_a_tls_layer_this_core_lacks_make_the_node_unavailable() {
         let node = json!({"name": "e", "type": "vless", "server": "x", "port": 1, "uuid": "u", "network": "xhttp",
             "xhttp-opts": {"download-settings": {"restls-opts": {"password": "p"}}}});
-        assert!(quarantined(node).contains("download-settings.restls-opts"));
+        assert!(unusable(node).contains("download-settings.restls-opts"));
     }
 
     #[test]
@@ -976,20 +1013,6 @@ mod tests {
                     "ech-opts is ignored: socks5 and http nodes dial plain TLS",
                 ],
             ),
-        ];
-        for (node, expected) in cases {
-            let parsed = def(node);
-            assert_eq!(texts(&parsed), expected);
-        }
-        let removed = [
-            (
-                json!({"name": "w", "type": "vmess", "server": "x", "port": 1, "uuid": "u", "cipher": "auto",
-                       "network": "ws", "ws-path": "/p", "ws-headers": {"Host": "h"}}),
-                vec![
-                    "ws-path is ignored: it was removed. WebSocket uses ws-opts.path",
-                    "ws-headers is ignored: it was removed. WebSocket uses ws-opts.headers",
-                ],
-            ),
             (
                 json!({"name": "s", "type": "snell", "server": "x", "port": 1, "psk": "k", "version": 4,
                        "userkey": "u", "mode": "unshaped"}),
@@ -998,10 +1021,24 @@ mod tests {
                     "mode is ignored: only snell version 6 reads it",
                 ],
             ),
+            (
+                json!({"name": "d", "type": "direct", "dialer-proxy": "a"}),
+                vec!["dialer-proxy is ignored: a direct node connects by itself"],
+            ),
         ];
-        for (node, expected) in removed {
-            assert_eq!(texts(&def(node)), expected);
+        for (node, expected) in cases {
+            let parsed = def(node);
+            assert_eq!(texts(&parsed), expected);
         }
+        let (node, expected) = (
+            json!({"name": "w", "type": "vmess", "server": "x", "port": 1, "uuid": "u", "cipher": "auto",
+                       "network": "ws", "ws-path": "/p", "ws-headers": {"Host": "h"}}),
+            vec![
+                "ws-path is ignored: it was removed. WebSocket uses ws-opts.path",
+                "ws-headers is ignored: it was removed. WebSocket uses ws-opts.headers",
+            ],
+        );
+        assert_eq!(texts(&def(node)), expected);
         let reality_kept = def(
             json!({"name": "d", "type": "vless", "server": "x", "port": 1, "uuid": "u",
             "tls": true, "reality-opts": {"public-key": key}}),
@@ -1036,14 +1073,32 @@ mod tests {
     }
 
     #[test]
-    fn unsupported_things_are_quarantined_not_rejected() {
+    fn an_unavailable_node_keeps_its_type_and_still_needs_what_mihomo_reads_first() {
+        for (kind, named) in [
+            ("zerotier", "ZeroTier"),
+            ("sudoku", "Sudoku"),
+            ("tailscale", "Tailscale"),
+            ("mystery", "mystery"),
+        ] {
+            let def = parse(json!({"name": "n", "type": kind})).unwrap();
+            let ProxyKind::Unavailable(why) = def.kind else {
+                panic!("{kind} is not one this core runs");
+            };
+            assert_eq!((def.name.as_str(), &*why.type_name), ("n", named));
+            assert!(error(json!({"type": kind})).contains("name"));
+        }
+        let ss =
+            json!({"name": "n", "type": "ss", "cipher": "c", "password": "p", "plugin": "kcptun"});
+        assert!(error(ss).contains("port, server"));
+    }
+
+    #[test]
+    fn unsupported_things_are_unavailable_not_rejected() {
         for kind in ["zerotier", "sudoku"] {
-            let reason = quarantined(json!({"name": "n", "type": kind}));
+            let reason = unusable(json!({"name": "n", "type": kind}));
             assert!(reason.contains(kind), "{reason}");
         }
-        assert!(
-            quarantined(json!({"name": "n", "type": "mystery"})).contains("unknown proxy type")
-        );
+        assert!(unusable(json!({"name": "n", "type": "mystery"})).contains("unknown proxy type"));
         let base = json!({"name": "n", "type": "vmess", "server": "x", "port": 1, "uuid": "u", "cipher": "auto"});
         for (key, value) in [
             ("network", json!("mkcp")),
@@ -1054,10 +1109,10 @@ mod tests {
         ] {
             let mut proxy = base.clone();
             proxy[key] = value;
-            quarantined(proxy);
+            unusable(proxy);
         }
         for plugin in ["restls", "kcptun"] {
-            quarantined(
+            unusable(
                 json!({"name": "n", "type": "ss", "server": "x", "port": 1, "cipher": "c", "password": "p", "plugin": plugin}),
             );
         }
@@ -1092,7 +1147,7 @@ mod tests {
     }
 
     #[test]
-    fn a_go_stack_choice_takes_any_value_without_an_effect_or_a_warning() {
+    fn a_go_stack_choice_has_no_effect_and_an_unknown_one_is_refused() {
         let wireguard = json!({"name": "w", "type": "wireguard", "server": "x", "port": 51820,
             "private-key": "k", "public-key": "p", "ip": "10.0.0.2"});
         let masque = json!({"name": "m", "type": "masque", "server": "x", "port": 443,
@@ -1106,24 +1161,25 @@ mod tests {
             json!([1]),
             json!({}),
         ];
-        for (base, key) in [
-            (&wireguard, "ip-stack"),
-            (&wireguard, "workers"),
-            (&masque, "ip-stack"),
-            (&openvpn, "ip-stack"),
-        ] {
-            let without = def(base.clone());
-            for value in &values {
+        let mut workers = wireguard.clone();
+        for value in &values {
+            workers["workers"] = value.clone();
+            let with = def(workers.clone());
+            assert!(with.ignored.is_empty(), "{value}");
+            assert_eq!(with.kind, def(wireguard.clone()).kind, "{value}");
+        }
+        for base in [wireguard, masque, openvpn] {
+            let with = |mode: &str| {
                 let mut node = base.clone();
-                node[key] = if key == "ip-stack" {
-                    json!({"mode": value})
-                } else {
-                    value.clone()
-                };
-                let with = def(node);
-                assert!(with.ignored.is_empty(), "{key}: {value}");
-                assert_eq!(with.kind, without.kind, "{key}: {value}");
+                node["ip-stack"] = json!({"mode": mode});
+                node
+            };
+            for mode in ["", "auto", "gVisor", "mips"] {
+                let read = def(with(mode));
+                assert!(read.ignored.is_empty(), "{mode}");
+                assert_eq!(read.kind, def(base.clone()).kind, "{mode}");
             }
+            assert!(error(with("bogus")).contains("invalid IP stack mode"));
         }
     }
 
@@ -1212,7 +1268,7 @@ mod tests {
             error(wg(
                 json!({"peers": [{"server": "a", "port": 1, "public-key": "p"}]})
             ))
-            .contains("missing allowed_ips for peer 0")
+            .contains("missing allowed-ips for peer 0: list what goes to it, such as 0.0.0.0/0")
         );
     }
 
@@ -1264,7 +1320,7 @@ mod tests {
         );
         assert_eq!(tls_of(opts("vmess", json!({}))).shadow_tls, None);
         assert!(
-            quarantined(
+            error(
                 json!({"name": "n", "type": "trojan", "server": "x", "port": 1,
             "password": "p", "shadow-tls-opts": {"password": "s", "version": 4}})
             )
@@ -1299,12 +1355,8 @@ mod tests {
     }
 
     #[test]
-    fn what_mihomo_checks_only_when_dialing_sets_the_node_aside() {
+    fn what_mihomo_checks_only_when_dialing_makes_the_node_unavailable() {
         let cases = [
-            (
-                json!({"name": "t", "type": "tuic", "server": "x", "port": 1, "uuid": "6a4f3bc1-2c44-4a43-a5a3-3f1a2b0e6a11"}),
-                "either 'token'",
-            ),
             (
                 json!({"name": "h", "type": "hysteria", "server": "x", "up": "10", "down": "50"}),
                 "either 'port' or 'ports'",
@@ -1320,10 +1372,11 @@ mod tests {
             ),
         ];
         for (node, reason) in cases {
-            let got = quarantined(node);
+            let got = unusable(node);
             assert!(got.contains(reason), "{got}");
         }
     }
+
     #[test]
     fn masque_options_preserve_the_warp_modes_and_reject_negative_timeouts() {
         let base = json!({"name":"warp","type":"masque","server":"peer.test","port":443,
@@ -1358,6 +1411,7 @@ mod tests {
 
 #[cfg(test)]
 mod jls_tests {
+    use super::tests::def;
     use super::*;
     use serde_json::json;
 
@@ -1367,11 +1421,8 @@ mod jls_tests {
             let node = json!({"name": "n", "type": kind, "server": "a.test", "port": 443,
                 "uuid": "b831381d-6324-4d53-ad4f-8cda48b30811", "password": "pw", "cipher": "auto", "tls": true,
                 "jls-opts": {"username": "name", "password": "secret"}});
-            let result = parse_proxy(node.as_object().unwrap(), &Capabilities::full()).unwrap();
-            let ProxyParse::Ok(def) = result else {
-                panic!("{kind}: {result:?}");
-            };
-            let tls = match &def.kind {
+            let node = def(node);
+            let tls = match &node.kind {
                 ProxyKind::Vmess(o) => &o.tls,
                 ProxyKind::Vless(o) => &o.tls,
                 ProxyKind::Trojan(o) => &o.tls,
@@ -1390,10 +1441,7 @@ mod jls_tests {
             } else {
                 node["obfs-opts"] = auth;
             }
-            assert!(matches!(
-                parse_proxy(node.as_object().unwrap(), &Capabilities::full()).unwrap(),
-                ProxyParse::Ok(_)
-            ));
+            def(node);
         }
     }
 
@@ -1401,11 +1449,7 @@ mod jls_tests {
     fn jls_opts_do_not_replace_a_quic_protocols_tls() {
         let node = json!({"name": "n", "type": "hysteria2", "server": "a.test", "port": 443,
             "password": "pw", "jls-opts": {"username": "name", "password": "secret"}});
-        let ProxyParse::Ok(def) =
-            parse_proxy(node.as_object().unwrap(), &Capabilities::full()).unwrap()
-        else {
-            panic!("quarantined");
-        };
+        let def = parse_proxy(node.as_object().unwrap(), &Capabilities::full()).unwrap();
         let ProxyKind::Hysteria2(opts) = &def.kind else {
             panic!("wrong kind");
         };
@@ -1415,10 +1459,7 @@ mod jls_tests {
     #[test]
     fn jls_empty_opts_disable_auth_but_partial_credentials_fail() {
         let mut node = json!({"name": "n", "type": "trojan", "server": "a.test", "port": 443, "password": "pw", "jls-opts": {}});
-        assert!(matches!(
-            parse_proxy(node.as_object().unwrap(), &Capabilities::full()).unwrap(),
-            ProxyParse::Ok(_)
-        ));
+        def(node.clone());
         node["jls-opts"] = json!({"username": "name"});
         assert!(parse_proxy(node.as_object().unwrap(), &Capabilities::full()).is_err());
     }
@@ -1428,13 +1469,7 @@ mod jls_tests {
         for config in ["AAAA\n", "AA\r\nAA\n", "AB=="] {
             let node = json!({"name": "n", "type": "trojan", "server": "a.test", "port": 443,
                 "password": "pw", "ech-opts": {"enable": true, "config": config}});
-            assert!(
-                matches!(
-                    parse_proxy(node.as_object().unwrap(), &Capabilities::full()).unwrap(),
-                    ProxyParse::Ok(_)
-                ),
-                "{config:?}"
-            );
+            def(node);
         }
         assert_eq!(decode_ech_config("AA\r\nAA\n").unwrap(), [0, 0, 0]);
         assert_eq!(decode_ech_config("AB==").unwrap(), [0]);
@@ -1456,7 +1491,7 @@ mod jls_tests {
                 "xhttp-opts": {"max-receive-buffer-per-stream": main,
                     "download-settings": download}});
             match parse_proxy(node.as_object().unwrap(), &Capabilities::full()) {
-                Ok(ProxyParse::Ok(def)) => match def.kind {
+                Ok(def) => match def.kind {
                     ProxyKind::Vless(opts) => match opts.transport {
                         Transport::Xhttp(xhttp) => Ok((
                             xhttp.max_receive_buffer_per_stream,
@@ -1464,10 +1499,10 @@ mod jls_tests {
                         )),
                         other => panic!("{other:?}"),
                     },
+                    ProxyKind::Unavailable(why) => Err(why.reason.to_string()),
                     other => panic!("{other:?}"),
                 },
-                Ok(_) => panic!("quarantined"),
-                Err(err) => Err(err.to_string()),
+                Err(err) => panic!("{err}"),
             }
         };
         let key = "max-receive-buffer-per-stream";

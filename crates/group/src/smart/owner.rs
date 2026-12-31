@@ -12,7 +12,7 @@ use super::{
     Actions, Arbitrate, DEFAULT_HALF_LIFE, FlowEnd, FlowTap, Salt, Settings, SmartState, Stamp,
     Traffic,
 };
-use crate::group::{Emptiness, Group, Members, Touch};
+use crate::group::{Group, Members, Touch};
 use crate::health::{Delays, History, Outcome};
 use crate::node::Node;
 use crate::outbounds::Outbounds;
@@ -148,6 +148,13 @@ impl<'a> CandidateView<'a> {
             .is_none_or(|probe| probe.ambiguous)
     }
 
+    pub(super) fn is_unavailable(&self, index: usize) -> bool {
+        self.members
+            .nodes()
+            .get(index)
+            .is_some_and(Node::is_unavailable)
+    }
+
     pub fn is_alive(&self, index: usize) -> bool {
         self.base_scores.get(index).is_some_and(|probe| probe.alive)
     }
@@ -246,7 +253,7 @@ impl Owner {
     /// See `SmartState::next_change`; for the member `Group::now` shows.
     pub fn next_change(&self, group: &Group) -> Option<Duration> {
         let members = group.members();
-        if members.emptiness() != Emptiness::NotEmpty {
+        if members.nodes().is_empty() {
             return None;
         }
         let candidates = self.candidates(group, &members);

@@ -113,14 +113,10 @@ impl TlsConnector {
         }
 
         let policy = Arc::new(CertPolicy::new(&options, trust.clone())?);
+        // REALITY sends no client certificate, but one that does not read still fails, as in mihomo.
         let client_auth = load_client_auth(&options)?;
 
         if let Some(reality) = options.reality.clone() {
-            if client_auth.is_some() {
-                return Err(TlsError::Config(
-                    "REALITY does not support client certificates".into(),
-                ));
-            }
             // mihomo's REALITY hello carries the uTLS preset's ALPN whatever the node or
             // its network asks for.
             let client = RealityClient::new(

@@ -5,7 +5,7 @@ use concord_common::{Address, Excerpt, Network, Underlay};
 
 use crate::group::Group;
 use crate::health::HealthSnapshot;
-use crate::node::{Item, Leaf, Node};
+use crate::node::{Leaf, Node};
 use crate::outbounds::{Outbounds, dummy_flow};
 
 pub use concord_config::listing::{GroupView, NodeView, ProxyView, ProxyViews};
@@ -13,12 +13,13 @@ pub use concord_config::listing::{GroupView, NodeView, ProxyView, ProxyViews};
 fn node_view(leaf: &Leaf) -> NodeView {
     NodeView {
         name: leaf.name().clone(),
-        kind: leaf.info().kind.wire_name(),
+        kind: leaf.wire_name(),
         provider: leaf.provider().cloned(),
         dialer_proxy: match leaf.outbound().underlay() {
             Underlay::Dialer(via) => Some(via.into()),
             Underlay::Own | Underlay::Device | Underlay::Policy(_) => None,
         },
+        unavailable: leaf.outbound().unavailable().map(|why| why.reason.clone()),
     }
 }
 
@@ -46,7 +47,7 @@ impl Outbounds {
     fn own_leaves(&self) -> impl Iterator<Item = &Arc<Leaf>> {
         let names = self.node_order().iter();
         names.filter_map(|name| match self.table().get(name) {
-            Some(Item::Live(Node::Leaf(leaf))) => Some(leaf),
+            Some(Node::Leaf(leaf)) => Some(leaf),
             _ => None,
         })
     }
@@ -81,15 +82,10 @@ impl Outbounds {
     fn visit_routable(&self, mut visit: impl FnMut(Node)) {
         self.own_leaves()
             .for_each(|leaf| visit(Node::Leaf(leaf.clone())));
-        // One the core does not run is not listed, so it hides no provider's node either.
-        let own = self.table().iter();
-        let own = own.filter(|(_, item)| matches!(item, Item::Live(_)));
-        let mut taken: HashSet<_> = own.map(|(name, _)| name.clone()).collect();
+        let mut taken: HashSet<_> = self.table().keys().cloned().collect();
         for provider in self.providers() {
-            for item in provider.nodes().winners() {
-                if taken.insert(item.name().clone())
-                    && let Item::Live(node) = item
-                {
+            for node in provider.nodes().winners() {
+                if taken.insert(node.name().clone()) {
                     visit(node.clone());
                 }
             }
@@ -180,11 +176,11 @@ impl Outbounds {
         };
         let nodes = provider.nodes();
         nodes
-            .items()
+            .nodes()
             .iter()
-            .filter_map(|item| match item {
-                Item::Live(node @ Node::Leaf(leaf)) => Some((node_view(leaf), self.state_of(node))),
-                _ => None,
+            .filter_map(|node| match node {
+                Node::Leaf(leaf) => Some((node_view(leaf), self.state_of(node))),
+                Node::Group(_) => None,
             })
             .collect()
     }

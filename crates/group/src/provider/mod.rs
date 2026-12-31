@@ -28,10 +28,10 @@ use crate::cache::{
     warn_unusable_cache, with_cache_gate,
 };
 use crate::check::{Check, CheckParams, Source};
-use crate::deps::{Built, NodeFactory};
+use crate::deps::NodeFactory;
 use crate::error::{GroupError, ProviderError};
 use crate::health::StatusRanges;
-use crate::node::{Ghost, Item, Leaf, Node};
+use crate::node::{Leaf, Node};
 use crate::outbounds::Outbounds;
 use crate::shared::Shared;
 use concord_platform::HomeDir;
@@ -103,34 +103,24 @@ pub(crate) fn items_from_maps(
 ) -> Result<Content, String> {
     let mut state_dirs = StateDirs::default();
     let selected = def.select_proxies(maps).map_err(|err| err.to_string())?;
-    let mut items = Vec::with_capacity(selected.len());
+    let mut nodes = Vec::with_capacity(selected.len());
     let mut report = LoadReport::default();
     for (index, map) in selected.iter().enumerate() {
         let mut claimed = Ok(());
-        let built = factory
+        let outbound = factory
             .build_map(map, &mut |def| {
                 report.provider_node_options(provider, index, def);
                 claimed = state_dirs.claim(home, def);
             })
             .map_err(|err| format!("proxy {index} error: {err}"))?;
         claimed.map_err(|err| format!("proxy {index} error: {err}"))?;
-        match built {
-            Built::Node(outbound) => items.push(Item::Live(Node::Leaf(Leaf::new(
-                outbound,
-                Some(provider.clone()),
-            )))),
-            Built::Quarantined { name, kind, reason } => {
-                report.quarantined_node(Some((provider, index)), &name, &reason);
-                items.push(Item::Ghost(Arc::new(Ghost {
-                    name: Arc::from(name),
-                    kind: Arc::from(kind),
-                    reason: Arc::from(reason),
-                    provider: Some(provider.clone()),
-                })));
-            }
+        if let Some(why) = outbound.unavailable() {
+            let name = &outbound.info().name;
+            report.unavailable_node(Some((provider, index)), name, &why.reason);
         }
+        nodes.push(Node::Leaf(Leaf::new(outbound, Some(provider.clone()))));
     }
-    Ok(Content { items, report })
+    Ok(Content { nodes, report })
 }
 
 fn items_from_bytes(
@@ -621,8 +611,8 @@ impl ProxyProvider {
             }
             *gate
         };
-        let item = snapshot.items().get(index).ok_or(ProviderError::NotFound)?;
-        let wanted = item.name().clone();
+        let node = snapshot.nodes().get(index).ok_or(ProviderError::NotFound)?;
+        let wanted = node.name().clone();
         let def = self.def.clone();
         let limit = self.def.limit();
         let home = self.shared.home.clone();

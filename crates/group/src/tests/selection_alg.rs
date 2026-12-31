@@ -203,15 +203,10 @@ async fn a_smart_budget_builds_no_candidates_and_locks_one_members_health() {
         yaml.push_str(&format!("  - {{name: p{i}, type: direct}}\n"));
     }
     yaml.push_str(&format!(
-        "proxy-providers:
-  q:
-    type: inline
-    payload:
-      - {{name: ts, type: zerotier}}
-proxy-groups:
+        "proxy-groups:
   - name: bad
     type: select
-    use: [q]
+    proxies: [PASS-RULE]
   - name: s
     type: smart
     url: '{TEST_URL}'
@@ -233,7 +228,7 @@ proxy-groups:
     let _ = take_lock_calls();
     let _ = take_match_calls();
 
-    // `bad` is quarantined (Rejected) and `PASS` is non-routable, so walk skips both to `p1`.
+    // `bad` and `PASS` are no route, so walk skips both to `p1`.
     let flow = Rig::flow("example.com");
     let more = |tried: &[Arc<str>]| rig.out.smart_has_more(&chain_p0, &flow, None, tried);
     assert!(more(&[Arc::from("p0")]));
@@ -629,15 +624,15 @@ proxy-groups:
     let u = rig.out.group("u").unwrap();
     let s = rig.out.group("s").unwrap();
     let flow = Rig::flow("ny.org");
-    assert_eq!(u.pick(&flow, None, Touch::No).name(), "a");
-    assert_eq!(s.pick(&flow, Some("ny.org"), Touch::No).name(), "a");
+    assert_eq!(&**u.pick(&flow, None, Touch::No).name(), "a");
+    assert_eq!(&**s.pick(&flow, Some("ny.org"), Touch::No).name(), "a");
 
     for _ in 0..3 {
         b.health()
             .record(History::Configured, &key(TEST_URL), completed(10));
     }
-    assert_eq!(u.pick(&flow, None, Touch::Yes).name(), "b");
-    assert_eq!(s.pick(&flow, Some("ny.org"), Touch::Yes).name(), "b");
+    assert_eq!(&**u.pick(&flow, None, Touch::Yes).name(), "b");
+    assert_eq!(&**s.pick(&flow, Some("ny.org"), Touch::Yes).name(), "b");
 }
 
 #[tokio::test(start_paused = true)]

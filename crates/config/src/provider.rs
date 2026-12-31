@@ -749,11 +749,7 @@ mod tests {
             "skip_cert_verify": true, "Dialer_Proxy": "other"}),
         );
         let out = def.select_proxies(vec![node]).unwrap();
-        let Ok(crate::ProxyParse::Ok(parsed)) =
-            crate::parse_proxy(&out[0], &crate::Capabilities::full())
-        else {
-            panic!("{out:?}");
-        };
+        let parsed = crate::parse_proxy(&out[0], &crate::Capabilities::full()).unwrap();
         assert_eq!(parsed.common.dialer_proxy, "relay");
         let crate::proxy::ProxyKind::Trojan(trojan) = &parsed.kind else {
             panic!("{parsed:?}");

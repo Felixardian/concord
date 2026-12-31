@@ -102,7 +102,7 @@ pub(crate) fn tls_options(
         None => (None, None),
         Some(ech) if ech.config.is_empty() => {
             if !allow_ech_lookup {
-                return Err(BuildError::unsupported(
+                return Err(BuildError::unavailable(
                     "ech-opts without a config is not implemented for this connection",
                 ));
             }
@@ -125,18 +125,20 @@ pub(crate) fn tls_options(
                 return Err(BuildError::invalid("REALITY requires TLS"));
             }
             if fingerprint.is_none() {
-                return Err(BuildError::invalid(
+                return Err(BuildError::unavailable(
                     "REALITY is based on uTLS, please set a client-fingerprint",
                 ));
             }
-            Some(RealityOptions::parse(
+            let parsed = RealityOptions::parse(
                 &reality.public_key,
                 &reality.short_id,
                 reality.support_x25519_mlkem768,
-            )?)
+            );
+            Some(parsed.map_err(|err| BuildError::invalid(err.to_string()))?)
         }
         _ => None,
     };
+    let (certificate, private_key) = client_pair(tls, ctx)?;
     Ok(TlsOptions {
         server_name: non_empty(&spec.sni),
         alpn: spec.alpn,
@@ -145,18 +147,8 @@ pub(crate) fn tls_options(
         tls13_only: false,
         name_cert_verify: non_empty(&tls.name_cert_verify),
         fingerprint: non_empty(&tls.fingerprint),
-        certificate: client_identity(
-            "certificate",
-            &tls.certificate,
-            concord_tls::has_certificate_pem,
-            ctx,
-        )?,
-        private_key: client_identity(
-            "private-key",
-            &tls.private_key,
-            concord_tls::has_private_key_pem,
-            ctx,
-        )?,
+        certificate,
+        private_key,
         client_fingerprint: fingerprint,
         reality,
         jls: None,
@@ -176,7 +168,32 @@ fn client_identity(
     }
     crate::ctx::read_pem_or_file(ctx.home.as_deref(), value, is_valid_pem)
         .map(Some)
-        .map_err(|err| BuildError::invalid(format!("{field} {value}: {err}")))
+        .map_err(|err| BuildError::unavailable(format!("{field} cannot be read: {err}")))
+}
+
+fn client_pair(
+    tls: &TlsOpts,
+    ctx: &BuildCtx,
+) -> Result<(Option<String>, Option<String>), BuildError> {
+    let certificate = concord_tls::has_certificate_pem;
+    let key = concord_tls::has_private_key_pem;
+    Ok((
+        client_identity("certificate", &tls.certificate, certificate, ctx)?,
+        client_identity("private-key", &tls.private_key, key, ctx)?,
+    ))
+}
+
+/// For the node types whose TLS mihomo sets up while loading; on the others a dial finds the mistake.
+pub(crate) fn check_identity(tls: &TlsOpts, ctx: &BuildCtx) -> Result<(), BuildError> {
+    let wrong = |err: &dyn std::fmt::Display| BuildError::invalid(err.to_string());
+    let (certificate, private_key) = client_pair(tls, ctx).map_err(|err| wrong(&err))?;
+    let options = TlsOptions {
+        fingerprint: non_empty(&tls.fingerprint),
+        certificate,
+        private_key,
+        ..TlsOptions::default()
+    };
+    concord_tls::check_identity(&options).map_err(|err| wrong(&err))
 }
 
 pub(crate) fn connector(
@@ -415,18 +432,16 @@ mod tests {
             }),
             ..TlsOpts::default()
         };
-        assert!(
-            tls_options(&tls(""), spec(), &test_ctx(), false)
-                .unwrap_err()
-                .is_unsupported()
-        );
+        assert!(matches!(
+            tls_options(&tls(""), spec(), &test_ctx(), false),
+            Err(BuildError::Unavailable(_))
+        ));
         let options = tls_options(&tls(""), spec(), &test_ctx(), true).unwrap();
         assert!(options.ech_config_list.is_none() && options.ech_lookup.is_some());
-        assert!(
-            !tls_options(&tls("!"), spec(), &test_ctx(), false)
-                .unwrap_err()
-                .is_unsupported()
-        );
+        assert!(matches!(
+            tls_options(&tls("!"), spec(), &test_ctx(), false),
+            Err(BuildError::Invalid(_))
+        ));
         let options = tls_options(&tls("AQID"), spec(), &test_ctx(), false).unwrap();
         assert_eq!(options.ech_config_list.as_deref(), Some(&[1u8, 2, 3][..]));
         assert!(options.ech_lookup.is_none());
@@ -551,7 +566,7 @@ mod tests {
     async fn concurrent_dials_keep_per_dial_ech_resolver_under_interleaving() {
         use concord_common::mesh::TAILSCALE;
         use concord_common::{Address, BoxStream, DialCx, NodeDialer, PacketSession};
-        use concord_config::{Capabilities, ProxyParse, parse_proxy};
+        use concord_config::{Capabilities, parse_proxy};
         use serde_json::json;
         use tokio::sync::Notify;
 
@@ -644,9 +659,7 @@ mod tests {
         ];
 
         for (label, node, expected_sni) in configs {
-            let Ok(ProxyParse::Ok(def)) =
-                parse_proxy(node.as_object().unwrap(), &Capabilities::full())
-            else {
+            let Ok(def) = parse_proxy(node.as_object().unwrap(), &Capabilities::full()) else {
                 panic!("{label}: failed to parse");
             };
             let outbound = crate::build_outbound(&def, &test_ctx()).unwrap();

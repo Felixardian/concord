@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use concord_common::packet::HeldDatagram;
 use concord_common::{Address, Datagram, Outbound, PacketBuf, PacketSession, send_packet};
-use concord_config::{Capabilities, ProxyParse, parse_proxy};
+use concord_config::{Capabilities, parse_proxy};
 use concord_tls::TrustStore;
 
 use crate::ctx::BuildCtx;
@@ -14,9 +14,7 @@ pub(crate) fn outbound(proxy: &serde_json::Value) -> Arc<dyn Outbound> {
     let Some(proxy) = proxy.as_object() else {
         panic!("not a proxy entry: {proxy}");
     };
-    let ProxyParse::Ok(def) = parse_proxy(proxy, &Capabilities::full()).unwrap() else {
-        panic!("not parsed: {proxy:?}");
-    };
+    let def = parse_proxy(proxy, &Capabilities::full()).unwrap();
     let ctx = BuildCtx::new(TrustStore::new(b"", Vec::new()), super::test_tasks());
     crate::build_outbound(&def, &ctx).unwrap()
 }

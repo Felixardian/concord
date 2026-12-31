@@ -21,7 +21,7 @@ use super::chunk::Tail;
 use crate::ctx::BuildError;
 
 /// Method names as `sing-shadowsocks2` registers them. Methods that the Rust
-/// crypto crates do not carry are refused as unsupported.
+/// crypto crates do not carry make the node unavailable.
 pub(crate) fn parse_method(name: &str) -> Result<CipherKind, BuildError> {
     let kind = match name {
         "none" => CipherKind::NONE,
@@ -45,9 +45,29 @@ pub(crate) fn parse_method(name: &str) -> Result<CipherKind, BuildError> {
         "aes-256-cfb" => CipherKind::AES_256_CFB128,
         "rc4-md5" => CipherKind::SS_RC4_MD5,
         "chacha20-ietf" => CipherKind::CHACHA20,
+        "aes-192-gcm"
+        | "aes-192-ccm"
+        | "chacha8-ietf-poly1305"
+        | "xchacha8-ietf-poly1305"
+        | "rabbit128-poly1305"
+        | "aegis-128l"
+        | "aegis-256"
+        | "aez-384"
+        | "deoxys-ii-256-128"
+        | "lea-128-gcm"
+        | "lea-192-gcm"
+        | "lea-256-gcm"
+        | "ascon128"
+        | "ascon128a"
+        | "2022-blake3-aes-128-ccm"
+        | "2022-blake3-aes-256-ccm" => {
+            return Err(BuildError::unavailable(format!(
+                "shadowsocks cipher {name} is not supported"
+            )));
+        }
         other => {
-            return Err(BuildError::unsupported(format!(
-                "shadowsocks cipher {other} is not supported"
+            return Err(BuildError::invalid(format!(
+                "unknown shadowsocks cipher {other}"
             )));
         }
     };

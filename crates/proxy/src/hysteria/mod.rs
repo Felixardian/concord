@@ -30,6 +30,7 @@ use self::wire::{client_hello, client_request, read_server_hello, read_server_re
 use crate::ctx::{BuildCtx, BuildError};
 use crate::node::Egress;
 use crate::quic::{LinkTransport, QuicLink, node_crypto};
+use crate::tlsmap::check_identity;
 use crate::util::{parse_bps, parse_ports};
 
 const QUIC_STREAM_WINDOW: u64 = 6 * 1024 * 1024;
@@ -281,10 +282,10 @@ fn obfs_spec(opts: &HysteriaOpts) -> Result<ObfsSpec, BuildError> {
     match protocol(opts) {
         "udp" => Ok(key.map_or(ObfsSpec::None, ObfsSpec::XPlus)),
         "wechat-video" => Ok(ObfsSpec::WeChat(key)),
-        "faketcp" => Err(BuildError::unsupported(
+        "faketcp" => Err(BuildError::unavailable(
             "hysteria protocol faketcp needs raw sockets and is not implemented",
         )),
-        other => Err(BuildError::invalid(format!(
+        other => Err(BuildError::unavailable(format!(
             "unsupported protocol: {other}"
         ))),
     }
@@ -297,6 +298,7 @@ pub(crate) fn build(
 ) -> Result<Arc<dyn Outbound>, BuildError> {
     let (up, down) = rates(opts)?;
     let auth = auth(opts)?;
+    check_identity(&opts.tls, ctx)?;
     let obfs = obfs_spec(opts)?;
     let hopping = matches!(obfs, ObfsSpec::None | ObfsSpec::XPlus(_));
     let ports = if hopping {
@@ -305,7 +307,7 @@ pub(crate) fn build(
         Vec::new()
     };
     if opts.port == 0 && ports.is_empty() {
-        return Err(BuildError::invalid("invalid port"));
+        return Err(BuildError::unavailable("invalid port"));
     }
     let hop = (!ports.is_empty()).then(|| {
         let every = Duration::from_secs(match opts.hop_interval {

@@ -1,5 +1,5 @@
 use concord_config::proxy::ProxyKind;
-use concord_config::{Capabilities, ProxyParse, parse_proxy};
+use concord_config::{Capabilities, parse_proxy};
 use serde_json::json;
 
 #[test]
@@ -7,11 +7,7 @@ fn gost_relay_options_parse_and_require_a_server() {
     let mut value = json!({"name":"r", "type":"gost-relay", "server":"relay", "port":443,
         "forward":true, "mux":true, "tls":true, "sni":"sni.example", "username":"u", "password":"p",
         "certificate":"cert", "private-key":"key", "fingerprint":"pin", "client-fingerprint":"chrome", "udp":true});
-    let ProxyParse::Ok(def) =
-        parse_proxy(value.as_object().unwrap(), &Capabilities::full()).unwrap()
-    else {
-        panic!("quarantined")
-    };
+    let def = parse_proxy(value.as_object().unwrap(), &Capabilities::full()).unwrap();
     let ProxyKind::GostRelay(opts) = def.kind else {
         panic!("wrong type")
     };
@@ -40,9 +36,7 @@ fn gost_relay_websocket_options_default_to_gosts_path() {
             .unwrap()
             .extend(extra.as_object().unwrap().clone());
         let parsed = parse_proxy(value.as_object().unwrap(), &Capabilities::full()).unwrap();
-        let ProxyParse::Ok(def) = parsed else {
-            panic!("quarantined")
-        };
+        let def = parsed;
         let ProxyKind::GostRelay(opts) = def.kind else {
             panic!("wrong type")
         };

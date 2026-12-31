@@ -44,7 +44,7 @@ pub(crate) fn dns_servers(resolve: bool, dns: &[String]) -> Result<Vec<DnsServer
     }
     let servers: Vec<DnsServer> = dns.iter().filter_map(|text| dns_server(text)).collect();
     if servers.is_empty() {
-        return Err(BuildError::unsupported(
+        return Err(BuildError::unavailable(
             "none of the dns servers is a plain udp or tcp server",
         ));
     }

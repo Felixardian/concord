@@ -18,7 +18,6 @@ fn group_health_options_keep_defaults_separate_from_explicit_values() {
         (def.url.as_deref(), def.empty_fallback.as_str()),
         (None, "")
     );
-    assert!(!def.explicit_empty_fallback);
     assert_eq!(def.interval, 0);
     assert!(def.interval_is_zero);
     assert!(!def.builtin_global);
@@ -27,14 +26,12 @@ fn group_health_options_keep_defaults_separate_from_explicit_values() {
         group(json!({"url": " https://probe.test/ ", "interval": 90, "empty-fallback": "DIRECT"}));
     assert_eq!(def.url.as_deref(), Some("https://probe.test/"));
     assert_eq!(def.empty_fallback, "DIRECT");
-    assert!(def.explicit_empty_fallback);
     assert_eq!(def.interval, 90);
     assert!(!def.interval_is_zero);
 
     for empty in [Value::Null, json!("")] {
         let def = group(json!({"url": empty, "empty-fallback": empty}));
         assert!(def.url.is_none() && def.empty_fallback.is_empty());
-        assert!(!def.explicit_empty_fallback);
     }
     assert_eq!(group(json!({"url": "  \t"})).url, None);
 }
@@ -69,7 +66,6 @@ fn group_text_coercion_does_not_make_an_explicit_runtime_override() {
         let def = group(json!({"url": value, "empty-fallback": value}));
         assert!(!def.empty_fallback.is_empty());
         assert_eq!(def.url, None);
-        assert!(!def.explicit_empty_fallback);
     }
     let def =
         group(json!({"URL": "https://probe.test/", "INTERVAL": 90, "EMPTY-FALLBACK": "DIRECT"}));
@@ -77,7 +73,6 @@ fn group_text_coercion_does_not_make_an_explicit_runtime_override() {
     assert_eq!(def.empty_fallback, "DIRECT");
     assert_eq!(def.url, None);
     assert!(def.interval_is_zero);
-    assert!(!def.explicit_empty_fallback);
 
     let def = group(json!({"URL": "https://folded.test/", "url": "https://exact.test/"}));
     assert_eq!(def.url.as_deref(), Some("https://exact.test/"));
@@ -122,7 +117,7 @@ fn resolved_group_defaults_keep_the_original_interval_and_builtin_origin() {
     assert!(def.interval_is_zero);
     assert_eq!(def.url, None);
     assert_eq!(def.empty_fallback, "COMPATIBLE");
-    assert!(!def.explicit_empty_fallback && !def.builtin_global);
+    assert!(!def.builtin_global);
     assert!(
         profile
             .groups

@@ -356,9 +356,8 @@ fn load_key(opts: &SshOpts, ctx: &BuildCtx) -> Result<Key, BuildError> {
         opts.private_key.clone()
     } else {
         let bytes = ctx.read_file("ssh private-key", &opts.private_key)?;
-        String::from_utf8(bytes).map_err(|err| {
-            BuildError::invalid(format!("ssh private-key {}: {err}", opts.private_key))
-        })?
+        String::from_utf8(bytes)
+            .map_err(|_| BuildError::invalid("ssh private-key: the file is not text"))?
     };
     let passphrase =
         (!opts.private_key_passphrase.is_empty()).then_some(opts.private_key_passphrase.as_str());
@@ -444,7 +443,7 @@ fn host_keys(opts: &SshOpts) -> Result<Vec<Vec<u8>>, BuildError> {
             let invalid = || BuildError::invalid("parse host key: not an OpenSSH public key");
             let key = parse_authorized_key(text).ok_or_else(invalid)?;
             if key.algorithm().is_rsa() {
-                return Err(BuildError::unsupported(
+                return Err(BuildError::unavailable(
                     "ssh RSA host keys are not implemented yet",
                 ));
             }
@@ -470,9 +469,9 @@ fn algorithms(names: &[String]) -> Result<Vec<Algorithm>, BuildError> {
     }
     if kept.is_empty() {
         return Err(if saw_rsa {
-            BuildError::unsupported("ssh RSA host keys are not implemented yet")
+            BuildError::unavailable("ssh RSA host keys are not implemented yet")
         } else {
-            BuildError::invalid("ssh: no supported host key algorithms")
+            BuildError::unavailable("ssh: no supported host key algorithms")
         });
     }
     Ok(kept)

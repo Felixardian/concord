@@ -132,7 +132,7 @@ pub use outbound::{
     DialCx, DialEnv, Found, HostResolver, IdleConnections, LookupIps, MeshName, NameAnswer,
     NodeDialer, Outbound, OutboundInfo, SockOpts, SocketFactory, Underlay, arrange, candidates,
 };
-pub use outbound_kind::OutboundKind;
+pub use outbound_kind::{OutboundKind, Unavailable};
 #[cfg(feature = "io")]
 pub use owned_tcp::{Guarded, OwnedTcp, TcpRead};
 #[cfg(feature = "io")]

@@ -218,9 +218,10 @@ pub(crate) fn session_id_generator(opts: &XhttpOptions) -> io::Result<SessionIds
             let length = Range::parse(&opts.request.session_length, Range::new(16, 32))
                 .map_err(|e| invalid(format!("invalid session-length: {e}")))?;
             if length.max() > MAX_SESSION_LENGTH {
-                return Err(invalid(format!(
-                    "session-length must be at most {MAX_SESSION_LENGTH}"
-                )));
+                return Err(io::Error::new(
+                    io::ErrorKind::Unsupported,
+                    format!("session-length must be at most {MAX_SESSION_LENGTH}"),
+                ));
             }
             let base = table.len() as u128;
             let mut room: u128 = 0;

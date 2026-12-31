@@ -1,6 +1,7 @@
 use indexmap::IndexMap;
 use serde_json::Value;
 
+use super::parse::{ip_stack, remote_dns};
 use crate::error::{ConfigError, Result};
 use crate::lenient::Fields;
 
@@ -111,7 +112,8 @@ pub(super) fn parse(f: &mut Fields<'_>) -> Result<OpenVpnOpts> {
     } else {
         None
     };
-    let mut out = OpenVpnOpts {
+    let (remote_dns_resolve, dns) = remote_dns(f)?;
+    let out = OpenVpnOpts {
         server,
         port,
         tcp,
@@ -145,13 +147,10 @@ pub(super) fn parse(f: &mut Fields<'_>) -> Result<OpenVpnOpts> {
         tran_window,
         handshake_timeout: seconds(f, "handshake-timeout", "handshake timeout")?,
         mtu: f.u32("mtu")?,
-        remote_dns_resolve: f.boolean("remote-dns-resolve")?,
-        dns: f.strings("dns")?,
-        ..OpenVpnOpts::default()
+        remote_dns_resolve,
+        dns,
+        ip_stack_congestion_controller: ip_stack(f)?,
     };
-    if let Some(mut stack) = f.sub("ip-stack")? {
-        out.ip_stack_congestion_controller = stack.string("congestion-controller")?;
-    }
     if f.raw("udp") == Some(&Value::Bool(false)) {
         f.note_skipped("udp", "an OpenVPN node always carries UDP, as in mihomo");
     }

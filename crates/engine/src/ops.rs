@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use concord_config::mitm::module::ModuleLimit;
-use concord_config::proxy::ProxyParse;
+use concord_config::proxy::ProxyKind;
 use concord_config::{Capabilities, Map, Platform, filter, parse_proxy, parse_raw, share_link};
 use concord_platform::{CallerScope, HomeDir};
 use concord_proxy::{BuildCtx, build_outbound};
@@ -218,12 +218,16 @@ pub(crate) fn validate_proxies(proxies: &[Map], ctx: Option<&BuildCtx>) -> Vec<V
     let mut issues = Vec::new();
     for (index, proxy) in proxies.iter().enumerate() {
         let message = match parse_proxy(proxy, &capabilities) {
-            Ok(ProxyParse::Ok(def)) => match ctx.map(|ctx| build_outbound(&def, ctx)) {
-                Some(Err(err)) => err.to_string(),
-                _ => continue,
-            },
-            Ok(ProxyParse::Quarantined { reason, .. }) => reason,
             Err(err) => err.to_string(),
+            Ok(def) => match (&def.kind, ctx.map(|ctx| build_outbound(&def, ctx))) {
+                (ProxyKind::Unavailable(why), _) => why.reason.to_string(),
+                (_, None) => continue,
+                (_, Some(Err(err))) => err.to_string(),
+                (_, Some(Ok(outbound))) => match outbound.unavailable() {
+                    Some(why) => why.reason.to_string(),
+                    None => continue,
+                },
+            },
         };
         issues.push(ValidationIssue { index, message });
     }

@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::io;
 use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex, Weak};
@@ -12,6 +12,7 @@ use concord_config::builtin::Builtin;
 use concord_config::group::{GroupDef, GroupKind, LbStrategy};
 use concord_config::members::Selection;
 use concord_config::profile::Profile;
+use concord_config::proxy::ProxyKind;
 
 use super::{Outbounds, PickCache};
 use crate::check::{Check, CheckParams, Source};
@@ -19,7 +20,7 @@ use crate::deps::{DEFAULT_TEST_TIMEOUT, GroupDeps};
 use crate::error::GroupError;
 use crate::group::{Group, GroupParts, Policy};
 use crate::health::StatusRanges;
-use crate::node::{Ghost, Item, Leaf, Node};
+use crate::node::{Leaf, Node};
 use crate::priority::Priority;
 use crate::provider::ProxyProvider;
 use crate::shared::Shared;
@@ -78,23 +79,17 @@ fn policy_of(def: &GroupDef) -> Policy {
     }
 }
 
-struct EmptyFallback {
-    leaf: Arc<Leaf>,
-    explicit: bool,
-}
-
 struct Builder<'a> {
     profile: &'a Profile,
     shared: &'a Arc<Shared>,
-    table: HashMap<Arc<str>, Item>,
+    table: HashMap<Arc<str>, Node>,
     providers: &'a [Arc<ProxyProvider>],
-    quarantined: Arc<HashSet<String>>,
     building: Vec<String>,
 }
 
 impl Builder<'_> {
     fn group(&mut self, name: &str) -> Result<Arc<Group>, GroupError> {
-        if let Some(Item::Live(Node::Group(group))) = self.table.get(name) {
+        if let Some(Node::Group(group)) = self.table.get(name) {
             return Ok(group.clone());
         }
         if self.building.iter().any(|building| building == name) {
@@ -108,16 +103,15 @@ impl Builder<'_> {
         let group = self.build_group(def)?;
         self.building.pop();
         self.table
-            .insert(group.name().clone(), Item::Live(Node::Group(group.clone())));
+            .insert(group.name().clone(), Node::Group(group.clone()));
         Ok(group)
     }
 
-    fn own_members(&mut self, def: &GroupDef) -> Result<Vec<Item>, GroupError> {
-        let mut own: Vec<Item> = Vec::new();
+    fn own_members(&mut self, def: &GroupDef) -> Result<Vec<Node>, GroupError> {
+        let mut own = Vec::with_capacity(def.proxies.len());
         for name in &def.proxies {
             let node = match self.table.get(name.as_str()) {
-                Some(Item::Live(node)) => node.clone(),
-                Some(Item::Ghost(_)) => continue,
+                Some(node) => node.clone(),
                 None if self.profile.groups.iter().any(|group| &group.name == name) => {
                     Node::Group(self.group(name)?)
                 }
@@ -128,7 +122,7 @@ impl Builder<'_> {
                     });
                 }
             };
-            own.push(Item::Live(node));
+            own.push(node);
         }
         Ok(own)
     }
@@ -148,18 +142,10 @@ impl Builder<'_> {
         Ok(uses)
     }
 
-    fn empty_fallback(&self, def: &GroupDef) -> Result<EmptyFallback, GroupError> {
-        let leaf = |name: &str| match self.table.get(name) {
-            Some(Item::Live(Node::Leaf(leaf))) => Some(leaf),
-            _ => None,
-        };
-        let (name, explicit) = def.fallback(|name: &str| leaf(name).is_some());
-        match leaf(name) {
-            Some(leaf) => Ok(EmptyFallback {
-                leaf: leaf.clone(),
-                explicit,
-            }),
-            None => Err(ConfigError::new(format!("{name} is missing")).into()),
+    fn empty_fallback(&self, def: &GroupDef) -> Result<Arc<Leaf>, GroupError> {
+        match self.table.get(def.empty_fallback.as_str()) {
+            Some(Node::Leaf(leaf)) => Ok(leaf.clone()),
+            _ => Err(ConfigError::new(format!("{} is missing", def.empty_fallback)).into()),
         }
     }
 
@@ -178,13 +164,6 @@ impl Builder<'_> {
         let own_check = if own.is_empty() {
             None
         } else {
-            let nodes = own
-                .iter()
-                .filter_map(|item| match item {
-                    Item::Live(node) => Some(node.clone()),
-                    Item::Ghost(_) => None,
-                })
-                .collect();
             Some(Check::new(
                 CheckParams {
                     url: Some(url.clone()),
@@ -193,7 +172,7 @@ impl Builder<'_> {
                     lazy: def.lazy,
                     expected: expected.clone(),
                 },
-                Source::static_nodes(nodes),
+                Source::static_nodes(own.clone()),
             ))
         };
         if let Some(explicit_url) = &def.url {
@@ -219,10 +198,7 @@ impl Builder<'_> {
             disable_udp: def.disable_udp,
             hidden: def.hidden,
             icon: def.icon.clone(),
-            empty_fallback: empty_fallback.leaf,
-            explicit_fallback: empty_fallback.explicit,
-            refused: self.profile.refused_groups.contains(&def.name),
-            quarantined: self.quarantined.clone(),
+            empty_fallback,
             own,
             uses,
             selection: Selection::of(def)?,
@@ -248,7 +224,7 @@ impl Outbounds {
     pub fn build(profile: &mut Profile, deps: GroupDeps) -> Result<Arc<Outbounds>, GroupError> {
         let shared = Shared::new(&deps, profile.platform);
         let factory = deps.factory.clone();
-        let mut table: HashMap<Arc<str>, Item> = HashMap::new();
+        let mut table: HashMap<Arc<str>, Node> = HashMap::new();
         let mut node_order: Vec<Arc<str>> = Vec::new();
         for which in Builtin::LISTED.into_iter().chain(Builtin::replies()) {
             table.insert(Arc::from(which.name()), own_leaf(factory.builtin(which)));
@@ -260,7 +236,7 @@ impl Outbounds {
             node_order.push(name);
         }
         let mut state_dirs = crate::state_dirs::StateDirs::default();
-        for mut def in std::mem::take(&mut profile.proxies) {
+        for (index, mut def) in std::mem::take(&mut profile.proxies).into_iter().enumerate() {
             if table.contains_key(def.name.as_str()) {
                 return Err(
                     ConfigError::new(format!("proxy {} is the duplicate name", def.name)).into(),
@@ -269,30 +245,22 @@ impl Outbounds {
             state_dirs
                 .claim(&shared.home, &mut def)
                 .map_err(|err| ConfigError::new(err.to_string()))?;
-            let (name, entry) = match factory.build_def(&def) {
-                Ok(outbound) => {
-                    let name = outbound.info().name.clone();
-                    (name, own_leaf(outbound))
-                }
-                Err(failure) => {
-                    profile
-                        .report
-                        .quarantined_node(None, &def.name, &failure.message);
-                    let ghost = ghost(&def.name, def.kind.type_name(), &failure.message);
-                    (ghost.name.clone(), Item::Ghost(ghost))
-                }
-            };
-            table.insert(name.clone(), entry);
+            let outbound = factory
+                .build_def(&def)
+                .map_err(|err| ConfigError::new(format!("proxy {index} [{}]: {err}", def.name)))?;
+            // The load has reported what it found unavailable itself.
+            if !matches!(def.kind, ProxyKind::Unavailable(_))
+                && let Some(why) = outbound.unavailable()
+            {
+                profile
+                    .report
+                    .unavailable_node(None, &def.name, &why.reason);
+            }
+            let name = outbound.info().name.clone();
+            table.insert(name.clone(), own_leaf(outbound));
             node_order.push(name);
         }
         let profile: &Profile = profile;
-        for item in &profile.quarantined {
-            let name: Arc<str> = Arc::from(item.name.as_str());
-            table.insert(
-                name,
-                Item::Ghost(ghost(&item.name, &item.kind, &item.reason)),
-            );
-        }
 
         let mut providers = Vec::with_capacity(profile.proxy_providers.len());
         for def in &profile.proxy_providers {
@@ -304,7 +272,6 @@ impl Outbounds {
             shared: &shared,
             table,
             providers: &providers,
-            quarantined: Arc::new(profile.quarantined_names.clone()),
             building: Vec::new(),
         };
         let mut groups = Vec::with_capacity(profile.groups.len());
@@ -343,15 +310,6 @@ impl Outbounds {
     }
 }
 
-fn own_leaf(outbound: Arc<dyn Outbound>) -> Item {
-    Item::Live(Node::Leaf(Leaf::new(outbound, None)))
-}
-
-fn ghost(name: &str, kind: &str, reason: &str) -> Arc<Ghost> {
-    Arc::new(Ghost {
-        name: Arc::from(name),
-        kind: Arc::from(kind),
-        reason: Arc::from(reason),
-        provider: None,
-    })
+fn own_leaf(outbound: Arc<dyn Outbound>) -> Node {
+    Node::Leaf(Leaf::new(outbound, None))
 }

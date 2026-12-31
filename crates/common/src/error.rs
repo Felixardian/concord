@@ -16,8 +16,8 @@ pub enum CoreError {
     BarredNode(String),
     #[error("proxy {0} not found")]
     UnknownNode(String),
-    #[error("proxy {0} is not supported by this core")]
-    QuarantinedNode(String),
+    #[error("proxy {0} is unavailable: {1}")]
+    UnavailableNode(Arc<str>, Arc<str>),
     #[error("the process is out of file descriptors")]
     FdPressure,
     #[error("no IP found for {0}")]
@@ -80,7 +80,7 @@ pub fn no_retry(err: &io::Error) -> bool {
                 | CoreError::IpNotFound(_)
                 | CoreError::Ipv6Disabled
                 | CoreError::Rejected(_)
-                | CoreError::QuarantinedNode(_)
+                | CoreError::UnavailableNode(..)
                 | CoreError::DialerLoop(_)
                 | CoreError::BarredNode(_)
                 | CoreError::UnknownNode(_)

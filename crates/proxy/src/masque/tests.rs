@@ -18,7 +18,7 @@ use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
 use bytes::{Buf, Bytes};
 use concord_common::{Address, DialCx, Initiator, Outbound, PacketBuf, recv_packet, send_packet};
-use concord_config::{Capabilities, ProxyParse, parse_proxy};
+use concord_config::{Capabilities, parse_proxy};
 use concord_netstack::wire::{finish, sum_bytes};
 use concord_tls::TrustStore;
 use gotatun::packet::PacketBufPool;
@@ -77,11 +77,7 @@ fn definition(
     raw.as_object_mut()
         .unwrap()
         .extend(extra.as_object().unwrap().clone());
-    let ProxyParse::Ok(def) = parse_proxy(raw.as_object().unwrap(), &Capabilities::full()).unwrap()
-    else {
-        panic!("MASQUE was quarantined");
-    };
-    *def
+    parse_proxy(raw.as_object().unwrap(), &Capabilities::full()).unwrap()
 }
 
 fn client(server: &fixture::Server, network: &str, extra: Value) -> Arc<dyn Outbound> {
@@ -510,4 +506,49 @@ async fn a_node_with_a_stack_of_its_own_resolves_udp_names_by_its_ip_version() {
         let version = crate::testing::outbound(&node).info().ip_version;
         assert_eq!(version, concord_common::IpVersion::Ipv6, "{kind}");
     }
+}
+
+#[test]
+fn what_only_this_core_lacks_leaves_a_masque_node_unavailable() {
+    let (private, public) = fixture::keys();
+    let base = json!({"name":"n", "type":"masque", "server":"192.0.2.1", "port":443, "ip":"10.8.0.2",
+        "private-key":private, "public-key":STANDARD.encode(public)});
+    let build = |extra: Value| {
+        let mut node = base.clone();
+        node.as_object_mut()
+            .unwrap()
+            .extend(extra.as_object().unwrap().clone());
+        let def = parse_proxy(node.as_object().unwrap(), &Capabilities::full()).unwrap();
+        let trust = TrustStore::new(b"", Vec::new());
+        let ctx = crate::BuildCtx::new(trust, crate::testing::test_tasks());
+        crate::build::build_usable(&def, &ctx).err()
+    };
+    assert!(build(json!({})).is_none());
+    let encrypted = "https://1.1.1.1/dns-query";
+    for extra in [
+        json!({"remote-dns-resolve": true, "dns": [encrypted]}),
+        json!({"uri": "https://a/{x}"}),
+    ] {
+        let err = build(extra.clone()).unwrap();
+        assert!(
+            matches!(err, crate::BuildError::Unavailable(_)),
+            "{extra}: {err}"
+        );
+    }
+    assert!(build(json!({"dns": [encrypted]})).is_none());
+    let secret = "https://user:hunter2@a.test/dns-query?token=hunter2";
+    let dns = json!({"remote-dns-resolve": true, "dns": ["tcp://1.1.1.1", secret]});
+    let err = build(dns).unwrap().to_string();
+    assert!(err.contains("dns[1]") && !err.contains("hunter2"), "{err}");
+    for mtu in [1, 70000] {
+        let err = build(json!({"mtu": mtu}));
+        assert!(matches!(err, Some(crate::BuildError::Invalid(_))), "{mtu}");
+        let l4 = build(json!({"mtu": mtu, "network": "h3-l4proxy"}));
+        assert!(l4.is_none(), "{mtu}: {l4:?}");
+    }
+    let congestion = json!({"ip-stack": {"congestion-controller": "abc"}});
+    assert!(matches!(
+        build(congestion),
+        Some(crate::BuildError::Invalid(_))
+    ));
 }

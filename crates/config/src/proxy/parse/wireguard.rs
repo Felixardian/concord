@@ -5,20 +5,19 @@ pub(super) fn parse_wireguard(f: &mut Fields<'_>) -> R<WireGuardOpts> {
     f.has("workers");
     f.has("allowed-ips");
     let private_key = f.req_string("private-key")?;
+    let (remote_dns_resolve, dns) = remote_dns(f)?;
     let mut out = WireGuardOpts {
         ip: f.string("ip")?,
         ipv6: f.string("ipv6")?,
         private_key,
         mtu: f.loose("mtu", 0)?,
         persistent_keepalive: f.loose("persistent-keepalive", 0)?,
-        remote_dns_resolve: f.boolean("remote-dns-resolve")?,
-        dns: f.strings("dns")?,
+        remote_dns_resolve,
+        dns,
+        ip_stack_congestion_controller: ip_stack(f)?,
         refresh_server_ip_interval: f.loose("refresh-server-ip-interval", 0)?,
         ..WireGuardOpts::default()
     };
-    if let Some(mut stack) = f.sub("ip-stack")? {
-        out.ip_stack_congestion_controller = stack.string("congestion-controller")?;
-    }
     if let Some(mut a) = f.sub("amnezia-wg-option")? {
         out.amnezia = Some(AmneziaWgOpts {
             version: a.u32("version")?,
@@ -66,9 +65,9 @@ pub(super) fn parse_wireguard(f: &mut Fields<'_>) -> R<WireGuardOpts> {
             let mut p = Fields::new(peer, &format!("peers[{index}]"), true);
             let allowed_ips = p.strings("allowed-ips")?;
             if allowed_ips.is_empty() {
-                return Err(Fail::Hard(ConfigError::new(format!(
-                    "missing allowed_ips for peer {index}"
-                ))));
+                return reject(format!(
+                    "missing allowed-ips for peer {index}: list what goes to it, such as 0.0.0.0/0 and ::/0"
+                ));
             }
             let own = p.u8_list("reserved")?;
             out.peers.push(WgPeer {
@@ -88,7 +87,7 @@ pub(super) fn parse_wireguard(f: &mut Fields<'_>) -> R<WireGuardOpts> {
     if out.peers.is_empty() {
         let server = f.string("server")?;
         if server.is_empty() {
-            return quarantine("wireguard: server or peers must be set");
+            return unavailable("wireguard: server or peers must be set");
         }
         out.peers.push(WgPeer {
             server,

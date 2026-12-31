@@ -268,7 +268,7 @@ pub(crate) fn build(
         ))
     })?;
     if !admitted {
-        return Err(BuildError::unsupported(
+        return Err(BuildError::unavailable(
             "shadowquic: QUIC version 2 is not supported by this QUIC stack",
         ));
     }

@@ -11,7 +11,7 @@ use crate::addr::{Address, IpVersion, Network};
 use crate::dns_relay::DnsHijack;
 use crate::error::CoreError;
 use crate::event::{EventSink, Initiator};
-use crate::outbound_kind::OutboundKind;
+use crate::outbound_kind::{OutboundKind, Unavailable};
 use crate::packet::{PacketSession, UdpIp, UdpTarget};
 use crate::stream::BoxStream;
 use crate::timing::{ConnStep, ConnTiming};
@@ -60,6 +60,11 @@ pub trait Outbound: Send + Sync + 'static {
     fn info(&self) -> &OutboundInfo;
 
     fn rematch(&self) -> Option<&Rematch> {
+        None
+    }
+
+    /// Set for a node that fails every dial.
+    fn unavailable(&self) -> Option<&Unavailable> {
         None
     }
 

@@ -6,7 +6,7 @@ use concord_common::{Address, Network};
 use super::{Outbounds, dummy_flow};
 use crate::group::{Group, Policy};
 use crate::health::History;
-use crate::node::{Item, Node};
+use crate::node::Node;
 use crate::selection::Probing;
 
 const PROBE_TIMEOUT: Duration = Duration::from_secs(5);
@@ -65,8 +65,8 @@ impl Outbounds {
     /// Checks that `proxy` may be picked in `group`, or cleared when empty, and changes
     /// nothing: the pick and the pending one stand until [`Self::publish_selection`].
     pub fn prepare_selection(&self, group: &str, proxy: &str) -> Result<Prepared, SelectError> {
-        let target = match self.lookup(group) {
-            Some(Item::Live(Node::Group(target))) => target,
+        let target = match self.node(group) {
+            Some(Node::Group(target)) => target,
             Some(_) => return Err(SelectError::NotSelectable),
             None => return Err(SelectError::NoGroup),
         };

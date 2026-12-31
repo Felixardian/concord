@@ -269,7 +269,7 @@ pub(crate) fn build(
 #[cfg(test)]
 mod tests {
     use concord_config::proxy::ProxyKind;
-    use concord_config::{Capabilities, ProxyParse, parse_proxy};
+    use concord_config::{Capabilities, parse_proxy};
     use concord_tls::TrustStore;
     use serde_json::json;
 
@@ -283,7 +283,7 @@ mod tests {
         let Some(map) = node.as_object() else {
             unreachable!()
         };
-        let Ok(ProxyParse::Ok(def)) = parse_proxy(map, &Capabilities::full()) else {
+        let Ok(def) = parse_proxy(map, &Capabilities::full()) else {
             panic!("{cipher} did not parse");
         };
         let ProxyKind::Ss(opts) = &def.kind else {

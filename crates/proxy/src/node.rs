@@ -282,7 +282,7 @@ mod tests {
 
     use concord_common::BoxStream;
     use concord_config::proxy::TlsOpts;
-    use concord_config::{Capabilities, ProxyParse, parse_proxy};
+    use concord_config::{Capabilities, parse_proxy};
     use concord_tls::{TlsConn, TrustStore};
     use serde_json::json;
     use tokio::net::TcpListener;
@@ -298,8 +298,7 @@ mod tests {
         let port = listener.local_addr().unwrap().port();
 
         let node = json!({"name": "n", "type": "http", "server": "127.0.0.1", "port": port});
-        let Ok(ProxyParse::Ok(def)) = parse_proxy(node.as_object().unwrap(), &Capabilities::full())
-        else {
+        let Ok(def) = parse_proxy(node.as_object().unwrap(), &Capabilities::full()) else {
             panic!("the node does not parse");
         };
         let options = TlsOpts {
@@ -363,9 +362,7 @@ mod tests {
             let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
             let port = listener.local_addr().unwrap().port();
             let node = json!({"name": "n", "type": "http", "server": "127.0.0.1", "port": port});
-            let Ok(ProxyParse::Ok(def)) =
-                parse_proxy(node.as_object().unwrap(), &Capabilities::full())
-            else {
+            let Ok(def) = parse_proxy(node.as_object().unwrap(), &Capabilities::full()) else {
                 panic!("the node does not parse");
             };
             let options = TlsOpts {
@@ -488,7 +485,7 @@ mod tests {
             node["server"] = json!("100.64.0.2");
             node["port"] = json!(4000);
             let parsed = parse_proxy(node.as_object().unwrap(), &Capabilities::full());
-            let Ok(ProxyParse::Ok(def)) = parsed else {
+            let Ok(def) = parsed else {
                 panic!("{kind} did not parse");
             };
             let ctx = BuildCtx::new(

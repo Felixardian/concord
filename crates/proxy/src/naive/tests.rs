@@ -12,7 +12,7 @@ use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 
 use concord_common::{DialCx, Initiator, Outbound};
-use concord_config::{Capabilities, ProxyParse, parse_proxy};
+use concord_config::{Capabilities, parse_proxy};
 use concord_tls::TrustStore;
 use concord_transport::h2io::{H2Body, Incoming};
 use http::{HeaderMap, Response, StatusCode};
@@ -194,10 +194,7 @@ fn built(port: u16, extra: Value) -> Result<Naive, BuildError> {
     raw.as_object_mut()
         .unwrap()
         .extend(extra.as_object().unwrap().clone());
-    let ProxyParse::Ok(def) = parse_proxy(raw.as_object().unwrap(), &Capabilities::full()).unwrap()
-    else {
-        panic!("naive was quarantined");
-    };
+    let def = parse_proxy(raw.as_object().unwrap(), &Capabilities::full()).unwrap();
     let concord_config::proxy::ProxyKind::Naive(opts) = &def.kind else {
         unreachable!()
     };
@@ -664,8 +661,7 @@ async fn naive_h2_opens_whole_read_tls() {
         "skip-cert-verify": true,
         "sni": "localhost",
     });
-    let Ok(ProxyParse::Ok(def)) = parse_proxy(raw.as_object().unwrap(), &Capabilities::full())
-    else {
+    let Ok(def) = parse_proxy(raw.as_object().unwrap(), &Capabilities::full()) else {
         panic!("naive config did not parse");
     };
     let concord_config::ProxyKind::Naive(opts) = &def.kind else {

@@ -13,7 +13,7 @@ use std::time::Duration;
 
 use concord_common::{Address, DialCx, Initiator, Outbound};
 use concord_config::proxy::ProxyKind;
-use concord_config::{Capabilities, ProxyParse, parse_proxy};
+use concord_config::{Capabilities, parse_proxy};
 use concord_tls::TrustStore;
 use serde_json::{Value, json};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -31,11 +31,7 @@ fn client(port: u16, extra: Value) -> Result<Arc<dyn Outbound>, BuildError> {
     if let (Some(base), Some(more)) = (proxy.as_object_mut(), extra.as_object()) {
         base.extend(more.clone());
     }
-    let ProxyParse::Ok(def) =
-        parse_proxy(proxy.as_object().unwrap(), &Capabilities::full()).unwrap()
-    else {
-        unreachable!()
-    };
+    let def = parse_proxy(proxy.as_object().unwrap(), &Capabilities::full()).unwrap();
     let ProxyKind::Ssh(opts) = &def.kind else {
         unreachable!()
     };
@@ -54,11 +50,7 @@ fn tracked_client(port: u16, tracked: &crate::testing::Tracked) -> Arc<dyn Outbo
         "name": "ssh", "type": "ssh", "server": "127.0.0.1", "port": port,
         "username": "tester", "password": "hunter2",
     });
-    let ProxyParse::Ok(def) =
-        parse_proxy(proxy.as_object().unwrap(), &Capabilities::full()).unwrap()
-    else {
-        unreachable!()
-    };
+    let def = parse_proxy(proxy.as_object().unwrap(), &Capabilities::full()).unwrap();
     let ProxyKind::Ssh(opts) = &def.kind else {
         unreachable!()
     };
@@ -293,7 +285,11 @@ async fn talks_to_openssh() {
         server.port,
         json!({"host-key-algorithms": ["rsa-sha2-256"]}),
     );
-    assert!(rsa_algorithm.err().is_some_and(|err| err.is_unsupported()));
+    assert!(
+        rsa_algorithm
+            .err()
+            .is_some_and(|err| matches!(err, BuildError::Unavailable(_)))
+    );
 
     let by_path = client(
         server.port,
@@ -740,7 +736,7 @@ fn host_key_accepts_authorized_keys_lines_and_prefixes() {
     let err = client(22, json!({"host-key": [format!("example.com {rsa_pub}")]}))
         .err()
         .unwrap();
-    assert!(err.is_unsupported(), "{err}");
+    assert!(matches!(err, BuildError::Unavailable(_)), "{err}");
 }
 
 #[test]
@@ -755,7 +751,7 @@ fn host_key_algorithms_drop_unknown_and_rsa_while_others_remain() {
     assert!(
         client(22, json!({"host-key-algorithms": ["rsa-sha2-256"]}))
             .err()
-            .is_some_and(|err| err.is_unsupported())
+            .is_some_and(|err| matches!(err, BuildError::Unavailable(_)))
     );
     assert!(
         client(
@@ -763,12 +759,12 @@ fn host_key_algorithms_drop_unknown_and_rsa_while_others_remain() {
             json!({"host-key-algorithms": ["no-such-algorithm", "rsa-sha2-256"]})
         )
         .err()
-        .is_some_and(|err| err.is_unsupported())
+        .is_some_and(|err| matches!(err, BuildError::Unavailable(_)))
     );
     let err = client(22, json!({"host-key-algorithms": ["no-such-algorithm"]}))
         .err()
         .unwrap();
-    assert!(!err.is_unsupported(), "{err}");
+    assert!(matches!(err, BuildError::Unavailable(_)), "{err}");
 }
 
 #[tokio::test]

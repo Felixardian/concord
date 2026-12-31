@@ -87,7 +87,7 @@ pub(crate) fn parse_ports(text: &str) -> Result<Vec<u16>, BuildError> {
         };
         let parse = |text: &str| {
             text.parse::<u16>()
-                .map_err(|_| BuildError::invalid(format!("invalid port range: {part}")))
+                .map_err(|_| BuildError::unavailable(format!("invalid port range: {part}")))
         };
         let (low, high) = (parse(low)?, parse(high)?);
         let (low, high) = if low <= high {

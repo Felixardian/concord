@@ -3068,6 +3068,13 @@
             "string",
             "null"
           ]
+        },
+        "unavailable": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "Why the node cannot be used. Absent on one that can."
         }
       },
       "required": [

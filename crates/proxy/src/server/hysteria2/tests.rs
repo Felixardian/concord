@@ -458,7 +458,7 @@ fn endpoint_on(
 #[tokio::test]
 async fn client_port_hopping_rotates_source_port_across_two_hops() {
     use concord_common::{DialCx, Initiator};
-    use concord_config::{Capabilities, ProxyParse, parse_proxy};
+    use concord_config::{Capabilities, parse_proxy};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     use crate::ctx::BuildCtx;
@@ -503,8 +503,7 @@ async fn client_port_hopping_rotates_source_port_across_two_hops() {
         "sni": "localhost",
         "skip-cert-verify": true,
     });
-    let Ok(ProxyParse::Ok(def)) = parse_proxy(node.as_object().unwrap(), &Capabilities::full())
-    else {
+    let Ok(def) = parse_proxy(node.as_object().unwrap(), &Capabilities::full()) else {
         panic!("hysteria2 node should parse");
     };
     let outbound = crate::build_outbound(

@@ -13,7 +13,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::TestUrl;
 use crate::health::StatusRanges;
-use crate::node::{Item, Node};
+use crate::node::Node;
 use crate::outbounds::Outbounds;
 use crate::provider::ProxyProvider;
 
@@ -281,15 +281,7 @@ impl Check {
             Source::Provider { provider, .. } => match provider.upgrade() {
                 Some(provider) => {
                     let snapshot = provider.nodes();
-                    let nodes = snapshot
-                        .items()
-                        .iter()
-                        .filter_map(|item| match item {
-                            Item::Live(node) => Some(node.clone()),
-                            Item::Ghost(_) => None,
-                        })
-                        .collect();
-                    (snapshot.version(), nodes)
+                    (snapshot.version(), snapshot.nodes().to_vec())
                 }
                 None => (0, Vec::new()),
             },

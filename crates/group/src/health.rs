@@ -61,9 +61,9 @@ struct State {
 }
 
 impl State {
-    fn new() -> Self {
+    fn new(alive: bool) -> Self {
         State {
-            alive: true,
+            alive,
             history: VecDeque::new(),
         }
     }
@@ -141,9 +141,16 @@ pub struct NodeHealth {
 
 impl Default for NodeHealth {
     fn default() -> Self {
+        NodeHealth::new(true)
+    }
+}
+
+impl NodeHealth {
+    /// `alive` is what stands until the first test.
+    pub(crate) fn new(alive: bool) -> Self {
         NodeHealth {
             inner: Mutex::new(Inner {
-                global: State::new(),
+                global: State::new(alive),
                 asked: VecDeque::new(),
                 extra: HashMap::new(),
             }),
@@ -314,7 +321,10 @@ impl NodeHealth {
             inner.global.alive = alive;
             inner.global.put(record);
             inner.admit(history, url);
-            let state = inner.extra.entry(url.clone()).or_insert_with(State::new);
+            let state = inner
+                .extra
+                .entry(url.clone())
+                .or_insert_with(|| State::new(matched));
             state.alive = matched;
             state.put(DelayRecord {
                 delay: if matched { delay } else { 0 },

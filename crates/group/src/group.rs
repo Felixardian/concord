@@ -1,7 +1,6 @@
 mod published;
 
 use std::borrow::Cow;
-use std::collections::HashSet;
 use std::io;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -18,8 +17,8 @@ use tokio::time::Instant;
 use crate::TestUrl;
 use crate::check::Check;
 use crate::health::{HealthWatch, NodeHealth, StatusRanges};
-pub use crate::members::{Emptiness, Members};
-use crate::node::{Item, Leaf, Node};
+pub use crate::members::Members;
+use crate::node::{Leaf, Node};
 use crate::priority::{Priority, normalize_factor};
 use crate::provider::ProxyProvider;
 use crate::shared::Shared;
@@ -80,28 +79,6 @@ fn fire_fastest_mid_scan() {
     }
 }
 
-pub enum Pick {
-    Node(Node),
-    Rejected { reason: Arc<str>, shown: Arc<str> },
-}
-
-impl Pick {
-    pub fn name(&self) -> &str {
-        match self {
-            Pick::Node(node) => node.name(),
-            Pick::Rejected { shown, .. } => shown,
-        }
-    }
-
-    pub(crate) fn same(&self, other: &Pick) -> bool {
-        match (self, other) {
-            (Pick::Node(a), Pick::Node(b)) => a.same(b),
-            (Pick::Rejected { shown: a, .. }, Pick::Rejected { shown: b, .. }) => a == b,
-            _ => false,
-        }
-    }
-}
-
 pub(crate) struct GroupParts {
     pub name: Arc<str>,
     pub policy: Policy,
@@ -112,10 +89,7 @@ pub(crate) struct GroupParts {
     pub hidden: bool,
     pub icon: String,
     pub empty_fallback: Arc<Leaf>,
-    pub explicit_fallback: bool,
-    pub refused: bool,
-    pub quarantined: Arc<HashSet<String>>,
-    pub own: Vec<Item>,
+    pub own: Vec<Node>,
     pub uses: Vec<Arc<ProxyProvider>>,
     pub selection: Selection,
     pub own_check: Option<Arc<Check>>,
@@ -325,7 +299,7 @@ impl Group {
         }
         let next = Arc::new(self.compute());
         if let Some(pick) = pending.as_deref() {
-            if self.keeps(&next, pick) {
+            if self.lists(&next, pick) {
                 self.parts
                     .shared
                     .selections
@@ -341,18 +315,7 @@ impl Group {
 
     pub(crate) fn lists(&self, members: &Members, proxy: &str) -> bool {
         members.find(proxy).is_some()
-            || (members.emptiness() == Emptiness::Fallback
-                && self.empty_fallback().name().as_ref() == proxy)
-    }
-
-    fn is_dropped(&self, members: &Members, name: &str) -> bool {
-        members.ghosts().iter().any(|ghost| *ghost.name == *name)
-            || self.parts.quarantined.contains(name)
-    }
-
-    /// A dropped member cannot be picked anew, but a group already set to one refuses.
-    fn keeps(&self, members: &Members, proxy: &str) -> bool {
-        self.lists(members, proxy) || self.is_dropped(members, proxy)
+            || (members.nodes().is_empty() && self.empty_fallback().name().as_ref() == proxy)
     }
 
     pub(crate) fn awaits_provider(&self, members: &Members) -> bool {
@@ -365,7 +328,7 @@ impl Group {
 
     pub(crate) fn restore_pick(&self, proxy: &str) -> bool {
         let members = self.members();
-        if self.keeps(&members, proxy) {
+        if self.lists(&members, proxy) {
             return true;
         }
         if self.awaits_provider(&members) {
@@ -386,22 +349,13 @@ impl Group {
             .map(|snapshot| snapshot.version())
             .collect();
 
-        let provided: Vec<(&str, &[Item])> = parts
+        let provided: Vec<(&str, &[Node])> = parts
             .uses
             .iter()
             .zip(&snapshots)
-            .map(|(provider, snapshot)| (provider.name().as_ref(), snapshot.items()))
+            .map(|(provider, snapshot)| (provider.name().as_ref(), snapshot.nodes()))
             .collect();
-        let items = parts.selection.members(&parts.own, &provided);
-
-        let mut nodes = Vec::with_capacity(items.len());
-        let mut ghosts = Vec::new();
-        for item in items {
-            match item {
-                Item::Live(node) => nodes.push(node),
-                Item::Ghost(ghost) => ghosts.push(ghost),
-            }
-        }
+        let nodes = parts.selection.members(&parts.own, &provided);
         let factors: Box<[f64]> = match &parts.policy {
             Policy::Smart { priority, .. } if !priority.is_empty() => nodes
                 .iter()
@@ -409,8 +363,6 @@ impl Group {
                 .collect(),
             _ => Box::new([]),
         };
-        let any_dropped = !ghosts.is_empty() || parts.refused;
-        let emptiness = Emptiness::of(nodes.is_empty(), any_dropped, parts.explicit_fallback);
         let id = self.next_members_id.fetch_add(1, Ordering::Relaxed);
         let watch = if self.watches_health() {
             for node in &nodes {
@@ -421,7 +373,7 @@ impl Group {
             None
         };
         let nodes = self.shared_with_check(nodes);
-        Members::new(id, nodes, ghosts, factors, versions, emptiness, watch)
+        Members::new(id, nodes, factors, versions, watch)
     }
 
     fn shared_with_check(&self, nodes: Vec<Node>) -> Arc<[Node]> {
@@ -437,8 +389,10 @@ impl Group {
     }
 
     pub(crate) fn listed<'a>(&self, members: &'a Members) -> Cow<'a, [Node]> {
-        let fallback = || Node::Leaf(self.parts.empty_fallback.clone());
-        members.emptiness().listed(members.nodes(), fallback)
+        match members.nodes() {
+            [] => vec![Node::Leaf(self.parts.empty_fallback.clone())].into(),
+            nodes => nodes.into(),
+        }
     }
 
     pub fn listing(&self, members: &Members, of: &Excerpt) -> (Vec<Arc<str>>, Option<u32>) {
@@ -449,7 +403,7 @@ impl Group {
         of.take(names.filter(|name| of.has(name)).cloned())
     }
 
-    pub fn pick(self: &Arc<Self>, flow: &FlowMeta, host: Option<&str>, touch: Touch) -> Pick {
+    pub fn pick(self: &Arc<Self>, flow: &FlowMeta, host: Option<&str>, touch: Touch) -> Node {
         if touch == Touch::Yes {
             self.touch();
         }
@@ -463,54 +417,24 @@ impl Group {
         flow: &FlowMeta,
         host: Option<&str>,
         touch: Touch,
-    ) -> Pick {
-        match members.emptiness() {
-            Emptiness::Fallback => {
-                return Pick::Node(Node::Leaf(self.parts.empty_fallback.clone()));
-            }
-            Emptiness::Quarantined => {
-                let shown = members
-                    .ghosts()
-                    .first()
-                    .map(|ghost| ghost.name.clone())
-                    .unwrap_or_default();
-                return Pick::Rejected {
-                    reason: Arc::from(format!(
-                        "every node of group {} is not supported by this core",
-                        self.parts.name
-                    )),
-                    shown,
-                };
-            }
-            Emptiness::NotEmpty => {}
-        }
+    ) -> Node {
         let nodes = members.nodes();
         let Some(first) = nodes.first() else {
-            return Pick::Node(Node::Leaf(self.parts.empty_fallback.clone()));
+            return Node::Leaf(self.parts.empty_fallback.clone());
         };
         match &self.parts.policy {
             Policy::Select { default_selected } => {
                 let pick = self.parts.shared.selections.get(&self.parts.name);
                 let pick = pick.as_deref().unwrap_or_default();
-                let is_dropped = |name: &str| self.is_dropped(members, name);
-                let find = |name: &str| members.find(name);
-                match selected(pick, default_selected, first, find, is_dropped) {
-                    Ok(node) => Pick::Node(node.clone()),
-                    Err(dropped) => Pick::Rejected {
-                        reason: Arc::from(format!(
-                            "the selected node {dropped} is not supported by this core"
-                        )),
-                        shown: Arc::from(dropped),
-                    },
-                }
+                selected(pick, default_selected, first, |name| members.find(name)).clone()
             }
-            Policy::UrlTest { tolerance } => Pick::Node(self.url_test_pick(members, *tolerance)),
+            Policy::UrlTest { tolerance } => self.url_test_pick(members, *tolerance),
             Policy::Smart { .. } => {
                 let index = self
                     .smart
                     .as_ref()
                     .map_or(0, |owner| owner.pick(self, members, flow, host, touch));
-                Pick::Node(nodes.get(index).unwrap_or(first).clone())
+                nodes.get(index).unwrap_or(first).clone()
             }
             Policy::Fallback => {
                 let url = &self.parts.url;
@@ -518,7 +442,7 @@ impl Group {
                     && let Some(node) = members.find(&pin.proxy)
                 {
                     if node.health().alive_for(url) {
-                        return Pick::Node(node.clone());
+                        return node.clone();
                     }
                     let selections = &self.parts.shared.selections;
                     if touch != Touch::Peek
@@ -532,11 +456,11 @@ impl Group {
                     .iter()
                     .find(|node| node.health().alive_for(url))
                     .unwrap_or(first);
-                Pick::Node(node.clone())
+                node.clone()
             }
             Policy::LoadBalance(strategy) => {
                 let index = strategy.pick(nodes, flow, host, &self.parts.url, touch);
-                Pick::Node(nodes.get(index).unwrap_or(first).clone())
+                nodes.get(index).unwrap_or(first).clone()
             }
         }
     }
@@ -609,8 +533,9 @@ impl Group {
             *previous = Some(node.clone());
             return node.clone();
         }
-        let mut fast = nodes
-            .first()
+        let usable = nodes.iter().find(|node| !node.is_unavailable());
+        let mut fast = usable
+            .or(nodes.first())
             .cloned()
             .unwrap_or_else(|| Node::Leaf(self.parts.empty_fallback.clone()));
         let score = |node: &Node| f64::from(node.health().last_delay_for(url));
@@ -649,7 +574,7 @@ impl Group {
         self.pick_with_members_id(flow).0.name().to_string()
     }
 
-    pub(crate) fn pick_with_members_id(self: &Arc<Self>, flow: &FlowMeta) -> (Pick, u64) {
+    pub(crate) fn pick_with_members_id(self: &Arc<Self>, flow: &FlowMeta) -> (Node, u64) {
         let members = self.members();
         let pick = self.pick_with_members(&members, flow, None, Touch::No);
         (pick, members.id())
@@ -682,6 +607,7 @@ impl Group {
                     | OutboundKind::RejectDrop
                     | OutboundKind::Pass
                     | OutboundKind::PassRule
+                    | OutboundKind::Unavailable
             )
         }) || matches!(
             CoreError::find(err),

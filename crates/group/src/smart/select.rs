@@ -81,8 +81,16 @@ impl<'a, 'm> Scorer<'a, 'm> {
     }
 
     pub fn ejected(&self, index: usize) -> bool {
+        self.ejection(index).0
+    }
+
+    /// An unavailable member stays ejected for good.
+    fn ejection(&self, index: usize) -> (bool, Duration) {
+        if self.view.is_unavailable(index) {
+            return (true, Duration::MAX);
+        }
         self.state(index)
-            .is_some_and(|state| state.ejected(self.now))
+            .map_or((false, Duration::ZERO), |state| state.ejection(self.now))
     }
 
     fn level(&self, index: usize) -> Option<&'a Level> {
@@ -147,11 +155,9 @@ impl<'a, 'm> Scorer<'a, 'm> {
             let Some(name) = self.view.name(index) else {
                 continue;
             };
-            let (ejected, left) = self
-                .state(index)
-                .map_or((false, Duration::ZERO), |s| s.ejection(self.now));
+            let (ejected, left) = self.ejection(index);
             if ejected {
-                stable = false;
+                stable &= left == Duration::MAX;
                 if soonest.is_none_or(|(_, least)| left < least) {
                     soonest = Some((index, left));
                 }
@@ -261,9 +267,7 @@ impl<'a, 'm> Scorer<'a, 'm> {
         (0..self.view.len())
             .filter_map(|index| {
                 let name = self.view.name(index)?;
-                let (ejected, left) = self
-                    .state(index)
-                    .map_or((false, Duration::ZERO), |s| s.ejection(self.now));
+                let (ejected, left) = self.ejection(index);
                 let waited = site
                     .and_then(|site| site.wait(name))
                     .filter(|wait| !wait.is_aged() && !self.view.is_ambiguous(index))
@@ -299,7 +303,10 @@ impl<'a, 'm> Scorer<'a, 'm> {
                 continue;
             };
             let state = self.state(index);
-            let (ejected, left) = state.map_or((false, Duration::ZERO), |s| s.ejection(self.now));
+            let (ejected, left) = self.ejection(index);
+            if ejected && left == Duration::MAX {
+                continue;
+            }
             if ejected {
                 soonest = Some(soonest.map_or(left, |least| least.min(left)));
                 continue;
@@ -399,7 +406,7 @@ pub(super) fn soonest_ejected(
 ) -> Option<usize> {
     rows.iter()
         .enumerate()
-        .filter(|(_, row)| row.ejected && allowed(row))
+        .filter(|(_, row)| row.ejected && row.left < Duration::MAX && allowed(row))
         .min_by_key(|(_, row)| row.left)
         .map(|(index, _)| index)
 }
@@ -419,7 +426,7 @@ fn position(rows: &[Row<'_>], node: &str) -> Option<usize> {
 
 /// What a flow to a site with a live entry uses. A node that failed for the site is skipped; a site that
 /// has demoted every node, or that is a problem, stays where it is; with every node ejected the one whose
-/// ejection ends first serves.
+/// ejection ends first serves, and an unavailable one only when nothing else is left.
 pub(super) fn site_choice(
     rows: &[Row<'_>],
     entry: &Site,

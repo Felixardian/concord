@@ -1,13 +1,15 @@
+use std::net::{Ipv4Addr, Ipv6Addr};
+
 use serde_json::Value;
 
 use crate::Map;
 use crate::error::{ConfigError, Result};
 use crate::keys::{self, Tier};
-use crate::lenient::{Fields, MihomoType};
+use crate::lenient::{Fields, MihomoType, scalar_text, to_bool};
 use crate::net::{IpCidr, parse_cidr};
 use crate::raw::{RawConfig, asks_for_something};
 use crate::report::{Cause, IGNORED, Kind, LoadReport, Notice, Platform};
-use crate::shape::{Deferred, Judge};
+use crate::shape::Judge;
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct TunConfig {
@@ -102,32 +104,98 @@ fn mac_list(map: &Map, key: &str) -> Result<MacList> {
 }
 
 const SET_KEYS: [&str; 2] = ["route-address-set", "route-exclude-address-set"];
-const NUMBER_KEYS: [&str; 3] = [
-    "auto-redirect-input-mark",
-    "auto-redirect-output-mark",
-    "auto-redirect-iproute2-fallback-rule-index",
-];
+const FALLBACK_RULE_INDEX: &str = "auto-redirect-iproute2-fallback-rule-index";
 
-/// The `auto-redirect` keys as decoded. Whether an unusable one refuses the profile depends on
-/// the platform that applies it, so none does on read.
-#[derive(Clone, Debug)]
-struct RedirectFields {
-    numbers: [Deferred<u32>; 3],
-    sets: [Deferred<Vec<String>>; 2],
+/// What mihomo's decoder takes for a key this core does not use.
+#[derive(Clone, Copy)]
+enum Takes {
+    Bool,
+    Text,
+    Texts,
+    /// A list of `netip.Addr`.
+    Addresses,
+    As(MihomoType),
 }
 
-/// The `auto-redirect` keys as loaded: the values, and the keys whose value is unusable.
-struct RedirectKeys {
-    numbers: [u32; 3],
-    sets: [Vec<String>; 2],
-    unusable: Vec<&'static str>,
+const UNUSED: [(&str, Takes); 22] = [
+    ("stack", Takes::As(MihomoType::Name(is_stack))),
+    ("dns-mode", Takes::Text),
+    ("gso-max-size", Takes::As(MihomoType::UINT32)),
+    ("inet6-address", Takes::As(MihomoType::Prefixes)),
+    ("iproute2-table-index", Takes::As(MihomoType::INT)),
+    ("iproute2-rule-index", Takes::As(MihomoType::INT)),
+    ("loopback-address", Takes::Addresses),
+    // Used, but only where `auto-redirect` runs.
+    ("include-mac-address", Takes::Texts),
+    ("exclude-mac-address", Takes::Texts),
+    ("include-uid-range", Takes::Texts),
+    ("exclude-uid-range", Takes::Texts),
+    ("exclude-src-port-range", Takes::Texts),
+    ("exclude-dst-port-range", Takes::Texts),
+    ("include-android-user", Takes::As(MihomoType::INTS)),
+    ("include-package", Takes::Texts),
+    ("exclude-package", Takes::Texts),
+    ("endpoint-independent-nat", Takes::Bool),
+    ("icmp-timeout", Takes::As(MihomoType::INT)),
+    ("file-descriptor", Takes::As(MihomoType::INT)),
+    ("recvmsgx", Takes::Bool),
+    ("sendmsgx", Takes::Bool),
+    ("processors-per-channel", Takes::As(MihomoType::INT)),
+];
+
+fn is_stack(name: &str) -> bool {
+    matches!(name, "gvisor" | "system" | "mixed" | "mips")
+}
+
+fn is_address(value: &Value) -> bool {
+    match value {
+        Value::Null | Value::Object(_) => true,
+        Value::String(text) => {
+            let (ip, zone) = text.split_once('%').unwrap_or((text, "zone"));
+            text.is_empty()
+                || ip.parse::<Ipv6Addr>().is_ok() && !zone.is_empty()
+                || text.parse::<Ipv4Addr>().is_ok()
+        }
+        _ => false,
+    }
+}
+
+impl Takes {
+    fn refuses(self, f: &Fields<'_>, key: &str, value: &Value) -> bool {
+        let list = |valid: fn(&Value) -> bool| match value {
+            Value::Array(items) => !items.iter().all(valid),
+            _ => true,
+        };
+        match self {
+            Takes::Bool => to_bool(value).is_none(),
+            Takes::Text => scalar_text(value).is_none(),
+            Takes::Texts => list(|item| item.is_null() || scalar_text(item).is_some()),
+            Takes::Addresses => list(is_address),
+            Takes::As(expected) => f.mihomo_refuses(key, expected),
+        }
+    }
+}
+
+/// Refuses what mihomo's decoder refuses in the keys this core does not use.
+fn check_unused(map: &Map, f: &Fields<'_>) -> Result<()> {
+    let refused = UNUSED.iter().find(|(key, takes)| {
+        let value = map.get(*key).filter(|value| !value.is_null());
+        value.is_some_and(|value| takes.refuses(f, key, value))
+    });
+    match refused {
+        Some((key, _)) => Err(ConfigError::new(format!("tun.{key}: invalid value"))),
+        None => Ok(()),
+    }
 }
 
 fn set_names(map: &Map, key: &str) -> Result<Vec<String>> {
     let Some(value) = map.get(key).filter(|value| !value.is_null()) else {
         return Ok(Vec::new());
     };
-    let text = |value: &Value| value.as_str().map(str::to_owned);
+    let text = |value: &Value| match value {
+        Value::Null => Some(String::new()),
+        value => scalar_text(value),
+    };
     value
         .as_array()
         .and_then(|values| values.iter().map(text).collect())
@@ -136,48 +204,6 @@ fn set_names(map: &Map, key: &str) -> Result<Vec<String>> {
                 "cannot parse 'tun.{key}' as a list of rule provider names"
             ))
         })
-}
-
-impl RedirectFields {
-    fn decode(map: &Map, f: &mut Fields<'_>) -> Self {
-        RedirectFields {
-            numbers: NUMBER_KEYS.map(|key| f.u32(key)),
-            sets: SET_KEYS.map(|key| set_names(map, key)),
-        }
-    }
-
-    /// Where `auto-redirect` does not run, a bad value only leaves its key unset.
-    fn build(self, runs: bool) -> Result<RedirectKeys> {
-        let mut unusable = Vec::new();
-        let mut keys = RedirectKeys {
-            numbers: [0; 3],
-            sets: Default::default(),
-            unusable: Vec::new(),
-        };
-        for ((slot, value), key) in keys.numbers.iter_mut().zip(self.numbers).zip(NUMBER_KEYS) {
-            *slot = usable(value, key, runs, &mut unusable)?;
-        }
-        for ((slot, value), key) in keys.sets.iter_mut().zip(self.sets).zip(SET_KEYS) {
-            *slot = usable(value, key, runs, &mut unusable)?;
-        }
-        keys.unusable = unusable;
-        Ok(keys)
-    }
-}
-
-fn usable<T: Default>(
-    value: Result<T>,
-    key: &'static str,
-    runs: bool,
-    unusable: &mut Vec<&'static str>,
-) -> Result<T> {
-    match value {
-        Err(_) if !runs => {
-            unusable.push(key);
-            Ok(T::default())
-        }
-        value => value,
-    }
 }
 
 fn cidrs(f: &mut Fields<'_>, key: &str) -> Result<Vec<IpCidr>> {
@@ -227,11 +253,7 @@ pub(crate) fn load(
     platform: Platform,
     report: &mut LoadReport,
 ) -> Result<TunConfig> {
-    let (tun, unusable) = fields.build(raw.tun(), platform, report)?;
-    for key in &unusable {
-        let (kind, text) = invalid();
-        report.add(Notice::ignored_key(kind, format!("tun.{key}"), text));
-    }
+    let tun = fields.build(raw.tun(), platform, report)?;
     for (key, value) in raw.tun() {
         if !asks_for_something(value) {
             continue;
@@ -240,67 +262,32 @@ pub(crate) fn load(
             || (MAC_KEYS.contains(&key.as_str()) && !tun.filters_mac(platform))
         {
             report.add(ignored(key, value, raw, &tun));
-        } else if let Some(notice) =
-            redirect_key(key, value, &tun, unusable.contains(&key.as_str()))
-        {
-            report.add(notice);
+        } else if SET_KEYS.contains(&key.as_str()) && !(tun.auto_route && tun.auto_redirect) {
+            let kind = Kind::Info("unsupported_key");
+            report.add(Notice::ignored_key(kind, format!("tun.{key}"), IGNORED));
         }
     }
     Ok(tun)
 }
 
-fn invalid() -> (Kind, &'static str) {
-    (
-        Kind::Warn(Cause::TunInvalid),
-        "mihomo rejects this value and this core ignores it",
-    )
-}
-
-fn redirect_key(key: &str, value: &Value, tun: &TunConfig, unusable: bool) -> Option<Notice> {
-    let (kind, text) = match key {
-        "auto-redirect" if !value.is_boolean() => invalid(),
-        key if SET_KEYS.contains(&key) && !unusable => {
-            if tun.auto_route && tun.auto_redirect {
-                return None;
-            }
-            (Kind::Info("unsupported_key"), IGNORED)
-        }
-        _ => return None,
-    };
-    Some(Notice::ignored_key(kind, format!("tun.{key}"), text))
-}
-
-/// mihomo decodes the lists before it decides whether to apply them.
 fn ignored(key: &str, value: &Value, raw: &RawConfig, tun: &TunConfig) -> Notice {
     let info = Kind::Info("unsupported_key");
     let address = (Kind::Warn(Cause::TunAddress), IGNORED);
     let capture = (Kind::Warn(Cause::TunCapture), IGNORED);
-    let list = |valid: fn(&Value) -> bool| value.as_array().is_some_and(|v| v.iter().all(valid));
-    let prefix = |v: &Value| v.as_str().and_then(IpCidr::parse).is_some();
     let (kind, text) = match key {
         // These move what the TUN captures too, but there the host picks the apps.
         "include-package" | "exclude-package" | "include-android-user" => (
             info,
             "key is not supported by this core and is ignored, so the TUN captures other apps than the profile says; an app that embeds the core picks the apps itself",
         ),
-        "inet6-address"
-            if raw.general().get("ipv6") != Some(&Value::Bool(false)) || !list(prefix) =>
-        {
-            address
-        }
+        "inet6-address" if raw.general().get("ipv6") != Some(&Value::Bool(false)) => address,
         "loopback-address" => address,
         "include-mac-address"
         | "exclude-mac-address"
         | "include-uid-range"
         | "exclude-uid-range"
         | "exclude-src-port-range"
-        | "exclude-dst-port-range" => {
-            if list(Value::is_string) {
-                capture
-            } else {
-                invalid()
-            }
-        }
+        | "exclude-dst-port-range" => capture,
         // mihomo then leaves the system's resolver alone (sing-tun `tun.go` `DNSModeOrDefault`);
         // this core takes it over whenever `auto-route` is on.
         "dns-mode" if tun.auto_route && value.as_str() == Some("disabled") => {
@@ -317,10 +304,10 @@ impl TunConfig {
     }
 
     pub fn from_map(map: &Map) -> Result<TunConfig> {
-        Ok(Self::decode(map, Platform::TARGET)?.0)
+        Self::decode(map, Platform::TARGET)
     }
 
-    fn decode(map: &Map, platform: Platform) -> Result<(TunConfig, Vec<&'static str>)> {
+    fn decode(map: &Map, platform: Platform) -> Result<TunConfig> {
         let fields = TunFields::decode(map, true).map_err(|err| err.within("tun"))?;
         fields.build(map, platform, &mut LoadReport::default())
     }
@@ -328,8 +315,9 @@ impl TunConfig {
 
 #[derive(Clone, Debug)]
 pub(crate) struct TunFields {
-    redirect: RedirectFields,
     rest: TunConfig,
+    /// mihomo keeps one below zero, so whether it refuses the profile hangs on the platform.
+    fallback_rule_index: i64,
     deferred: Option<ConfigError>,
 }
 
@@ -339,6 +327,10 @@ impl TunFields {
         let mut judge = Judge::new("tun", map, as_written);
         let plain = MihomoType::Plain;
         let int64 = MihomoType::INT;
+        let sets = |_: &mut Fields<'_>, key: &str| set_names(map, key);
+        if as_written {
+            check_unused(map, &f)?;
+        }
         let rest = TunConfig {
             enable: judge.read(&mut f, "enable", plain, Fields::boolean)?,
             device: judge.read(&mut f, "device", plain, Fields::string)?,
@@ -390,38 +382,55 @@ impl TunFields {
             exclude_uid: ints(&mut judge, &mut f, "exclude-uid", u32::MAX.into())?,
             exclude_src_port: ints(&mut judge, &mut f, "exclude-src-port", u16::MAX.into())?,
             exclude_dst_port: ints(&mut judge, &mut f, "exclude-dst-port", u16::MAX.into())?,
-            auto_redirect: map.get("auto-redirect") == Some(&Value::Bool(true)),
+            auto_redirect: judge.read(&mut f, "auto-redirect", plain, Fields::boolean)?,
+            auto_redirect_input_mark: judge.read(
+                &mut f,
+                "auto-redirect-input-mark",
+                MihomoType::UINT32,
+                Fields::u32,
+            )?,
+            auto_redirect_output_mark: judge.read(
+                &mut f,
+                "auto-redirect-output-mark",
+                MihomoType::UINT32,
+                Fields::u32,
+            )?,
+            route_address_set: judge.read(&mut f, "route-address-set", plain, sets)?,
+            route_exclude_address_set: judge.read(
+                &mut f,
+                "route-exclude-address-set",
+                plain,
+                sets,
+            )?,
             ..TunConfig::default()
         };
         Ok(TunFields {
-            redirect: RedirectFields::decode(map, &mut f),
             rest,
+            fallback_rule_index: judge.read(&mut f, FALLBACK_RULE_INDEX, int64, Fields::i64)?,
             deferred: judge.finish(),
         })
     }
 
-    fn build(
-        self,
-        map: &Map,
-        platform: Platform,
-        report: &mut LoadReport,
-    ) -> Result<(TunConfig, Vec<&'static str>)> {
+    fn build(self, map: &Map, platform: Platform, report: &mut LoadReport) -> Result<TunConfig> {
         let within = |err: ConfigError| err.within("tun");
         if let Some(err) = self.deferred {
             return Err(within(err));
         }
-        let runs = self.rest.enable && self.rest.auto_redirect && platform == Platform::Linux;
-        let redirect = self.redirect.build(runs).map_err(within)?;
-        let [input_mark, output_mark, fallback_rule_index] = redirect.numbers;
-        let [route_address_set, route_exclude_address_set] = redirect.sets;
-        let mut tun = TunConfig {
-            auto_redirect_input_mark: input_mark,
-            auto_redirect_output_mark: output_mark,
-            auto_redirect_iproute2_fallback_rule_index: fallback_rule_index,
-            route_address_set,
-            route_exclude_address_set,
-            ..self.rest
-        };
+        let mut tun = self.rest;
+        let runs = tun.enable && tun.auto_redirect && platform == Platform::Linux;
+        match u32::try_from(self.fallback_rule_index) {
+            Ok(index) => tun.auto_redirect_iproute2_fallback_rule_index = index,
+            Err(_) if runs => {
+                return Err(ConfigError::new(format!(
+                    "tun.{FALLBACK_RULE_INDEX}: value out of range"
+                )));
+            }
+            Err(_) => report.add(Notice::ignored_key(
+                Kind::Info("unsupported_key"),
+                format!("tun.{FALLBACK_RULE_INDEX}"),
+                "the value is out of range",
+            )),
+        }
         if tun.filters_mac(platform) {
             for (key, slot) in MAC_KEYS
                 .into_iter()
@@ -439,7 +448,7 @@ impl TunFields {
                 *slot = list.addresses;
             }
         }
-        Ok((tun, redirect.unusable))
+        Ok(tun)
     }
 }
 
@@ -471,67 +480,100 @@ mod tests {
     }
 
     #[test]
-    fn a_bad_redirect_number_fails_the_load_only_where_auto_redirect_runs() {
-        let keys = [
-            "auto-redirect-input-mark",
-            "auto-redirect-output-mark",
-            "auto-redirect-iproute2-fallback-rule-index",
+    fn a_value_mihomo_refuses_fails_the_load_whether_or_not_the_key_is_used() {
+        let any_list = [json!("a"), json!(true), json!([["a"]]), json!([{"a": 1}])];
+        let cases: [(&[&str], &[Value]); 7] = [
+            (&["stack"], &[json!("abc"), json!(""), json!(["system"])]),
+            (
+                &["auto-redirect", "recvmsgx", "endpoint-independent-nat"],
+                &[json!("abc"), json!([])],
+            ),
+            (
+                &["inet6-address", "loopback-address"],
+                &[json!("::1"), json!(true), json!(["abc"]), json!([1])],
+            ),
+            (
+                &[
+                    "auto-redirect-input-mark",
+                    "auto-redirect-output-mark",
+                    "gso-max-size",
+                ],
+                &[
+                    json!(-1),
+                    json!(1_u64 << 32),
+                    json!({"mark": 1}),
+                    json!([1]),
+                ],
+            ),
+            (
+                &[
+                    FALLBACK_RULE_INDEX,
+                    "iproute2-table-index",
+                    "file-descriptor",
+                ],
+                &[json!("abc"), json!([1])],
+            ),
+            (&["include-android-user"], &[json!(1), json!(["abc"])]),
+            (
+                &[
+                    "route-address-set",
+                    "route-exclude-address-set",
+                    "include-mac-address",
+                    "include-uid-range",
+                    "exclude-dst-port-range",
+                    "include-package",
+                ],
+                &any_list,
+            ),
         ];
-        for key in keys {
-            for bad in [
-                json!(-1),
-                json!(1_u64 << 32),
-                json!({"mark": 1}),
-                json!([1]),
-            ] {
+        for (keys, values) in cases {
+            for (key, value) in keys
+                .iter()
+                .flat_map(|key| values.iter().map(move |v| (key, v)))
+            {
                 for platform in Platform::ALL {
-                    for (enable, redirect) in
-                        [(false, false), (false, true), (true, false), (true, true)]
-                    {
-                        let mut map = tun_defaults();
-                        map.insert("enable".into(), json!(enable));
-                        map.insert("auto-redirect".into(), json!(redirect));
-                        map.insert(key.into(), bad.clone());
-                        let decoded = TunConfig::decode(&map, platform);
-                        if enable && redirect && platform == Platform::Linux {
-                            assert!(decoded.is_err(), "{key}: {bad}");
-                        } else {
-                            let (tun, unusable) = decoded.unwrap();
-                            assert_eq!(unusable, [key], "{key}: {bad}");
-                            assert_eq!(tun.auto_redirect_input_mark, 0);
-                            assert_eq!(tun.auto_redirect_output_mark, 0);
-                            assert_eq!(tun.auto_redirect_iproute2_fallback_rule_index, 0);
-                        }
-                    }
+                    let mut map = tun_defaults();
+                    map.insert((*key).into(), value.clone());
+                    let err = TunConfig::decode(&map, platform).unwrap_err().to_string();
+                    assert!(err.contains(key), "{key}: {value}: {err}");
                 }
             }
         }
     }
 
     #[test]
-    fn a_route_set_that_is_no_list_of_names_fails_the_load_only_where_auto_redirect_runs() {
-        for key in SET_KEYS {
-            for bad in [json!("cn"), json!(["cn", {"name": "other"}]), json!(7)] {
-                for platform in Platform::ALL {
-                    for (enable, redirect) in
-                        [(false, false), (false, true), (true, false), (true, true)]
-                    {
-                        let mut map = tun_defaults();
-                        map.insert("enable".into(), json!(enable));
-                        map.insert("auto-redirect".into(), json!(redirect));
-                        map.insert(key.into(), bad.clone());
-                        let decoded = TunConfig::decode(&map, platform);
-                        if enable && redirect && platform == Platform::Linux {
-                            let err = decoded.unwrap_err().to_string();
-                            assert!(err.contains(key), "{key}: {bad}: {err}");
-                        } else {
-                            let (tun, unusable) = decoded.unwrap();
-                            assert_eq!(unusable, [key], "{key}: {bad}");
-                            assert!(tun.route_address_set.is_empty());
-                            assert!(tun.route_exclude_address_set.is_empty());
-                        }
-                    }
-                }
+    fn a_value_mihomo_reads_does_not_fail_the_load() {
+        for (key, value) in [
+            ("stack", json!("gVisor")),
+            ("stack", json!("mips")),
+            ("stack", Value::Null),
+            ("dns-mode", json!("abc")),
+            ("inet6-address", json!(["fdfe:dcba:9876::1/126"])),
+            ("loopback-address", json!(["10.7.0.1", "fe80::1%en0"])),
+            ("include-uid-range", json!(["abc", 1000])),
+            ("exclude-mac-address", json!(["abc"])),
+            ("iproute2-table-index", json!(-1)),
+            ("route-address-set", json!([7])),
+        ] {
+            let mut map = tun_defaults();
+            map.insert(key.into(), value.clone());
+            for platform in Platform::ALL {
+                let decoded = TunConfig::decode(&map, platform);
+                assert!(decoded.is_ok(), "{key}: {value}: {decoded:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_fallback_rule_index_below_zero_fails_the_load_only_where_auto_redirect_runs() {
+        for platform in Platform::ALL {
+            for (enable, redirect) in [(false, true), (true, false), (true, true)] {
+                let mut map = tun_defaults();
+                map.insert("enable".into(), json!(enable));
+                map.insert("auto-redirect".into(), json!(redirect));
+                map.insert(FALLBACK_RULE_INDEX.into(), json!(-1));
+                let runs = enable && redirect && platform == Platform::Linux;
+                assert_eq!(TunConfig::decode(&map, platform).is_err(), runs);
             }
         }
     }

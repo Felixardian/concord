@@ -13,7 +13,10 @@ pub(super) fn snell_server(f: &mut Fields<'_>) -> R<SnellServer> {
     let version = match f.loose("version", 0)? {
         0 => 4u8,
         v @ 1..=6 => v as u8,
-        other => return skip(format!("snell inbound version {other} is not supported")),
+        other => {
+            let message = format!("snell inbound version {other} is not supported");
+            return Err(ConfigError::new(message).into());
+        }
     };
     let mode = f.string("mode")?;
     if version != 6 && !mode.is_empty() {

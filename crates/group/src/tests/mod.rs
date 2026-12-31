@@ -30,8 +30,8 @@ use concord_common::{
     InboundInfo, InboundKind, Initiator, IpVersion, LookupIps, Network, Outbound, OutboundInfo,
     OutboundKind, PacketSession, ResourcePhase, SockOpts, SocketFactory,
 };
-use concord_config::proxy::{Capabilities, ProxyDef, ProxyParse, parse_proxy};
-use concord_config::{LoadOptions, Profile, load_str};
+use concord_config::proxy::{Capabilities, ProxyDef, ProxyKind, parse_proxy};
+use concord_config::{ConfigError, LoadOptions, Profile, load_str};
 use concord_download::{FetchError, FetchErrorKind, FetchHead, FetchRequest, Fetcher};
 use concord_platform::HomeDir;
 use concord_tls::TrustStore;
@@ -39,8 +39,8 @@ use serde_json::{Map, Value};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 use crate::{
-    BuildFailure, Built, Builtin, GroupDeps, NodeFactory, Outbounds, ProviderError, ProxyProvider,
-    Resolved, Route, RouteMoved, SelectError, SelectionStore, Staged, TestDefaults, Touch,
+    Builtin, GroupDeps, NodeFactory, Outbounds, ProviderError, ProxyProvider, Resolved, Route,
+    RouteMoved, SelectError, SelectionStore, Staged, TestDefaults, Touch,
 };
 
 impl Outbounds {
@@ -205,6 +205,12 @@ impl Outbound for FakeNode {
     }
 }
 
+pub fn unavailable_node(def: &ProxyDef) -> Arc<dyn Outbound> {
+    let trust = TrustStore::new(b"", Vec::new());
+    let ctx = concord_proxy::BuildCtx::new(trust, test_tasks());
+    concord_proxy::build_outbound(def, &ctx).unwrap()
+}
+
 pub struct FakeFactory {
     pub book: Arc<Book>,
 }
@@ -221,7 +227,10 @@ impl NodeFactory for FakeFactory {
         FakeNode::outbound(name, which.kind(), true, self.book.get(name))
     }
 
-    fn build_def(&self, def: &ProxyDef) -> Result<Arc<dyn Outbound>, BuildFailure> {
+    fn build_def(&self, def: &ProxyDef) -> Result<Arc<dyn Outbound>, ConfigError> {
+        if matches!(def.kind, ProxyKind::Unavailable(_)) {
+            return Ok(unavailable_node(def));
+        }
         let outbound = self.node(&def.name);
         if !def.common.dialer_proxy.is_empty() {
             *lock(&self.book.get(&def.name).dialer) = Some(def.common.dialer_proxy.clone());
@@ -233,18 +242,10 @@ impl NodeFactory for FakeFactory {
         &self,
         map: &Map<String, Value>,
         parsed: &mut dyn FnMut(&mut ProxyDef),
-    ) -> Result<Built, String> {
-        match parse_proxy(map, &Capabilities::full()).map_err(|err| err.to_string())? {
-            ProxyParse::Quarantined { name, kind, reason } => {
-                Ok(Built::Quarantined { name, kind, reason })
-            }
-            ProxyParse::Ok(mut def) => {
-                parsed(&mut def);
-                Ok(Built::Node(
-                    self.build_def(&def).map_err(|err| err.message)?,
-                ))
-            }
-        }
+    ) -> Result<Arc<dyn Outbound>, ConfigError> {
+        let mut def = parse_proxy(map, &Capabilities::full())?;
+        parsed(&mut def);
+        self.build_def(&def)
     }
 }
 

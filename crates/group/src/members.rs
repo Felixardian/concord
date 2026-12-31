@@ -2,10 +2,8 @@ use std::collections::HashMap;
 use std::collections::hash_map::Entry;
 use std::sync::Arc;
 
-pub use concord_config::members::Emptiness;
-
 use crate::health::HealthWatch;
-use crate::node::{Ghost, Leaf, Node};
+use crate::node::{Leaf, Node};
 
 /// Tells the current members from replaced ones by the instance of their name. Members of one name are all current.
 #[derive(Default)]
@@ -38,11 +36,9 @@ impl Names {
 pub struct Members {
     id: u64,
     nodes: Arc<[Node]>,
-    ghosts: Vec<Arc<Ghost>>,
     names: Arc<Names>,
     factors: Box<[f64]>,
     versions: Vec<u32>,
-    emptiness: Emptiness,
     watch: Option<Arc<HealthWatch>>,
 }
 
@@ -61,11 +57,9 @@ impl Members {
         Members {
             id: 0,
             nodes: Arc::new([]),
-            ghosts: Vec::new(),
             names: Arc::default(),
             factors: Box::new([]),
             versions: vec![u32::MAX; provider_count],
-            emptiness: Emptiness::Fallback,
             watch: None,
         }
     }
@@ -73,30 +67,25 @@ impl Members {
     pub(crate) fn new(
         id: u64,
         nodes: Arc<[Node]>,
-        ghosts: Vec<Arc<Ghost>>,
         factors: Box<[f64]>,
         versions: Vec<u32>,
-        emptiness: Emptiness,
         watch: Option<Arc<HealthWatch>>,
     ) -> Members {
         Members {
             id,
             names: Arc::new(Names::new(&nodes)),
             nodes,
-            ghosts,
             factors,
             versions,
-            emptiness,
             watch,
         }
     }
 
     pub(crate) fn only_direct(&self, empty_fallback: &Leaf) -> bool {
-        match self.emptiness {
-            Emptiness::NotEmpty => self.nodes.iter().all(Node::only_direct),
-            Emptiness::Fallback => empty_fallback.info().kind.is_direct(),
-            Emptiness::Quarantined => false,
+        if self.nodes.is_empty() {
+            return empty_fallback.info().kind.is_direct();
         }
+        self.nodes.iter().all(Node::only_direct)
     }
 
     pub(crate) fn id(&self) -> u64 {
@@ -107,16 +96,8 @@ impl Members {
         &self.nodes
     }
 
-    pub fn ghosts(&self) -> &[Arc<Ghost>] {
-        &self.ghosts
-    }
-
     pub(crate) fn versions(&self) -> &[u32] {
         &self.versions
-    }
-
-    pub fn emptiness(&self) -> Emptiness {
-        self.emptiness
     }
 
     pub fn find(&self, name: &str) -> Option<&Node> {
@@ -166,18 +147,11 @@ impl Members {
             .iter()
             .map(|factor| normalize_factor(*factor))
             .collect();
-        let emptiness = if nodes.is_empty() {
-            Emptiness::Fallback
-        } else {
-            Emptiness::NotEmpty
-        };
         Members::new(
             TEST_ID.fetch_add(1, Ordering::Relaxed),
             nodes.into(),
-            Vec::new(),
             factors,
             Vec::new(),
-            emptiness,
             None,
         )
     }

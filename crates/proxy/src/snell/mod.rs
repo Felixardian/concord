@@ -208,7 +208,7 @@ pub(crate) fn build(
             )?]
         }
         "restls" => {
-            return Err(BuildError::unsupported(format!(
+            return Err(BuildError::unavailable(format!(
                 "snell obfs mode {} is not implemented yet",
                 opts.obfs_mode
             )));

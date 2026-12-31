@@ -9,7 +9,7 @@ pub(super) fn parse_ss(f: &mut Fields<'_>) -> R<SsOpts> {
     let plugin = match plugin_name.as_str() {
         "" => None,
         name if T2_SS_PLUGINS.contains(&name) => {
-            return quarantine(format!(
+            return unavailable(format!(
                 "shadowsocks plugin '{name}' is not supported by this core"
             ));
         }
@@ -54,7 +54,7 @@ pub(super) fn parse_ss(f: &mut Fields<'_>) -> R<SsOpts> {
             plugin_fields(&plugin_map),
             &format!("ss {server}:{port}"),
         )?)),
-        other => return quarantine(format!("unknown shadowsocks plugin '{other}'")),
+        other => return unavailable(format!("unknown shadowsocks plugin '{other}'")),
     };
     Ok(SsOpts {
         server,

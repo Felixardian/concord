@@ -42,7 +42,7 @@ impl StateDirs {
             return Ok(());
         };
         let written = opts.state_dir_or_default(&def.name);
-        // A directory outside the home quarantines the node when it is built.
+        // A directory outside the home is refused when the node is built.
         let Ok((dir, key)) = home.profile_subdir_identity(&written) else {
             return Ok(());
         };

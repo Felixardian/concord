@@ -194,7 +194,7 @@ impl CertPolicy {
     }
 }
 
-fn parse_pin(text: &str) -> Result<[u8; 32], TlsError> {
+pub(crate) fn parse_pin(text: &str) -> Result<[u8; 32], TlsError> {
     if BROWSER_NAMES.contains(&text) {
         return Err(TlsError::Config(
             "`fingerprint` is used for TLS certificate pinning. If you need to specify the \

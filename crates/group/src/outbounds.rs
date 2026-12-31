@@ -26,8 +26,8 @@ use tokio_util::sync::CancellationToken;
 use crate::check::{self, Check};
 use crate::error::{GroupError, ProviderError};
 use crate::first_write::FirstWrite;
-use crate::group::{Group, Pick, Touch};
-use crate::node::{Item, Leaf, Node};
+use crate::group::{Group, Touch};
+use crate::node::{Leaf, Node};
 use crate::provider::{self, ProviderNodes, ProxyProvider};
 use crate::shared::Shared;
 
@@ -141,7 +141,7 @@ pub(crate) fn take_refresh_visits() -> usize {
 
 struct PickEntry {
     /// The node itself: two members may share a name.
-    pick: Pick,
+    pick: Node,
     members_id: u64,
 }
 
@@ -155,7 +155,7 @@ pub struct Outbounds {
     pub(crate) shared: Arc<Shared>,
     env: ArcSwap<DialEnv>,
     me: Weak<Outbounds>,
-    table: HashMap<Arc<str>, Item>,
+    table: HashMap<Arc<str>, Node>,
     groups: Vec<Arc<Group>>,
     builtin_global: bool,
     node_order: Vec<Arc<str>>,
@@ -196,7 +196,7 @@ impl Outbounds {
         &self.node_order
     }
 
-    pub(crate) fn table(&self) -> &HashMap<Arc<str>, Item> {
+    pub(crate) fn table(&self) -> &HashMap<Arc<str>, Node> {
         &self.table
     }
 
@@ -248,26 +248,19 @@ impl Outbounds {
         })
     }
 
-    /// No provider's node takes a name the profile has, not even that of one it dropped.
-    pub(crate) fn lookup(&self, name: &str) -> Option<Item> {
-        if let Some(item) = self.table.get(name) {
-            return Some(item.clone());
+    /// No provider's node takes a name the profile has.
+    pub fn node(&self, name: &str) -> Option<Node> {
+        if let Some(node) = self.table.get(name) {
+            return Some(node.clone());
         }
         let (_, snapshot, index) = self.provider_node(name)?;
-        snapshot.items().get(index).cloned()
-    }
-
-    pub fn node(&self, name: &str) -> Option<Node> {
-        match self.lookup(name)? {
-            Item::Live(node) => Some(node),
-            Item::Ghost(_) => None,
-        }
+        snapshot.nodes().get(index).cloned()
     }
 
     pub fn group(&self, name: &str) -> Option<Arc<Group>> {
-        match self.lookup(name)? {
-            Item::Live(Node::Group(group)) => Some(group),
-            _ => None,
+        match self.node(name)? {
+            Node::Group(group) => Some(group),
+            Node::Leaf(_) => None,
         }
     }
 
@@ -309,12 +302,8 @@ impl Outbounds {
         touch: Touch,
         chains: Chains,
     ) -> Resolved {
-        match self.lookup(name) {
-            Some(Item::Live(node)) => self.walk_with(node, flow, host, touch, chains),
-            Some(Item::Ghost(ghost)) => Resolved::Rejected(Arc::from(format!(
-                "proxy {} is not supported by this core: {}",
-                ghost.name, ghost.reason
-            ))),
+        match self.node(name) {
+            Some(node) => self.walk_with(node, flow, host, touch, chains),
             None => Resolved::Unknown,
         }
     }
@@ -353,10 +342,7 @@ impl Outbounds {
                 Break(answer) => return Ok(answer),
                 Continue(group) => group,
             };
-            node = match group.pick(flow, host, touch) {
-                Pick::Node(next) => next,
-                Pick::Rejected { reason, .. } => return Err(reason),
-            };
+            node = group.pick(flow, host, touch);
         }
         Err(Arc::from("proxy groups are nested too deep"))
     }
@@ -414,8 +400,8 @@ impl Outbounds {
 
     fn chain_group(&self, name: &str) -> Option<&Arc<Group>> {
         match self.table.get(name)? {
-            Item::Live(Node::Group(group)) => Some(group),
-            _ => None,
+            Node::Group(group) => Some(group),
+            Node::Leaf(_) => None,
         }
     }
 
@@ -498,14 +484,14 @@ impl Outbounds {
     }
 
     fn each_leaf(&self, mut visit: impl FnMut(&dyn Outbound)) {
-        let mut visit = |item: &Item| {
-            if let Item::Live(Node::Leaf(leaf)) = item {
+        let mut visit = |node: &Node| {
+            if let Node::Leaf(leaf) = node {
                 visit(&**leaf.outbound());
             }
         };
         self.table.values().for_each(&mut visit);
         for provider in &self.providers {
-            provider.nodes().items().iter().for_each(&mut visit);
+            provider.nodes().nodes().iter().for_each(&mut visit);
         }
     }
 
@@ -677,7 +663,7 @@ impl Outbounds {
             Resolved::Pass | Resolved::PassRule => {
                 Err(io::Error::other(GroupError::CannotDial(name.to_owned())))
             }
-            Resolved::Rejected(_) => Err(CoreError::QuarantinedNode(name.to_string()).into()),
+            Resolved::Rejected(reason) => Err(io::Error::other(reason.to_string())),
             Resolved::Unknown => Err(CoreError::UnknownNode(name.to_string()).into()),
         }
     }

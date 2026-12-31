@@ -220,7 +220,7 @@ pub fn parse_upstream(server: &str) -> Result<Upstream> {
         }
         "ts" | "tailscale" => {
             return Err(ConfigError::new(format!(
-                "unsupported DNS scheme {scheme}://, it names a node this core sets aside"
+                "unsupported DNS scheme {scheme}://, it asks through a tailscale node, which this core does not have"
             )));
         }
         other => {
@@ -236,11 +236,14 @@ pub fn parse_upstream(server: &str) -> Result<Upstream> {
 fn overlay(server: &str) -> Option<&'static str> {
     let scheme = server.split_once("://").map_or("", |(scheme, _)| scheme);
     match scheme.to_ascii_lowercase().as_str() {
-        "ts" | "tailscale" => Some(
-            "DNS through a tailscale node is not supported by this core; the node still carries connections",
-        ),
+        "ts" | "tailscale" => Some("DNS through a tailscale node is not supported by this core"),
         _ => None,
     }
+}
+
+/// Refuses servers mihomo cannot read, for a node that asks them itself.
+pub(crate) fn check_upstreams(servers: &[String]) -> Result<()> {
+    parse_upstreams(servers, "dns", &mut Vec::new()).map(drop)
 }
 
 /// Gateway, first assignable address and exclusive end of a fake-IP pool.

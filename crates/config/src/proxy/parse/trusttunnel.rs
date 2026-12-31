@@ -38,7 +38,7 @@ mod tests {
 
     use super::TrustTunnelOpts;
     use crate::congestion::{BbrProfile, Congestion};
-    use crate::proxy::{ProxyKind, ProxyParse};
+    use crate::proxy::ProxyKind;
     use crate::{Capabilities, parse_proxy};
 
     fn parse(extra: Value) -> crate::Result<(bool, TrustTunnelOpts)> {
@@ -47,9 +47,7 @@ mod tests {
         });
         let fields = raw.as_object_mut().unwrap();
         fields.extend(extra.as_object().unwrap().clone());
-        let ProxyParse::Ok(def) = parse_proxy(fields, &Capabilities::full())? else {
-            panic!("trusttunnel was set aside");
-        };
+        let def = parse_proxy(fields, &Capabilities::full())?;
         let ProxyKind::TrustTunnel(opts) = &def.kind else {
             panic!("not trusttunnel: {:?}", def.kind);
         };

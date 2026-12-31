@@ -1,3 +1,14 @@
+use std::borrow::Cow;
+use std::sync::Arc;
+
+/// Why a node of the profile cannot be used.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Unavailable {
+    /// As mihomo names the type, or as the profile spells one mihomo does not have.
+    pub type_name: Cow<'static, str>,
+    pub reason: Arc<str>,
+}
+
 /// `wire_name` is mihomo's `AdapterType.String()`, which Dart compares literally.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum OutboundKind {
@@ -32,6 +43,8 @@ pub enum OutboundKind {
     Naive,
     TrustTunnel,
     EasyTier,
+    /// A node of the profile that cannot be used, whatever its type.
+    Unavailable,
 }
 
 impl OutboundKind {
@@ -68,6 +81,7 @@ impl OutboundKind {
             OutboundKind::Naive => "Naive",
             OutboundKind::TrustTunnel => "TrustTunnel",
             OutboundKind::EasyTier => "EasyTier",
+            OutboundKind::Unavailable => "Unavailable",
         }
     }
 
@@ -109,7 +123,8 @@ impl OutboundKind {
             | OutboundKind::AnyTls
             | OutboundKind::ShadowQuic
             | OutboundKind::Naive
-            | OutboundKind::TrustTunnel => false,
+            | OutboundKind::TrustTunnel
+            | OutboundKind::Unavailable => false,
         }
     }
 }

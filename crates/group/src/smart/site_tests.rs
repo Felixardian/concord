@@ -471,6 +471,27 @@ fn a_site_whose_every_node_is_demoted_keeps_a_node_instead_of_returning_none() {
 }
 
 #[test]
+fn an_unavailable_member_serves_only_when_there_is_no_other() {
+    let state = state();
+    let t0 = base();
+    let names = names(&["a", "b"]);
+    let cands = cands(&names, &[10, 20]).without(B);
+    assert_eq!(pick(&state, t0, Some("x"), &cands), A);
+    target_refused(&state, t0, "a", "x");
+    assert_eq!(
+        pick(&state, t0, Some("x"), &cands),
+        A,
+        "demoted for the site"
+    );
+    let order = state.retry_order(t0, Some(key("x")), &cands.view(), &[]);
+    assert_eq!(order, [A, B]);
+    eject(&state, t0, "a");
+    assert_eq!(pick(&state, t0, Some("x"), &cands), A, "ejected as well");
+    let cands = cands.without(A);
+    assert!(pick(&state, t0, Some("x"), &cands) <= B);
+}
+
+#[test]
 fn a_site_on_an_ejected_node_moves_and_comes_back_to_the_default_afterwards() {
     let state = state();
     let t0 = base();

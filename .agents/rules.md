@@ -61,9 +61,10 @@
 
 ## Invalid Configuration
 
-When a configured value cannot be honored, refuse it visibly, naming the entry and the name that failed, or use the
-default only when the user chose it. Never silently substitute, drop, or keep running something other than what the
-UI shows.
+`docs/compatibility.md` (How Unsupported Input Is Handled) says when a mistake rejects the profile, when a node is
+unavailable, and when a value is ignored with a warning. In all three, name the entry and what is wrong with it,
+without printing a password or private key, and use a default only when the user chose it or that section says so.
+Never silently substitute, drop, or keep running something other than what the UI shows.
 
 A key added to the parser, or a default that changes, goes into `docs/config.yaml` in the same change.
 

@@ -2,14 +2,13 @@
 # A number may go up only with `raised from <old>: <reason>`; see `.agents/rules.md`.
 file-lines crates/netstack/src/wire.rs 807
 file-lines tools/bench/src/load.rs 811 raised from 808: the `tcp-duplex` workload is listed, named and dispatched here, with its own module for the rest; back down when the UDP workloads leave load.rs
-fn-lines crates/config/src/profile.rs::load_raw 152
-fn-lines crates/config/src/profile.rs::resolve_groups 130 raised from 129: a quarantined `standalone` proxy is no member a group has lost, which only the call that expands the group can tell it; back down when expanding a group is a function of its own
+fn-lines crates/config/src/profile.rs::load_raw 138
 fn-lines crates/dns/src/build.rs::Resolver::assemble 126
 fn-lines crates/rules/src/eval.rs::Ev::eval 129
 fn-lines tools/bench/src/cases.rs::build 229 raised from 228: each case names its one server instead of filling the fields the other servers leave empty; back down when the cases Concord's own server takes are built in a function of their own
 fn-lines tools/bench/src/main.rs::run 270
 string-errors bins/desktop 3
-string-errors crates/group 3
+string-errors crates/group 1
 string-errors crates/mitm 8
 string-errors crates/proxy 15
 string-errors crates/rules 3

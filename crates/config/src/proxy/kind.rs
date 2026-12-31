@@ -1,4 +1,4 @@
-use concord_common::OutboundKind;
+use concord_common::{OutboundKind, Unavailable};
 
 use super::types::*;
 use super::{EasyTierOpts, OpenVpnOpts};
@@ -32,6 +32,7 @@ pub enum ProxyKind {
     Naive(Box<NaiveOpts>),
     TrustTunnel(Box<TrustTunnelOpts>),
     EasyTier(Box<EasyTierOpts>),
+    Unavailable(Unavailable),
 }
 
 impl ProxyKind {
@@ -64,37 +65,7 @@ impl ProxyKind {
             ProxyKind::Naive(_) => OutboundKind::Naive,
             ProxyKind::TrustTunnel(_) => OutboundKind::TrustTunnel,
             ProxyKind::EasyTier(_) => OutboundKind::EasyTier,
-        }
-    }
-
-    pub fn type_name(&self) -> &'static str {
-        match self {
-            ProxyKind::Direct(_) => "direct",
-            ProxyKind::Reject(_) => "reject",
-            ProxyKind::Dns(_) => "dns",
-            ProxyKind::Rematch(_) => "rematch",
-            ProxyKind::Ss(_) => "ss",
-            ProxyKind::Vmess(_) => "vmess",
-            ProxyKind::Vless(_) => "vless",
-            ProxyKind::Trojan(_) => "trojan",
-            ProxyKind::Hysteria2(_) => "hysteria2",
-            ProxyKind::Tuic(_) => "tuic",
-            ProxyKind::AnyTls(_) => "anytls",
-            ProxyKind::Socks5(_) => "socks5",
-            ProxyKind::GostRelay(_) => "gost-relay",
-            ProxyKind::Http(_) => "http",
-            ProxyKind::WireGuard(_) => "wireguard",
-            ProxyKind::Masque(_) | ProxyKind::ConnectIp(_) => "masque",
-            ProxyKind::OpenVpn(_) => "openvpn",
-            ProxyKind::Hysteria(_) => "hysteria",
-            ProxyKind::Ssr(_) => "ssr",
-            ProxyKind::Snell(_) => "snell",
-            ProxyKind::Mieru(_) => "mieru",
-            ProxyKind::Ssh(_) => "ssh",
-            ProxyKind::ShadowQuic(_) => "shadowquic",
-            ProxyKind::Naive(_) => "naive",
-            ProxyKind::TrustTunnel(_) => "trusttunnel",
-            ProxyKind::EasyTier(_) => "easytier",
+            ProxyKind::Unavailable(_) => OutboundKind::Unavailable,
         }
     }
 
@@ -105,7 +76,8 @@ impl ProxyKind {
             | ProxyKind::Dns(_)
             | ProxyKind::Rematch(_)
             | ProxyKind::WireGuard(_)
-            | ProxyKind::EasyTier(_) => None,
+            | ProxyKind::EasyTier(_)
+            | ProxyKind::Unavailable(_) => None,
             ProxyKind::Masque(o) => Some((&o.server, o.port)),
             ProxyKind::ConnectIp(o) => Some((&o.server, o.port)),
             ProxyKind::OpenVpn(o) => Some((&o.server, o.port)),
@@ -130,4 +102,41 @@ impl ProxyKind {
             ProxyKind::TrustTunnel(o) => Some((&o.server, o.port)),
         }
     }
+}
+
+/// How mihomo names the type a profile spells `type_name`.
+pub fn wire_type(type_name: &str) -> Option<&'static str> {
+    let kind = match type_name {
+        "direct" => OutboundKind::Direct,
+        "reject" => OutboundKind::Reject,
+        "dns" => OutboundKind::Dns,
+        "rematch" => OutboundKind::Rematch,
+        "ss" => OutboundKind::Shadowsocks,
+        "ssr" => OutboundKind::ShadowsocksR,
+        "vmess" => OutboundKind::Vmess,
+        "vless" => OutboundKind::Vless,
+        "trojan" => OutboundKind::Trojan,
+        "hysteria" => OutboundKind::Hysteria,
+        "hysteria2" => OutboundKind::Hysteria2,
+        "tuic" => OutboundKind::Tuic,
+        "anytls" => OutboundKind::AnyTls,
+        "socks5" => OutboundKind::Socks5,
+        "gost-relay" => OutboundKind::GostRelay,
+        "http" => OutboundKind::Http,
+        "wireguard" => OutboundKind::WireGuard,
+        "masque" => OutboundKind::Masque,
+        "openvpn" => OutboundKind::OpenVpn,
+        "snell" => OutboundKind::Snell,
+        "mieru" => OutboundKind::Mieru,
+        "ssh" => OutboundKind::Ssh,
+        "shadowquic" => OutboundKind::ShadowQuic,
+        "naive" => OutboundKind::Naive,
+        "trusttunnel" => OutboundKind::TrustTunnel,
+        "easytier" => OutboundKind::EasyTier,
+        "tailscale" => OutboundKind::Tailscale,
+        "zerotier" => return Some("ZeroTier"),
+        "sudoku" => return Some("Sudoku"),
+        _ => return None,
+    };
+    Some(kind.wire_name())
 }

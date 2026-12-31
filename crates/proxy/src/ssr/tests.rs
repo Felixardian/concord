@@ -15,7 +15,7 @@ use concord_common::{
     Address, BoxStream, DialCx, DialEnv, Initiator, Outbound, PacketBuf, recv_packet, send_packet,
 };
 use concord_config::proxy::ProxyKind;
-use concord_config::{Capabilities, ProxyParse, parse_proxy};
+use concord_config::{Capabilities, parse_proxy};
 use concord_tls::TrustStore;
 use serde_json::{Value, json};
 use tokio::io::{AsyncReadExt, AsyncWriteExt, DuplexStream, duplex};
@@ -62,11 +62,7 @@ fn proxy(port: u16, combo: &Combo, params: (&str, &str)) -> Value {
 }
 
 fn client(proxy: &Value) -> Result<Arc<dyn Outbound>, BuildError> {
-    let ProxyParse::Ok(def) =
-        parse_proxy(proxy.as_object().unwrap(), &Capabilities::full()).unwrap()
-    else {
-        unreachable!()
-    };
+    let def = parse_proxy(proxy.as_object().unwrap(), &Capabilities::full()).unwrap();
     let ProxyKind::Ssr(opts) = &def.kind else {
         unreachable!()
     };
@@ -497,7 +493,7 @@ fn unsupported_and_invalid_options_are_reported() {
         err.to_string()
             .contains("not none or a supported stream cipher")
     );
-    assert!(!err.is_unsupported());
+    assert!(matches!(err, BuildError::Invalid(_)));
 
     let mut obfs = base.clone();
     obfs.obfs = "nope";

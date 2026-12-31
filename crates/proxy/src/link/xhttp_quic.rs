@@ -21,18 +21,20 @@ pub(super) fn dial(
     reuse: Option<&XhttpReuse>,
 ) -> Result<QuicDialFn, BuildError> {
     if !tls.enabled {
-        return Err(BuildError::invalid("xhttp HTTP/3 requires TLS"));
+        return Err(BuildError::unavailable("xhttp HTTP/3 requires TLS"));
     }
     if tls.shadow_tls.is_some() {
-        return Err(BuildError::invalid(
+        return Err(BuildError::unavailable(
             "xhttp HTTP/3 does not support ShadowTLS",
         ));
     }
     if tls.jls.is_some() {
-        return Err(BuildError::invalid("xhttp HTTP/3 does not support JLS"));
+        return Err(BuildError::unavailable("xhttp HTTP/3 does not support JLS"));
     }
     if tls.is_reality() {
-        return Err(BuildError::invalid("xhttp HTTP/3 does not support REALITY"));
+        return Err(BuildError::unavailable(
+            "xhttp HTTP/3 does not support REALITY",
+        ));
     }
     let sni = tls.server_name_or(server).to_string();
     let options = tls_options(
@@ -98,7 +100,7 @@ fn keep_alive(reuse: Option<&XhttpReuse>) -> Option<Duration> {
 mod tests {
     use super::*;
     use concord_common::{BoxStream, CoreError, DialCx, Initiator, NodeDialer, PacketSession};
-    use concord_config::{Capabilities, ProxyParse, parse_proxy};
+    use concord_config::{Capabilities, parse_proxy};
     use serde_json::{Value, json};
 
     fn outbound(extra: Value) -> Result<Arc<dyn concord_common::Outbound>, BuildError> {
@@ -109,12 +111,8 @@ mod tests {
             .as_object_mut()
             .unwrap()
             .extend(extra.as_object().unwrap().clone());
-        let ProxyParse::Ok(def) =
-            parse_proxy(value.as_object().unwrap(), &Capabilities::full()).unwrap()
-        else {
-            panic!("quarantined");
-        };
-        crate::build_outbound(
+        let def = parse_proxy(value.as_object().unwrap(), &Capabilities::full()).unwrap();
+        crate::build::build_usable(
             &def,
             &BuildCtx::new(
                 concord_tls::TrustStore::new(b"", vec![]),

@@ -16,6 +16,7 @@ use crate::ctx::{BuildCtx, BuildError};
 use crate::dgram::{Encoder, Opener, Prefix, ReadHeader, UdpRelay, Unframe, Watch};
 use crate::link::simple_link;
 use crate::node::Link;
+use crate::tlsmap::check_identity;
 
 const VERSION: u8 = 5;
 const CMD_CONNECT: u8 = 1;
@@ -229,6 +230,9 @@ pub(crate) fn build(
     let mut tls = opts.tls.clone();
     if tls.server_name.is_empty() {
         tls.server_name.clone_from(&opts.server);
+    }
+    if tls.enabled {
+        check_identity(&tls, ctx)?;
     }
     let link = simple_link(def, &opts.server, opts.port, &tls, ctx)?;
     let auth = (!opts.username.is_empty()).then(|| (opts.username.clone(), opts.password.clone()));

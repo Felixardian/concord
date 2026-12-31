@@ -282,9 +282,10 @@ mod tests {
             name.clone(),
             ProxyView::Node(NodeView {
                 name,
-                kind,
+                kind: kind.into(),
                 provider: provider.map(Arc::from),
                 dialer_proxy: None,
+                unavailable: None,
             }),
         )
     }

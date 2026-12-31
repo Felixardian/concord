@@ -88,7 +88,7 @@ impl BuildCtx {
 
     pub(crate) fn read_file(&self, field: &str, path: &str) -> Result<Vec<u8>, BuildError> {
         read_profile_file(self.home.as_deref(), path)
-            .map_err(|err| BuildError::invalid(format!("{field} {path}: {err}")))
+            .map_err(|err| BuildError::invalid(format!("{field} cannot be read: {err}")))
     }
 }
 
@@ -120,24 +120,27 @@ pub(crate) fn read_pem_or_file(
 
 #[derive(Debug, thiserror::Error)]
 pub enum BuildError {
+    /// Only this node cannot be used: it needs what this core lacks, or is written wrong in a way
+    /// mihomo meets only when it connects.
     #[error("{0}")]
-    Unsupported(String),
+    Unavailable(String),
+    /// Written wrong in a way mihomo refuses the whole profile for.
     #[error("{0}")]
     Invalid(String),
-    #[error(transparent)]
-    Tls(#[from] TlsError),
+}
+
+impl From<TlsError> for BuildError {
+    fn from(err: TlsError) -> Self {
+        BuildError::Unavailable(err.to_string())
+    }
 }
 
 impl BuildError {
-    pub fn unsupported(message: impl Into<String>) -> Self {
-        BuildError::Unsupported(message.into())
+    pub fn unavailable(message: impl Into<String>) -> Self {
+        BuildError::Unavailable(message.into())
     }
 
     pub fn invalid(message: impl Into<String>) -> Self {
         BuildError::Invalid(message.into())
-    }
-
-    pub fn is_unsupported(&self) -> bool {
-        matches!(self, BuildError::Unsupported(_))
     }
 }

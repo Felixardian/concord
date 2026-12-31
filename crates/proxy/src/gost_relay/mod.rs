@@ -87,7 +87,7 @@ pub(crate) fn build(
     ctx: &BuildCtx,
 ) -> Result<Arc<dyn Outbound>, BuildError> {
     if opts.username.len() > 255 || opts.password.len() > 255 {
-        return Err(BuildError::invalid(
+        return Err(BuildError::unavailable(
             "gost relay username or password too long",
         ));
     }

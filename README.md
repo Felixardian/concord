@@ -10,8 +10,8 @@ not ship, notably HTTPS interception (MITM) with Surge, Loon, Quantumult X and S
 ## Highlights
 
 - **Your existing Clash profiles, with stricter handling.** Clash rules, proxy groups (including `smart`), providers
-  and DNS. A node Concord cannot build or does not support is set aside with a structured warning (`concord -t`)
-  instead of failing the whole profile.
+  and DNS. A mistake mihomo would not load fails the load with an error that says where; a node Concord
+  cannot run stays in its groups, marked unavailable, instead of failing the whole profile. `concord -t` shows both.
 - **HTTPS interception (MITM) and module compatibility** *(not in mihomo)*. Optional MITM for listed hosts, with
   header, URL and body rewrites (`jq` filters, Map Local and request-body mocks), QuickJS scripts (`http-request`,
   `http-response`, `rule` and `dns`), `URL-REGEX`, `USER-AGENT` and `SCRIPT` rules, REJECT variants, and native reading

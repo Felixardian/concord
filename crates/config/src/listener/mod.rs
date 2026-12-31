@@ -612,17 +612,14 @@ pub enum SkippedListener {
 
 /// A `proxy` or `rule` naming nothing in the profile is refused, where mihomo falls back to
 /// the main rules or fails each connection (`tunnel/tunnel.go:318-325,716-723`); a tunnel's
-/// `proxy` is refused there too (`config/config.go:739-747`). A quarantined proxy still
-/// exists: its flows are refused when they arrive.
+/// `proxy` is refused there too (`config/config.go:739-747`).
 pub fn check_refs<V>(
     defs: &InboundDefs,
     known: &HashSet<String>,
-    quarantined: &HashSet<String>,
     sub_rules: &IndexMap<String, V>,
 ) -> Result<()> {
-    let exists = |name: &str| known.contains(name) || quarantined.contains(name);
     for def in &defs.listeners {
-        if let Some(proxy) = def.proxy.as_deref().filter(|name| !exists(name)) {
+        if let Some(proxy) = def.proxy.as_deref().filter(|name| !known.contains(*name)) {
             return Err(ConfigError::new(format!(
                 "listener {}: proxy {proxy} not found",
                 def.name
@@ -640,7 +637,11 @@ pub fn check_refs<V>(
         }
     }
     for tunnel in &defs.tunnels {
-        if let Some(proxy) = tunnel.proxy.as_deref().filter(|name| !exists(name)) {
+        if let Some(proxy) = tunnel
+            .proxy
+            .as_deref()
+            .filter(|name| !known.contains(*name))
+        {
             return Err(ConfigError::new(format!("tunnel proxy {proxy} not found")));
         }
     }

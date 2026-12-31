@@ -235,7 +235,7 @@ pub(super) fn build_tls(
                 concord_tls::has_certificate_pem,
             )
             .map_err(|source| ServerError::File {
-                diagnostic_name: opts.certificate.clone(),
+                diagnostic_name: "realm-opts certificate".into(),
                 source,
             })?,
         );
@@ -246,7 +246,7 @@ pub(super) fn build_tls(
                 concord_tls::has_private_key_pem,
             )
             .map_err(|source| ServerError::File {
-                diagnostic_name: opts.private_key.clone(),
+                diagnostic_name: "realm-opts private-key".into(),
                 source,
             })?,
         );
@@ -263,6 +263,24 @@ mod tests {
     use std::os::unix::fs::{MetadataExt, symlink};
 
     use super::*;
+
+    #[test]
+    fn an_error_names_the_field_and_not_the_key_written_in_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = Arc::new(HomeDir::new(dir.path()));
+        let made = rcgen::generate_simple_self_signed(vec!["realm.test".into()]).unwrap();
+        let secret = "hunter2-do-not-print";
+        let block = format!("-----BEGIN PRIVATE KEY-----\n{secret}\n-----END PRIVATE KEY-----");
+        for key in [secret, &block] {
+            let opts = concord_config::proxy::Hysteria2Realm {
+                certificate: made.cert.pem(),
+                private_key: key.into(),
+                ..Default::default()
+            };
+            let err = build_tls(&opts, &home, None).err().unwrap().to_string();
+            assert!(!err.contains(secret), "{err}");
+        }
+    }
 
     #[test]
     fn elevated_realm_resolve_pem_refuses_hard_links_and_symlink_parents() {

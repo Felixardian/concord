@@ -27,6 +27,7 @@ use crate::ctx::{BuildCtx, BuildError};
 use crate::lazy::{HeadFirst, Kick};
 use crate::node::Egress;
 use crate::quic::{LinkTransport, QuicLink, bbr_profile, node_crypto};
+use crate::tlsmap::check_identity;
 use crate::util::parse_bps;
 
 /// quic-go's MaxDatagramSize, the `max_datagram_frame_size` a Hysteria2 server sees from
@@ -346,6 +347,7 @@ fn build_hy2(
     opts: &Hysteria2Opts,
     ctx: &BuildCtx,
 ) -> Result<Arc<Hysteria2>, BuildError> {
+    check_identity(&opts.tls, ctx)?;
     let ports: Vec<u16> = parse_unsigned_ranges(&opts.ports)
         .map_err(|err| BuildError::invalid(format!("invalid ports: {err}")))?
         .into_iter()
@@ -362,7 +364,7 @@ fn build_hy2(
             ));
         }
         Some(_) if !def.common.dialer_proxy.is_empty() => {
-            return Err(BuildError::unsupported(
+            return Err(BuildError::unavailable(
                 "hysteria2 realm-opts cannot be combined with dialer-proxy",
             ));
         }
@@ -374,6 +376,7 @@ fn build_hy2(
         let (min, max) = hop_interval(&opts.hop_interval)?;
         Some(Hop { ports, min, max })
     };
+    let obfs = obfs_spec(opts)?;
     let (server_name, tls) = node_crypto(&opts.tls, &opts.server, "h3", ctx)?;
     let port = if opts.port == 0 {
         hop.as_ref()
@@ -407,7 +410,7 @@ fn build_hy2(
             },
             initial: initial_controller(opts),
         },
-        obfs: obfs_spec(opts)?,
+        obfs,
         hop,
         tasks: ctx.tasks.clone(),
     };
@@ -451,7 +454,7 @@ mod tests {
     }
 
     fn build_node(extra: serde_json::Value) -> Result<Arc<dyn Outbound>, BuildError> {
-        use concord_config::{Capabilities, ProxyParse, parse_proxy};
+        use concord_config::{Capabilities, parse_proxy};
         let mut node = serde_json::json!({
             "name": "n", "type": "hysteria2", "server": "203.0.113.1", "port": 443, "password": "pw",
             "realm-opts": {
@@ -462,11 +465,10 @@ mod tests {
         node.as_object_mut()
             .unwrap()
             .extend(extra.as_object().unwrap().clone());
-        let Ok(ProxyParse::Ok(def)) = parse_proxy(node.as_object().unwrap(), &Capabilities::full())
-        else {
+        let Ok(def) = parse_proxy(node.as_object().unwrap(), &Capabilities::full()) else {
             panic!("the node should parse");
         };
-        crate::build_outbound(
+        crate::build::build_usable(
             &def,
             &BuildCtx::new(
                 concord_tls::TrustStore::new(b"", Vec::new()),
@@ -501,7 +503,7 @@ mod tests {
         let chained = build_node(serde_json::json!({"dialer-proxy": "other"}))
             .err()
             .unwrap();
-        assert!(chained.is_unsupported());
+        assert!(matches!(chained, crate::BuildError::Unavailable(_)));
         let off = build_node(serde_json::json!({
             "ports": "1000-2000",
             "realm-opts": {"enable": false, "server-url": "https://realm.test"},
@@ -515,15 +517,14 @@ mod tests {
     )]
     #[tokio::test(start_paused = true)]
     async fn a_caller_that_gives_up_leaves_the_handshake_running() {
-        use concord_config::{Capabilities, ProxyParse, parse_proxy};
+        use concord_config::{Capabilities, parse_proxy};
         let silent = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let node = serde_json::json!({
             "name": "n", "type": "hysteria2", "server": "127.0.0.1",
             "port": silent.local_addr().unwrap().port(), "password": "pw",
             "handshake-timeout": 1,
         });
-        let Ok(ProxyParse::Ok(def)) = parse_proxy(node.as_object().unwrap(), &Capabilities::full())
-        else {
+        let Ok(def) = parse_proxy(node.as_object().unwrap(), &Capabilities::full()) else {
             panic!("does not parse");
         };
         let concord_config::proxy::ProxyKind::Hysteria2(opts) = &def.kind else {
@@ -671,7 +672,7 @@ mod tests {
     async fn a_connection_made_across_a_reset_is_not_kept() {
         use std::sync::atomic::Ordering;
 
-        use concord_config::{Capabilities, ProxyParse, parse_proxy};
+        use concord_config::{Capabilities, parse_proxy};
         for extra in [
             serde_json::json!({}),
             serde_json::json!({"handshake-timeout": 5}),
@@ -684,9 +685,7 @@ mod tests {
             node.as_object_mut()
                 .unwrap()
                 .extend(extra.as_object().unwrap().clone());
-            let Ok(ProxyParse::Ok(def)) =
-                parse_proxy(node.as_object().unwrap(), &Capabilities::full())
-            else {
+            let Ok(def) = parse_proxy(node.as_object().unwrap(), &Capabilities::full()) else {
                 panic!("does not parse");
             };
             let concord_config::proxy::ProxyKind::Hysteria2(opts) = &def.kind else {
@@ -724,13 +723,12 @@ mod tests {
     }
 
     fn tracked_hy2(port: u16, tracked: &crate::testing::Tracked) -> Arc<Hysteria2> {
-        use concord_config::{Capabilities, ProxyParse, parse_proxy};
+        use concord_config::{Capabilities, parse_proxy};
         let node = serde_json::json!({
             "name": "n", "type": "hysteria2", "server": "localhost", "port": port,
             "password": "pw", "sni": "localhost", "skip-cert-verify": true,
         });
-        let Ok(ProxyParse::Ok(def)) = parse_proxy(node.as_object().unwrap(), &Capabilities::full())
-        else {
+        let Ok(def) = parse_proxy(node.as_object().unwrap(), &Capabilities::full()) else {
             panic!("does not parse");
         };
         let concord_config::proxy::ProxyKind::Hysteria2(opts) = &def.kind else {
@@ -779,13 +777,12 @@ mod tests {
 
     #[tokio::test]
     async fn running_out_of_descriptors_reaches_the_callers_of_a_shared_handshake() {
-        use concord_config::{Capabilities, ProxyParse, parse_proxy};
+        use concord_config::{Capabilities, parse_proxy};
         let node = serde_json::json!({
             "name": "n", "type": "hysteria2", "server": "127.0.0.1", "port": 9,
             "password": "pw", "handshake-timeout": 5,
         });
-        let Ok(ProxyParse::Ok(def)) = parse_proxy(node.as_object().unwrap(), &Capabilities::full())
-        else {
+        let Ok(def) = parse_proxy(node.as_object().unwrap(), &Capabilities::full()) else {
             panic!("does not parse");
         };
         let concord_config::proxy::ProxyKind::Hysteria2(opts) = &def.kind else {
@@ -808,7 +805,7 @@ mod tests {
     }
 
     fn loopback_hy2(port: u16, extra: serde_json::Value) -> Arc<Hysteria2> {
-        use concord_config::{Capabilities, ProxyParse, parse_proxy};
+        use concord_config::{Capabilities, parse_proxy};
         let mut node = serde_json::json!({
             "name": "n", "type": "hysteria2", "server": "127.0.0.1", "port": port,
             "password": "pw", "sni": "localhost", "skip-cert-verify": true,
@@ -816,8 +813,7 @@ mod tests {
         node.as_object_mut()
             .unwrap()
             .extend(extra.as_object().unwrap().clone());
-        let Ok(ProxyParse::Ok(def)) = parse_proxy(node.as_object().unwrap(), &Capabilities::full())
-        else {
+        let Ok(def) = parse_proxy(node.as_object().unwrap(), &Capabilities::full()) else {
             panic!("does not parse");
         };
         let concord_config::proxy::ProxyKind::Hysteria2(opts) = &def.kind else {

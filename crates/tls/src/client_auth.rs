@@ -1,3 +1,4 @@
+use rustls::sign::CertifiedKey;
 use rustls_pki_types::pem::PemObject;
 use rustls_pki_types::{CertificateDer, PrivateKeyDer};
 
@@ -40,6 +41,19 @@ pub fn has_certificate_pem(pem: &[u8]) -> bool {
 /// Returns `true` when `pem` parses as a valid PEM-encoded private key.
 pub fn has_private_key_pem(pem: &[u8]) -> bool {
     PrivateKeyDer::from_pem_slice(pem).is_ok()
+}
+
+/// Whether the certificate pin reads, and the client certificate and key do and belong together.
+pub fn check_identity(options: &TlsOptions) -> Result<(), TlsError> {
+    if let Some(pin) = options.fingerprint.as_deref() {
+        crate::policy::parse_pin(pin)?;
+    }
+    let Some(auth) = load_client_auth(options)? else {
+        return Ok(());
+    };
+    CertifiedKey::from_der(auth.chain, auth.key, &crate::provider())
+        .map(drop)
+        .map_err(|err| TlsError::Config(format!("client certificate: {err}")))
 }
 
 pub(crate) fn load_client_auth(options: &TlsOptions) -> Result<Option<ClientAuth>, TlsError> {

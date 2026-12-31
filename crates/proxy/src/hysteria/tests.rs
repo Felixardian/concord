@@ -13,7 +13,7 @@ use std::time::Duration;
 use bytes::Bytes;
 use concord_common::{Address, DialCx, Initiator, Outbound, PacketBuf, PacketSession, send_packet};
 use concord_config::proxy::ProxyKind;
-use concord_config::{Capabilities, ProxyParse, parse_proxy};
+use concord_config::{Capabilities, parse_proxy};
 use concord_quic::{ObfsSpec, wrap_socket};
 use concord_test_support::{tcp_echo, udp_echo};
 use concord_tls::TrustStore;
@@ -24,7 +24,7 @@ use tokio::net::UdpSocket;
 use tokio::sync::Notify;
 
 use super::wire::{UdpHeader, parse_udp, put_udp_header, udp_header_len};
-use crate::ctx::BuildCtx;
+use crate::ctx::{BuildCtx, BuildError};
 use crate::testing::{
     HeldLookup, echo_once, lets_go_when_idle, quic_server, recv_in_place, test_env,
 };
@@ -241,11 +241,7 @@ fn client(port: u16, extra: Value) -> Result<Arc<dyn Outbound>, crate::ctx::Buil
     if let (Some(base), Some(more)) = (proxy.as_object_mut(), extra.as_object()) {
         base.extend(more.clone());
     }
-    let ProxyParse::Ok(def) =
-        parse_proxy(proxy.as_object().unwrap(), &Capabilities::full()).unwrap()
-    else {
-        panic!("the proxy was quarantined");
-    };
+    let def = parse_proxy(proxy.as_object().unwrap(), &Capabilities::full()).unwrap();
     let ProxyKind::Hysteria(opts) = &def.kind else {
         unreachable!()
     };
@@ -559,20 +555,16 @@ fn options_follow_the_go_adapter() {
     assert!(ok(json!({"ports": "1000-1010", "hop-interval": 3})).is_ok());
     assert!(ok(json!({"ports": "70000"})).is_err());
     let faketcp = ok(json!({"protocol": "faketcp"})).err().unwrap();
-    assert!(faketcp.is_unsupported());
+    assert!(matches!(faketcp, BuildError::Unavailable(_)));
     let faketcp = ok(json!({"obfs-protocol": "faketcp"})).err().unwrap();
-    assert!(faketcp.is_unsupported());
+    assert!(matches!(faketcp, BuildError::Unavailable(_)));
 }
 
 #[test]
 fn the_speed_options_override_the_rate_strings() {
     let proxy = json!({"name": "h", "type": "hysteria", "server": "x", "port": 1,
         "up": "10", "down": "20", "up-speed": 30});
-    let ProxyParse::Ok(def) =
-        parse_proxy(proxy.as_object().unwrap(), &Capabilities::full()).unwrap()
-    else {
-        unreachable!()
-    };
+    let def = parse_proxy(proxy.as_object().unwrap(), &Capabilities::full()).unwrap();
     let ProxyKind::Hysteria(opts) = &def.kind else {
         unreachable!()
     };
