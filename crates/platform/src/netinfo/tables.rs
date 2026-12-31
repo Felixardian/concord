@@ -201,7 +201,6 @@ mod tests {
                 addr: "192.168.1.5".parse().unwrap(),
                 prefix: 24,
             }],
-            #[cfg(unix)]
             lan: Vec::new(),
             interfaces: vec![info("eth0", 2, "192.168.1.5"), info("wlan0", 3, "10.0.0.7")],
             local: vec!["192.168.1.5".parse().unwrap(), "10.0.0.7".parse().unwrap()],

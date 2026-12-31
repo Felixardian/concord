@@ -240,7 +240,6 @@ fn normalize(path: &Path) -> Option<PathBuf> {
     Some(out)
 }
 
-/// Whether the process runs as root or, on Windows, elevated.
 pub fn is_privileged() -> bool {
     #[cfg(unix)]
     {
@@ -399,11 +398,16 @@ impl HomeDir {
         };
 
         let mut walked = self.root.clone();
-        for component in relative.components() {
+        let mut components = relative.components().peekable();
+        while let Some(component) = components.next() {
             walked.push(component);
             match std::fs::symlink_metadata(&walked) {
                 Ok(meta) if meta.file_type().is_symlink() => {
                     return Err(invalid("path crosses a symlink"));
+                }
+                // Windows reports a path below a file as missing.
+                Ok(meta) if !meta.is_dir() && components.peek().is_some() => {
+                    return Err(io::ErrorKind::NotADirectory.into());
                 }
                 Ok(_) => {}
                 Err(err) if err.kind() == io::ErrorKind::NotFound => break,
@@ -868,6 +872,16 @@ mod tests {
         for bad in ["../outside", "a/../../outside", "/etc/passwd", ".."] {
             let err = home.confine(bad).unwrap_err();
             assert_eq!(err.kind(), io::ErrorKind::PermissionDenied, "{bad}");
+        }
+    }
+
+    #[test]
+    fn a_path_below_a_file_is_refused() {
+        let (dir, home) = home();
+        std::fs::write(dir.path().join("file"), "x").unwrap();
+        for below in ["file/dist", "file/dist/assets"] {
+            let err = home.confine(below).unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::NotADirectory, "{below}");
         }
     }
 

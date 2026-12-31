@@ -297,6 +297,9 @@
 - A cron step in a day field, such as `*/2`, together with a weekday runs only when both match.
 - A regular expression with deeply nested brackets, a very large `ttl` from a DNS script and an XHTTP reuse time out
   of range no longer crash Concord.
+- After every connection is closed, a SOCKS5 client whose connection was still being set up is no longer told that it
+  succeeded.
+- On Windows, an `external-ui` path that runs through a file is refused, as on other systems.
 
 ## 0.1.1
 

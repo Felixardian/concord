@@ -104,8 +104,8 @@ impl Outbound for EndsItsFlow {
     }
 }
 
-/// The client's stream, noting each read and flush the tunnel makes on it while the client may be
-/// answered.
+/// The client's stream, noting each read, flush and shutdown the tunnel makes on it while the
+/// client may be answered.
 struct Watched {
     inner: DuplexStream,
     seen: Arc<Mutex<Vec<&'static str>>>,
@@ -153,7 +153,7 @@ impl AsyncWrite for Watched {
 
     fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         let this = self.get_mut();
-        lock(&this.seen).push("shutdown");
+        this.note("shutdown")?;
         Pin::new(&mut this.inner).poll_shutdown(cx)
     }
 }

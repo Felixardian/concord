@@ -273,7 +273,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_client_whose_connection_is_closed_is_told_nothing() {
-        for ask in ["read", "write", "flush", "shutdown"] {
+        for ask in ["flush", "write", "shutdown", "read"] {
             let (client, mut answering, refusal) = open().await;
             refusal.answer_through(Box::new(|_| {}));
             let refused = match ask {
