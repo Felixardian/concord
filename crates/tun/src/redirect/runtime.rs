@@ -47,7 +47,7 @@ pub(crate) async fn take_over() {
 /// remove it.
 pub(crate) async fn remove_stale() {
     // Every init comes here, and what an init can remove takes root.
-    if concord_platform::runs_as_root() {
+    if concord_platform::is_privileged() {
         sweep().await;
     }
 }
@@ -56,7 +56,7 @@ async fn sweep() {
     if let Err(err) = Netfilter::open().and_then(|netfilter| docker::remove(&netfilter, None)) {
         tracing::debug!("no Docker compatibility rule was removed: {err}");
     }
-    if !concord_platform::runs_as_root() {
+    if !concord_platform::is_privileged() {
         return;
     }
     for err in [iptables::sweep().await, fw4::sweep().await]

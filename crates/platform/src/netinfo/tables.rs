@@ -16,7 +16,6 @@ const MAX_AGE: Duration = Duration::from_secs(20);
 /// them live dumps the kernel's interface, address and route tables on every connection.
 pub struct Tables {
     subnets: Vec<Subnet>,
-    #[cfg(unix)]
     lan: Vec<(IpAddr, u8)>,
     interfaces: Vec<InterfaceInfo>,
     local: Vec<IpAddr>,
@@ -79,6 +78,10 @@ impl Tables {
         adapters.retain(|adapter| !adapter.loopback);
         Self {
             subnets: super::win::subnets(&adapters),
+            lan: super::win::subnets(adapters.iter().filter(|adapter| adapter.lan))
+                .into_iter()
+                .map(|subnet| (subnet.addr, subnet.prefix))
+                .collect(),
             local,
             default: super::win::default_among(&adapters, &excluded),
             interfaces: adapters.into_iter().map(|adapter| adapter.info).collect(),
@@ -110,7 +113,6 @@ impl Tables {
         self.local.contains(&ip)
     }
 
-    #[cfg(unix)]
     pub fn lan_prefixes(&self) -> Vec<(IpAddr, u8)> {
         self.lan.clone()
     }

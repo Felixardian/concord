@@ -126,6 +126,8 @@ impl Answer for NeverRefused {
     fn refuse(&self, err: &io::Error) {
         panic!("the flow was refused: {err}");
     }
+
+    fn answer_through(&self, _: concord_common::AnswerGate) {}
 }
 
 struct Flow {

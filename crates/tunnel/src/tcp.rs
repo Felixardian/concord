@@ -70,6 +70,14 @@ pub(crate) async fn handle(
     let Some((runtime, closing)) = inner.enter(meta.inbound.kind) else {
         return;
     };
+    if let Some(answer) = &answer {
+        let (table, closing, scope) = (inner.table.clone(), closing.clone(), scope.clone());
+        answer.answer_through(Box::new(move |write| {
+            if !scope.as_ref().is_some_and(CancellationToken::is_cancelled) {
+                table.unless_closed(&closing, write);
+            }
+        }));
+    }
     let setting_up = until_cancelled(
         &closing,
         set_up(&inner, runtime, meta, stream, accepted, answer),

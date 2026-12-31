@@ -2,11 +2,11 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::io;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, SystemTime};
 
 use arc_swap::ArcSwap;
-use concord_common::sync::lock;
+use concord_common::sync::{lock, read, write};
 use concord_common::{ConnEnd, ConnRecord, CoreEvent, EndReason, EventSink, Tasks, TrafficDelta};
 use concord_net::Direction;
 use dashmap::DashMap;
@@ -196,6 +196,7 @@ pub struct ConnTable {
     delivery: Delivery,
     closed_ids: Mutex<ClosedIds>,
     closing: ArcSwap<CancellationToken>,
+    answering: RwLock<()>,
     usage: UsageLedger,
     events: Arc<dyn EventSink>,
     tasks: Tasks,
@@ -221,6 +222,7 @@ impl ConnTable {
             delivery: Delivery::default(),
             closed_ids: Mutex::new(ClosedIds::default()),
             closing: ArcSwap::from_pointee(CancellationToken::new()),
+            answering: RwLock::new(()),
             usage: UsageLedger::default(),
             events,
             tasks,
@@ -229,6 +231,14 @@ impl ConnTable {
 
     pub fn closing(&self) -> CancellationToken {
         CancellationToken::clone(&self.closing.load())
+    }
+
+    /// A `close_all` waits for `act`, so nothing it does comes after one has returned.
+    pub(crate) fn unless_closed(&self, closing: &CancellationToken, act: impl FnOnce()) {
+        let _held = read(&self.answering);
+        if !closing.is_cancelled() {
+            act();
+        }
     }
 
     pub(crate) fn register_under(
@@ -473,9 +483,11 @@ impl ConnTable {
     }
 
     pub fn close_all(&self) {
+        let answering = write(&self.answering);
         self.closing
             .swap(Arc::new(CancellationToken::new()))
             .cancel();
+        drop(answering);
         for entry in &self.open {
             entry.value().close();
         }

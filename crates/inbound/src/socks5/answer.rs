@@ -2,13 +2,15 @@ use std::error::Error;
 use std::io;
 use std::net::SocketAddr;
 use std::pin::Pin;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::{Arc, OnceLock};
 use std::task::{Context, Poll, ready};
 
 use concord_common::stream::split_with_lock;
 use concord_common::stream_buffer::{ReadBufferOptions, StreamBuffer};
-use concord_common::{Answer, BoxRead, BoxStream, BoxWrite, IoSide, Joined, OwnedTcp, Stream};
+use concord_common::{
+    Answer, AnswerGate, BoxRead, BoxStream, BoxWrite, IoSide, Joined, OwnedTcp, Stream,
+};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::TcpStream;
 
@@ -73,12 +75,22 @@ fn is_eperm(_: &io::Error) -> bool {
     false
 }
 
-/// The reply code an unanswered [`Answering`] sends when shut down; zero until refused.
-pub(crate) struct Refusal(Arc<AtomicU8>);
+#[derive(Default)]
+struct Verdict {
+    /// What an unanswered [`Answering`] sends when shut down; zero until refused.
+    refusal: AtomicU8,
+    gate: OnceLock<AnswerGate>,
+}
+
+pub(crate) struct Refusal(Arc<Verdict>);
 
 impl Answer for Refusal {
     fn refuse(&self, err: &io::Error) {
-        self.0.store(reply_code(err), Ordering::Relaxed);
+        self.0.refusal.store(reply_code(err), Ordering::Relaxed);
+    }
+
+    fn answer_through(&self, gate: AnswerGate) {
+        let _ = self.0.gate.set(gate);
     }
 }
 
@@ -93,7 +105,7 @@ pub(crate) struct Answering {
     reply: [u8; 3 + 1 + 16 + 2],
     len: usize,
     sent: usize,
-    refusal: Arc<AtomicU8>,
+    verdict: Arc<Verdict>,
 }
 
 impl Answering {
@@ -101,15 +113,15 @@ impl Answering {
     pub(crate) fn new(tcp: TcpStream, bound: SocketAddr) -> (Self, Refusal) {
         let mut reply = [0u8; 3 + 1 + 16 + 2];
         let len = write_head(&mut reply, [5, REP_SUCCEEDED, 0], &bound.into()).unwrap_or_default();
-        let refusal = Arc::new(AtomicU8::new(REP_SUCCEEDED));
+        let verdict = Arc::new(Verdict::default());
         let answering = Answering {
             tcp,
             reply,
             len,
             sent: 0,
-            refusal: refusal.clone(),
+            verdict: verdict.clone(),
         };
-        (answering, Refusal(refusal))
+        (answering, Refusal(verdict))
     }
 
     fn answered(&self) -> bool {
@@ -120,7 +132,14 @@ impl Answering {
         while !self.answered() {
             let reply = self.reply;
             let pending = reply.get(self.sent..self.len).unwrap_or_default();
-            let n = ready!(Pin::new(&mut self.tcp).poll_write(cx, pending))?;
+            let mut wrote = None;
+            let mut write = || wrote = Some(Pin::new(&mut self.tcp).poll_write(cx, pending));
+            match self.verdict.gate.get() {
+                Some(gate) => gate(&mut write),
+                None => write(),
+            }
+            let closed = || Poll::Ready(Err(io::ErrorKind::ConnectionAborted.into()));
+            let n = ready!(wrote.unwrap_or_else(closed))?;
             if n == 0 {
                 return Poll::Ready(Err(io::ErrorKind::WriteZero.into()));
             }
@@ -175,7 +194,7 @@ impl AsyncWrite for Answering {
 
     fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         let this = self.get_mut();
-        let rep = this.refusal.load(Ordering::Relaxed);
+        let rep = this.verdict.refusal.load(Ordering::Relaxed);
         if this.sent == 0 && rep != REP_SUCCEEDED {
             let refused = [5, rep, 0, ATYP_IPV4, 0, 0, 0, 0, 0, 0];
             this.reply
@@ -250,6 +269,24 @@ mod tests {
         let mut got = Vec::new();
         client.read_to_end(&mut got).await.unwrap();
         got
+    }
+
+    #[tokio::test]
+    async fn a_client_whose_connection_is_closed_is_told_nothing() {
+        for ask in ["read", "write", "flush", "shutdown"] {
+            let (client, mut answering, refusal) = open().await;
+            refusal.answer_through(Box::new(|_| {}));
+            let refused = match ask {
+                "read" => answering.read(&mut [0]).await.map(drop),
+                "write" => answering.write(b"x").await.map(drop),
+                "flush" => answering.flush().await,
+                _ => answering.shutdown().await,
+            };
+            let kind = refused.unwrap_err().kind();
+            assert_eq!(kind, io::ErrorKind::ConnectionAborted, "{ask}");
+            drop(answering);
+            assert_eq!(received(client).await, b"", "{ask}");
+        }
     }
 
     fn os(errno: i32) -> io::Error {

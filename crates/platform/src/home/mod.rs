@@ -240,6 +240,19 @@ fn normalize(path: &Path) -> Option<PathBuf> {
     Some(out)
 }
 
+/// Whether the process runs as root or, on Windows, elevated.
+pub fn is_privileged() -> bool {
+    #[cfg(unix)]
+    {
+        // SAFETY: geteuid takes no arguments and cannot fail.
+        unsafe { libc::geteuid() == 0 }
+    }
+    #[cfg(windows)]
+    {
+        HomeDir::process_is_elevated()
+    }
+}
+
 pub fn is_setuid_elevated() -> bool {
     #[cfg(unix)]
     {
