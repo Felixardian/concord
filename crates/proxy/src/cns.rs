@@ -13,8 +13,8 @@ use async_trait::async_trait;
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
 use concord_common::{
-    Address, BoxRead, BoxStream, BoxWrite, CoreError, DialCx, Outbound, OutboundInfo, OutboundKind,
-    PacketBuf, PacketSession, Stream, Tasks,
+    Address, BoxRead, BoxStream, BoxWrite, CoreError, DialCx, Outbound, OutboundInfo, PacketBuf,
+    PacketSession, Stream, Tasks,
 };
 use concord_config::proxy::{CnsOpts, ProxyDef};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
@@ -575,7 +575,7 @@ pub(crate) fn build(
     Ok(Arc::new(Cns {
         info: link
             .egress
-            .info(OutboundKind::Cns, &opts.server, opts.port, def.common.udp),
+            .info(def, &opts.server, opts.port),
         link,
         opts: opts.clone(),
         password: Arc::from(opts.password.as_bytes()),
