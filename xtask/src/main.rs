@@ -9,7 +9,6 @@ mod doc_paths;
 #[cfg(test)]
 mod fuzz_lock;
 mod h2_tests;
-mod internal_marks;
 #[cfg(test)]
 mod interop_peers;
 mod layers;
@@ -20,6 +19,7 @@ mod mihomo_keys;
 mod mitm_fixtures;
 mod module_corpus;
 mod module_marks;
+mod private_names;
 mod public_suffix;
 #[cfg(test)]
 mod public_tree;
