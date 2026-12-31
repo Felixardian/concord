@@ -6,7 +6,6 @@ pub(crate) enum Undecrypted {
     Pressure,
     Untrusted,
     Sessions,
-    Bodies,
     Silent,
     ServerFirst,
     Foreign,
@@ -23,10 +22,7 @@ pub(crate) enum Undecrypted {
 impl Undecrypted {
     /// A limit of the engine's own, not something about the client or the server.
     pub(crate) fn is_shortage(self) -> bool {
-        matches!(
-            self,
-            Undecrypted::Pressure | Undecrypted::Sessions | Undecrypted::Bodies
-        )
+        matches!(self, Undecrypted::Pressure | Undecrypted::Sessions)
     }
 }
 
@@ -36,7 +32,6 @@ impl fmt::Display for Undecrypted {
             Undecrypted::Pressure => "memory is short",
             Undecrypted::Untrusted => "there is no CA in use that the device trusts",
             Undecrypted::Sessions => "as many connections as allowed are decrypted already",
-            Undecrypted::Bodies => "the bodies being worked on fill the buffer",
             Undecrypted::Silent => "its client did not begin in time",
             Undecrypted::ServerFirst => "its server spoke before its client",
             Undecrypted::Foreign => "it carries neither TLS nor HTTP",

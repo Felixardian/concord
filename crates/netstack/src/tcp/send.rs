@@ -259,6 +259,8 @@ impl Tcb {
         } else {
             0
         };
+        let admitted = self.cc.cwnd.saturating_sub(self.inflight()) as usize;
+        state.permitted = (state.transmitted + admitted).min(self.snd_wnd as usize);
     }
 
     fn output_inner(

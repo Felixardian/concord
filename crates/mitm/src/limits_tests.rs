@@ -229,7 +229,13 @@ pub(crate) fn ceilings() -> HostCeilings {
         },
         store: 1 << 20,
         module: concord_config::mitm::module::ModuleLimit::default(),
-        upstream_windows: H2WindowLimit::new(512 << 10, 1 << 20).unwrap(),
+        http: HttpCeilings {
+            http1_buffer: 64 << 10,
+            upstream_windows: H2WindowLimit::new(512 << 10, 1 << 20).unwrap(),
+            client_windows: H2WindowLimit::new(128 << 10, 512 << 10).unwrap(),
+            client_streams: 32,
+            client_send_buffer: 128 << 10,
+        },
     }
 }
 

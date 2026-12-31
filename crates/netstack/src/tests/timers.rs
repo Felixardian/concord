@@ -1,3 +1,5 @@
+use futures_util::FutureExt;
+
 use super::*;
 use crate::wire::{FLAG_ACK, FLAG_RST, TcpSegment};
 
@@ -467,12 +469,16 @@ async fn tlp_applies_floor_before_delayed_ack_margin() {
 async fn drs_grows_receive_window_on_sub_millisecond_rtt() {
     let (mut link, mut client, mut server) = established().await;
     let payload = pattern(128 * 1024, 9);
-    client.write_all(&payload).await.unwrap();
     let mut received = vec![0u8; payload.len()];
-    let mut filled = 0;
+    let (mut filled, mut written) = (0, 0);
     let mut max_window = 0u32;
     let start = tokio::time::Instant::now();
     while filled < received.len() && start.elapsed() < Duration::from_micros(900) {
+        while written < payload.len()
+            && let Some(wrote) = client.write(&payload[written..]).now_or_never()
+        {
+            written += wrote.unwrap();
+        }
         link.client.poll(&mut link.to_server);
         hand_over(&mut link, true);
         tokio::select! {
@@ -494,6 +500,56 @@ async fn drs_grows_receive_window_on_sub_millisecond_rtt() {
         max_window > 64 * 1024,
         "expected DRS to grow receive window above 64 KiB within 900 us, got {max_window}"
     );
+}
+
+/// The peer reads after a stall while the device has no room: the window opens, nothing leaves.
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn a_wider_window_wakes_a_waiting_writer_before_anything_is_sent() {
+    let (mut link, mut client, mut server) = established().await;
+    let chunk = pattern(16 << 10, 5);
+    let mut buf = vec![0u8; 1 << 20];
+    let (mut written, mut read) = (0, 0);
+    while written < 2 << 20 {
+        while let Some(wrote) = client.write(&chunk).now_or_never() {
+            written += wrote.unwrap();
+        }
+        link.step();
+        tokio::time::sleep(Duration::from_millis(1)).await;
+        while let Some(got) = server.read(&mut buf).now_or_never() {
+            read += got.unwrap();
+        }
+    }
+    assert!(read > 1 << 20, "{read}");
+
+    let mut quiet = 0;
+    while quiet < 3 {
+        while client.write(&chunk).now_or_never().is_some() {}
+        quiet = if link.step() { 0 } else { quiet + 1 };
+        tokio::time::sleep(Duration::from_millis(30)).await;
+    }
+    let woken = std::sync::Arc::new(idle::Woken::default());
+    let waker = std::task::Waker::from(woken.clone());
+    let mut cx = std::task::Context::from_waker(&waker);
+    let mut write = std::pin::pin!(client.write(&chunk));
+    assert!(write.as_mut().poll(&mut cx).is_pending());
+
+    while server.read(&mut buf).now_or_never().is_some() {}
+    link.server.poll(&mut link.to_client);
+    hand_over(&mut link, false);
+    link.to_server.limit = Some(0);
+    link.client.poll(&mut link.to_server);
+    assert!(link.to_server.packets.is_empty());
+    assert!(woken.take(), "the writer sleeps on with the window open");
+}
+
+#[test]
+fn what_is_taken_ahead_follows_what_the_windows_admit() {
+    for (permitted, room) in [(0, 64), (64, 128), (200, 400), (4096, 512)] {
+        let mut state = crate::stream::SharedState::default();
+        state.send_cap = 2 << 20;
+        state.permitted = permitted << 10;
+        assert_eq!(state.send_room(), room << 10, "{permitted} KiB admitted");
+    }
 }
 
 #[tokio::test(flavor = "current_thread")]
@@ -543,8 +599,8 @@ async fn attached_download_bounds_readahead_when_peer_window_closes() {
     }
     let buffered_at_stall = attached.moved().1 as usize;
     assert!(
-        buffered_at_stall > 0 && buffered_at_stall <= 64 * 1024 + 512 * 1024,
-        "download should stay bounded by UNSENT_LIMIT once peer window closes, read {buffered_at_stall}"
+        buffered_at_stall > 0 && buffered_at_stall <= 64 * 1024 + 64 * 1024,
+        "download should stop 64 KiB past the peer's closed window, read {buffered_at_stall}"
     );
 
     let client_task = tokio::spawn(async move {

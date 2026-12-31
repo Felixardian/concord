@@ -12,7 +12,7 @@ use concord_common::intercept::{
     ConnInterceptor, FlowName, InterceptFlow, Offer, SERVER_NAME_WAIT, UpstreamDialer,
 };
 use concord_common::sync::lock;
-use concord_common::{BoxStream, CoreEvent, EventSink, H2WindowLimit, ScriptNotification};
+use concord_common::{BoxStream, CoreEvent, EventSink, ScriptNotification};
 use concord_config::mitm::ScriptKind;
 use concord_tls::{ClientConfig, TlsError, TrustStore};
 use rustls::AlertDescription;
@@ -20,7 +20,7 @@ use tokio::time::{Instant, timeout, timeout_at};
 use tokio_rustls::TlsAcceptor;
 use tokio_util::sync::CancellationToken;
 
-use crate::body_pool::{BodyLease, BodyPool};
+use crate::body_pool::BodyPool;
 use crate::ca::Authority;
 use crate::capture::CaptureStore;
 use crate::clienthello::{
@@ -30,7 +30,8 @@ use crate::config::Config;
 use crate::cron::LocalClock;
 use crate::leave::{Authorization, Section};
 use crate::limits::{
-    JqGate, Limits, PRESSURE_NO_SCRIPTS, PRESSURE_RELAY, Pressure, ScriptPermit, ScriptPool,
+    HttpCeilings, JqGate, Limits, PRESSURE_NO_SCRIPTS, PRESSURE_RELAY, Pressure, ScriptPermit,
+    ScriptPool,
 };
 use crate::regexes::RegexPool;
 use crate::script::{Grant, OUT_OF_MEMORY, Script, ScriptHost, ScriptInvocation, ScriptResult};
@@ -74,7 +75,7 @@ pub(crate) struct Shared {
     /// Cross-reload gate for dedicated `"mitm-jq"` OS threads: a timed-out thread keeps its permit
     /// until it exits, even after a reload tightens the limit.
     pub jq: JqGate,
-    pub upstream_windows: Option<H2WindowLimit>,
+    pub http: Option<HttpCeilings>,
     pub room: Arc<Room>,
     /// Cross-reload dynamic byte budget shared across winding-down and active engines.
     pub bodies: Arc<BodyPool>,
@@ -400,23 +401,24 @@ impl Core {
         self.sessions.load(Ordering::Relaxed)
     }
 
-    fn is_full(&self, open: usize, host: &str) -> bool {
+    /// Whether a connection opened besides `open` others is left to the tunnel, which is told.
+    fn refuses(&self, open: usize, host: &str) -> bool {
         let limit = self.config.limits.max_sessions;
-        let full = limit > 0 && open >= limit;
-        if full {
-            self.tell(Undecrypted::Sessions, host, None);
-        }
-        full
+        let why = if self.shared.room.check() {
+            Undecrypted::Pressure
+        } else if limit > 0 && open >= limit {
+            Undecrypted::Sessions
+        } else {
+            return false;
+        };
+        self.tell(why, host, None);
+        true
     }
 
-    /// Leaves a connection past the session limit to the tunnel.
     pub fn enter_session(self: &Arc<Self>, host: &str) -> Option<SessionSlot> {
-        if self.is_full(self.sessions.fetch_add(1, Ordering::Relaxed), host) {
-            self.sessions.fetch_sub(1, Ordering::Relaxed);
-            return None;
-        }
-        self.shared.room.check();
-        Some(SessionSlot { core: self.clone() })
+        let open = self.sessions.fetch_add(1, Ordering::Relaxed);
+        let slot = SessionSlot { core: self.clone() };
+        (!self.refuses(open, host)).then_some(slot)
     }
 
     pub(crate) fn check_script_pressure(&self, kind: ScriptKind) -> Result<(), Shortage> {
@@ -565,7 +567,7 @@ impl MitmEngine {
             core.tell(Undecrypted::Protocol, &server_name, None);
             return declined(peeker);
         }
-        if core.is_full(core.sessions.load(Ordering::Relaxed), &server_name) {
+        if core.refuses(core.sessions.load(Ordering::Relaxed), &server_name) {
             return declined(peeker);
         }
         let session = Session::new(
@@ -729,7 +731,6 @@ async fn read_hello(
 ) -> Result<ClientHello<'static>, Undecrypted> {
     match timeout_at(deadline, peek_client_hello(peeker, served)).await {
         Ok(Ok(hello)) => Ok(hello),
-        Ok(Err(HelloError::OverBudget)) => Err(Undecrypted::Bodies),
         Ok(Err(HelloError::NotClientHello | HelloError::Io(_))) => Err(Undecrypted::Malformed),
         Err(_) => Err(Undecrypted::Silent),
     }
@@ -749,8 +750,7 @@ impl ConnInterceptor for MitmEngine {
             let head = head.into();
             return Offer::Declined { stream, head };
         }
-        let lease = BodyLease::empty(core.shared.bodies.clone());
-        let mut peeker = Peeker::new(stream, head, lease);
+        let mut peeker = Peeker::new(stream, head);
         if flow.port == HTTPS_PORT && is_silent(&mut peeker, matched).await {
             let (stream, _) = peeker.into_parts();
             return Offer::Silent { stream };
@@ -812,8 +812,7 @@ mod tests {
 
     fn peeker() -> (tokio::io::DuplexStream, Peeker) {
         let (far, near) = tokio::io::duplex(1 << 16);
-        let lease = BodyLease::empty(BodyPool::new(1 << 20));
-        (far, Peeker::new(Box::new(near), Vec::new(), lease))
+        (far, Peeker::new(Box::new(near), Vec::new()))
     }
 
     #[tokio::test(start_paused = true)]

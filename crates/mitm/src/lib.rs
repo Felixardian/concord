@@ -75,8 +75,8 @@ pub use facade::{
     MemoryUsage, Mitm, MitmEnv, PoolBudgets, PrepareError, PrepareTarget, PreparedMitm,
 };
 pub use limits::{
-    HostCeilings, LimitError, Limits, Lowered, PRESSURE_NO_BODIES, PRESSURE_NO_SCRIPTS,
-    PRESSURE_NONE, PRESSURE_RELAY, RawLimits, resolve_limits,
+    HostCeilings, HttpCeilings, LimitError, Limits, Lowered, PRESSURE_NO_BODIES,
+    PRESSURE_NO_SCRIPTS, PRESSURE_NONE, PRESSURE_RELAY, RawLimits, resolve_limits,
 };
 pub use module_view::{IgnoredView, ModuleView, RuleView};
 pub use rules::{PinKey, PinRead, Pins};

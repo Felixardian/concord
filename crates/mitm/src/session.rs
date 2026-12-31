@@ -433,10 +433,10 @@ impl Session {
     {
         let sender = if h2 {
             let mut builder = client2::Builder::new(self.tasks.clone());
-            if let Some(windows) = self.core.shared.upstream_windows {
+            if let Some(http) = self.core.shared.http {
                 builder
-                    .initial_stream_window_size(windows.stream())
-                    .initial_connection_window_size(windows.connection());
+                    .initial_stream_window_size(http.upstream_windows.stream())
+                    .initial_connection_window_size(http.upstream_windows.connection());
             }
             let (sender, conn) = builder
                 .handshake(TokioIo::new(io))
@@ -447,8 +447,12 @@ impl Session {
             });
             Sender::H2(sender)
         } else {
-            let (sender, conn) = client1::Builder::new()
-                .title_case_headers(true)
+            let mut builder = client1::Builder::new();
+            builder.title_case_headers(true);
+            if let Some(http) = self.core.shared.http {
+                builder.max_buf_size(http.http1_buffer);
+            }
+            let (sender, conn) = builder
                 .handshake(TokioIo::new(io))
                 .await
                 .map_err(io::Error::other)?;
@@ -499,17 +503,29 @@ impl Session {
         let idle = idle_watch(self.activity.clone());
         let replaced = &self.core.replaced;
         if h2 {
-            let conn = server2::Builder::new(self.tasks.clone())
-                .timer(TokioTimer::new())
-                .serve_connection(TokioIo::new(io), service);
+            let mut builder = server2::Builder::new(self.tasks.clone());
+            builder.timer(TokioTimer::new());
+            if let Some(http) = self.core.shared.http {
+                builder
+                    .initial_stream_window_size(http.client_windows.stream())
+                    .initial_connection_window_size(http.client_windows.connection())
+                    .max_concurrent_streams(http.client_streams)
+                    .max_send_buf_size(http.client_send_buffer);
+            }
+            let conn = builder.serve_connection(TokioIo::new(io), service);
             tokio::pin!(conn);
             drive(conn, |conn| conn.graceful_shutdown(), idle, replaced).await;
         } else {
-            let conn = server1::Builder::new()
+            let mut builder = server1::Builder::new();
+            builder
                 // hyper's head timer also runs while a kept-alive connection waits for its next
                 // request; `idle_watch` bounds both, as for h2, since a partial head is no activity.
                 .header_read_timeout(None)
-                .title_case_headers(true)
+                .title_case_headers(true);
+            if let Some(http) = self.core.shared.http {
+                builder.max_buf_size(http.http1_buffer);
+            }
+            let conn = builder
                 .serve_connection(TokioIo::new(io), service)
                 .with_upgrades();
             tokio::pin!(conn);

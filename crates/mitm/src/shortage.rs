@@ -112,8 +112,8 @@ struct ToldAll {
 
 pub struct MemoryLine {
     pub below: u64,
-    pub armed: u64,
-    pub reached: Box<dyn Fn() + Send + Sync>,
+    /// Whether the process is where the host's watchdog arms, which has it sample at once.
+    pub is_short: Box<dyn Fn() -> bool + Send + Sync>,
 }
 
 pub(crate) struct Room {
@@ -143,13 +143,8 @@ impl Room {
         )
     }
 
-    /// The host's watchdog reads the footprint, so this does too.
-    pub(crate) fn check(&self) {
-        if let Some(line) = &self.line
-            && concord_platform::process_memory_footprint().is_some_and(|used| used >= line.armed)
-        {
-            (line.reached)();
-        }
+    pub(crate) fn check(&self) -> bool {
+        self.line.as_ref().is_some_and(|line| (line.is_short)())
     }
 
     pub(crate) fn tell(&self, why: Shortage, work: &str, host: &str) {
@@ -220,8 +215,7 @@ mod tests {
     fn line(below: u64) -> Option<MemoryLine> {
         Some(MemoryLine {
             below,
-            armed: below,
-            reached: Box::new(|| {}),
+            is_short: Box::new(|| false),
         })
     }
 

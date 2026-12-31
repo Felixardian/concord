@@ -226,7 +226,7 @@ service can end the affected run, remove the running notification and show the r
 automatically restart the VPN or change the user's settings.
 
 **iOS Packet Tunnel.** The system kills a Packet Tunnel extension at 50 MiB, so Concord there closes
-its connections at 44 MiB, holds the userspace TCP stack and the UDP NAT to the sizes sing-tun's iOS build uses, those
+its connections at 45 MiB, holds the userspace TCP stack and the UDP NAT to the sizes sing-tun's iOS build uses, those
 of Tailscale's connections included, caps the receive windows of QUIC and HTTP/2 connections, and runs MITM and scripts
 with lower limits (`docs/usage.md`, MITM In An iOS Packet Tunnel).
 

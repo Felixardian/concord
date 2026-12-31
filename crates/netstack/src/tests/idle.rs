@@ -7,7 +7,7 @@ use concord_common::{Attached, DirectIo};
 use super::*;
 
 #[derive(Default)]
-struct Woken(AtomicBool);
+pub(super) struct Woken(AtomicBool);
 
 impl Wake for Woken {
     fn wake(self: Arc<Self>) {
@@ -24,7 +24,7 @@ impl Woken {
         self.0.store(false, Ordering::Relaxed);
     }
 
-    fn take(&self) -> bool {
+    pub(super) fn take(&self) -> bool {
         self.0.swap(false, Ordering::Relaxed)
     }
 }

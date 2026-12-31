@@ -215,8 +215,17 @@
 - An HTTP message whose `Connection` header names thousands of headers no longer takes long to forward.
 - REALITY and JLS listeners no longer drop a connection when part of its first data arrives with the end of the
   handshake.
-- In an iOS Packet Tunnel, scripts, body rewrites and capture go on up to 44 MiB, where the connections are closed. They
+- In an iOS Packet Tunnel, scripts, body rewrites and capture go on up to 45 MiB, where the connections are closed. They
   stopped at 38 MiB, sooner for a large body, and for a minute after any memory warning of the system.
+- In an iOS Packet Tunnel, a burst of plain HTTP connections no longer keeps every new connection from being decrypted.
+  Up to 256 are decrypted at once instead of 48, and new ones are passed on undecrypted only from 40 MiB in use, until
+  it falls below.
+- In an iOS Packet Tunnel, a decrypted connection whose client reads slowly holds much less memory. Its HTTP/1.1 buffers
+  are 64 KiB instead of about 400, so a message whose header does not fit can now fail; its HTTP/2 connections take
+  32 requests at once instead of 200.
+- Once an app stops reading, the TUN stack takes 64 KiB more from its server, instead of 512 KiB.
+- On every platform, a TLS connection opened while the bodies being rewritten fill `body-buffer` is decrypted. It was
+  passed on undecrypted for as long as it lasted.
 - With `tun.auto-route` on Linux, Concord puts its policy rules back when another program deletes them, as
   `systemd-networkd` does when it restarts. Traffic went around the TUN before.
 - gRPC and SSH nodes open a new connection once the old one went silent. New streams joined the dead one before.

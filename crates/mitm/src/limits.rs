@@ -62,8 +62,19 @@ pub struct HostCeilings {
     pub store: usize,
     /// On each module's text, and on what reading it adds.
     pub module: concord_config::mitm::module::ModuleLimit,
-    /// On the HTTP/2 connections a session opens to its servers.
+    pub http: HttpCeilings,
+}
+
+/// What one decrypted connection may keep of the messages passing through it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct HttpCeilings {
+    /// An HTTP/1.1 connection's read and its write buffer, and so the head of a message.
+    pub http1_buffer: usize,
     pub upstream_windows: H2WindowLimit,
+    pub client_windows: H2WindowLimit,
+    pub client_streams: u32,
+    /// What waits on one HTTP/2 stream for the client to take it.
+    pub client_send_buffer: usize,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

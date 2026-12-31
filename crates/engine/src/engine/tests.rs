@@ -125,7 +125,7 @@ async fn a_hosts_memory_budget_stands_over_the_profiles_and_under_the_hosts_opti
     assert!(started.enabled);
     assert_eq!(
         (started.memory_limit, started.safety_margin),
-        (50 << 20, 6 << 20)
+        (50 << 20, 5 << 20)
     );
     let patched = engine
         .memory
@@ -139,7 +139,7 @@ async fn a_hosts_memory_budget_stands_over_the_profiles_and_under_the_hosts_opti
         )
         .unwrap();
     assert_eq!(patched.memory_limit, 30 << 20);
-    assert_eq!(patched.safety_margin, 6 << 20);
+    assert_eq!(patched.safety_margin, 5 << 20);
     drop(state);
     engine.shutdown().await;
 }

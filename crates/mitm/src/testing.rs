@@ -533,18 +533,14 @@ pub(crate) fn rig_within(
     origin: SocketAddr,
     runtime: Option<Arc<dyn ScriptRuntime>>,
     ceilings: Option<HostCeilings>,
-    memory: Option<u64>,
+    memory: Option<crate::MemoryLine>,
 ) -> Rig {
     let home = tempfile::tempdir().unwrap();
     let dialer = TestDialer::new(origin);
     let notices = Arc::new(Notices::default());
     let env = MitmEnv {
         ceilings,
-        memory: memory.map(|below| crate::MemoryLine {
-            below,
-            armed: below,
-            reached: Box::new(|| {}),
-        }),
+        memory,
         home: Arc::new(HomeDir::new(home.path())),
         dialer: dialer.clone(),
         clock: Arc::new(UtcClock),
@@ -759,8 +755,7 @@ pub(crate) async fn post_undeclared(rig: &Rig, encoding: &str, body: Bytes) -> i
     collected.map(drop).map_err(io::Error::other)
 }
 
-/// Takes all but `free` bytes of the body pool, once the handshakes before gave theirs
-/// back. A pool small enough to be filled by a test body cannot hold a ClientHello.
+/// Takes all but `free` bytes of the body pool, once nothing else holds any.
 pub(crate) async fn leave_free(
     pool: &Arc<crate::body_pool::BodyPool>,
     free: usize,

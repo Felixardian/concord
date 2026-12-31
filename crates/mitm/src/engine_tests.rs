@@ -3189,47 +3189,6 @@ async fn a_decrypted_connection_outlives_a_withdrawn_pin() {
 }
 
 #[tokio::test]
-async fn a_full_memory_budget_relays_a_hello_untouched() {
-    let (_server, rig) = decrypting_rig().await;
-    let bodies = rig.mitm.engine().unwrap().core.shared.bodies.clone();
-    let _taken = leave_free(&bodies, 0).await;
-    let wire = hello("example.test", &["http/1.1"]);
-    let (mut near, offer) = offer_on(rig.mitm.interceptor(), flow("example.test", 443));
-    near.write_all(&wire).await.unwrap();
-    let outcome = tokio::time::timeout(Duration::from_secs(10), offer)
-        .await
-        .expect("a hello over the budget was taken")
-        .unwrap();
-    let Offer::Declined { mut stream, head } = outcome else {
-        panic!("a hello over the budget was taken");
-    };
-    let mut relayed = head.to_vec();
-    near.shutdown().await.unwrap();
-    stream.read_to_end(&mut relayed).await.unwrap();
-    assert_eq!(relayed, wire, "relayed as it came");
-}
-
-#[tokio::test]
-async fn a_hello_left_to_the_tunnel_keeps_its_budget_until_dropped() {
-    let (_server, rig, _fingerprint) = pinned_rig().await;
-    let pool = rig.mitm.engine().unwrap().core.shared.bodies.clone();
-    let (mut near, offer) = offer_on(rig.mitm.interceptor(), flow("example.test", 443));
-    near.write_all(&hello("example.test", &["spdy/1"]))
-        .await
-        .unwrap();
-    let outcome = tokio::time::timeout(Duration::from_secs(10), offer)
-        .await
-        .unwrap()
-        .unwrap();
-    let Offer::Declined { head, .. } = outcome else {
-        panic!("a protocol not served here was taken");
-    };
-    assert!(pool.used() >= head.len() && !head.is_empty());
-    drop(head);
-    assert_eq!(pool.used(), 0);
-}
-
-#[tokio::test]
 async fn trust_withdrawn_while_the_hello_arrives_leaves_the_connection_undecrypted() {
     let (_server, rig, _fingerprint) = pinned_rig().await;
     let wire = hello("example.test", &["http/1.1"]);

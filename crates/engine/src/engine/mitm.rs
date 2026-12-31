@@ -144,11 +144,13 @@ impl MitmService {
                 .map(MemoryBudget::thresholds)
                 .map(|lines| MemoryLine {
                     below: lines.trigger,
-                    armed: lines.armed,
-                    reached: Box::new(move || {
-                        if let Some(pressure) = arbiter.upgrade() {
+                    is_short: Box::new(move || {
+                        let used = concord_platform::process_memory_footprint();
+                        let is_short = used.is_some_and(|used| used >= lines.armed);
+                        if is_short && let Some(pressure) = arbiter.upgrade() {
                             pressure.line_reached();
                         }
+                        is_short
                     }),
                 }),
             events: self.events.sink().clone(),

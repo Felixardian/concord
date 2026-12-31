@@ -53,6 +53,7 @@
 | `netstack::frag::MAX_RANGES` | 8 | B | sing-tun goReassemblyMaxRanges = 8 (`stack_go_engine.go:851`, `:1007-1009`); same value. |
 | `netstack::frag::TIMEOUT` | 3000000 | B | sing-tun goReassemblyTimeout = 3 s (`stack_go_engine.go:848`); same value. |
 | `netstack::stream::DIRECT_SLICES` | 8 | C | Linux UIO_FASTIOV = 8 (`include/uapi/linux/uio.h:26`); same derivation as `net::relay::TCP_BATCH_BUFFERS`. |
+| `netstack::stream::TRANSMIT_READ_AHEAD` | 65536 | B | sing-tun goTransmitReadAhead = 64 KiB, what a writer may store past the send permit when the peer admits less (`stack_go_tcp_output.go:22`, `:440`, sing-tun `95b95fdb`); same value. Past a peer that admits more, as much again as it admits is stored, with what is unsent up to `UNSENT_LIMIT`. |
 | `netstack::tcp::DEFAULT_MSS` | 536 | A | RFC 9293 §3.7.1: MSS assumed when the peer sends no option; sing-tun TCPDefaultMSS 536 (`gtcpip/header/tcp.go:249`). |
 | `netstack::tcp::KEEPALIVE_IDLE` | 7440000000 | B | sing-tun starts keepalive after tcpEstablishedTimeout = 2 h 4 min idle (`flow_dispatch.go:21`, set at `stack_go_conn.go:319`); same value. |
 | `netstack::tcp::KEEPALIVE_INTERVAL` | 75000000 | B | sing-tun goKeepaliveInterval = 75 s (`stack_go_tcp_input.go:33`, `stack_go_conn.go:320`); same value. |

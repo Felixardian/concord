@@ -300,7 +300,7 @@ impl Mitm {
             script_pool,
             jq,
             room: Room::new(env.memory),
-            upstream_windows: ceilings.map(|ceilings| ceilings.upstream_windows),
+            http: ceilings.map(|ceilings| ceilings.http),
             bodies: crate::body_pool::BodyPool::new(
                 usize::try_from(defaults.body_buffer).unwrap_or(1),
             ),

@@ -12,8 +12,6 @@ use concord_common::tls_wire::{
 };
 use tokio::io::AsyncReadExt;
 
-use crate::body_pool::{BodyLease, reserve_charged};
-
 pub(crate) const RECORD_TYPE_HANDSHAKE: u8 = TLS_RECORD_TYPE_HANDSHAKE;
 const MAX_CLIENT_HELLO_LEN: usize = 64 * 1024;
 const MAX_SERVER_NAME_LEN: usize = 255;
@@ -47,7 +45,6 @@ pub(crate) enum Alpn {
 #[derive(Debug)]
 pub(crate) enum HelloError {
     NotClientHello,
-    OverBudget,
     Io(io::Error),
 }
 
@@ -55,7 +52,6 @@ impl std::fmt::Display for HelloError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             HelloError::NotClientHello => f.write_str("not a TLS ClientHello"),
-            HelloError::OverBudget => f.write_str("the MITM memory budget is full"),
             HelloError::Io(err) => err.fmt(f),
         }
     }
@@ -67,46 +63,21 @@ impl From<io::Error> for HelloError {
     }
 }
 
-struct ReadAhead {
-    buf: Vec<u8>,
-    _lease: BodyLease,
-}
-
-impl AsRef<[u8]> for ReadAhead {
-    fn as_ref(&self) -> &[u8] {
-        &self.buf
-    }
-}
-
 /// A stream whose first bytes were read to decide what it carries; `buf` is
 /// replayed ahead of it when the connection is not taken.
 pub(crate) struct Peeker {
     stream: BoxStream,
     pub buf: Vec<u8>,
-    /// Covers what a ClientHello grows `buf` to.
-    lease: BodyLease,
 }
 
 impl Peeker {
-    pub fn new(stream: BoxStream, head: Vec<u8>, lease: BodyLease) -> Peeker {
-        Peeker {
-            stream,
-            buf: head,
-            lease,
-        }
+    pub fn new(stream: BoxStream, head: Vec<u8>) -> Peeker {
+        Peeker { stream, buf: head }
     }
 
-    /// The stream and what was read ahead of it, whose budget returns once that is dropped.
+    /// The stream and what was read ahead of it.
     pub fn into_parts(self) -> (BoxStream, Bytes) {
-        let ahead = if self.lease.accounted() == 0 {
-            Bytes::from(self.buf)
-        } else {
-            Bytes::from_owner(ReadAhead {
-                buf: self.buf,
-                _lease: self.lease,
-            })
-        };
-        (self.stream, ahead)
+        (self.stream, Bytes::from(self.buf))
     }
 
     /// The stream with what was read ahead of it replayed first.
@@ -155,11 +126,10 @@ impl Peeker {
     }
 
     /// Ends once the client has closed its side, or never once it sends more, whose first byte
-    /// is kept in the room [`Self::at`] charged for.
+    /// is kept.
     pub async fn closed(&mut self) {
         let mut byte = [0];
         if matches!(self.stream.read(&mut byte).await, Ok(1)) {
-            self.buf.reserve_exact(1);
             self.buf.extend(byte);
             std::future::pending::<()>().await;
         }
@@ -170,24 +140,9 @@ impl Peeker {
         if end > MAX_CLIENT_HELLO_LEN {
             return Err(HelloError::NotClientHello);
         }
-        let lease = &mut self.lease;
-        reserve_charged(&mut self.buf, end, MAX_CLIENT_HELLO_LEN, |target| {
-            lease.ensure(target + 1)
-        })
-        .then_some(())
-        .ok_or(HelloError::OverBudget)?;
         self.fill(end).await?;
         self.buf.get(offset..end).ok_or(HelloError::NotClientHello)
     }
-}
-
-/// Grows a ClientHello buffer to hold `need` bytes, charging its capacity first.
-fn reserve(buf: &mut Vec<u8>, need: usize, lease: &mut BodyLease) -> Result<(), HelloError> {
-    reserve_charged(buf, need, MAX_CLIENT_HELLO_LEN, |target| {
-        lease.ensure(target)
-    })
-    .then_some(())
-    .ok_or(HelloError::OverBudget)
 }
 
 fn record_payload_len(header: &[u8]) -> Result<usize, HelloError> {
@@ -231,20 +186,11 @@ pub(crate) async fn peek_client_hello(
     if let Some(hello) = try_parse_message(first, served)? {
         return Ok(hello.into_owned());
     }
-    let mut joined = peeker.lease.sibling();
-    let mut message = Vec::new();
-    let first = peeker
-        .buf
-        .get(RECORD_HEADER_LEN..RECORD_HEADER_LEN + first_len)
-        .ok_or(HelloError::NotClientHello)?;
-    reserve(&mut message, first.len(), &mut joined)?;
-    message.extend_from_slice(first);
+    let mut message = first.to_vec();
     let mut offset = RECORD_HEADER_LEN + first_len;
     loop {
         let length = record_payload_len(peeker.at(offset, RECORD_HEADER_LEN).await?)?;
         let payload = peeker.at(offset + RECORD_HEADER_LEN, length).await?;
-        let joined_len = message.len() + payload.len();
-        reserve(&mut message, joined_len, &mut joined)?;
         message.extend_from_slice(payload);
         offset += RECORD_HEADER_LEN + length;
         if let Some(hello) = try_parse_message(&message, served)? {
@@ -263,7 +209,7 @@ fn parse_client_hello<'a>(body: &'a [u8], served: &[&str]) -> Option<ClientHello
                 for entry in ServerNameEntries::parse_prefix(data).ok()? {
                     let (name_type, name) = entry.ok()?;
                     if name_type == SNI_HOST_NAME {
-                        // The copy is charged to nothing, so the name as sent is no longer than a DNS name.
+                        // The name as sent is copied, so it is no longer than a DNS name.
                         if name.len() > MAX_SERVER_NAME_LEN {
                             return None;
                         }
@@ -291,7 +237,6 @@ fn parse_client_hello<'a>(body: &'a [u8], served: &[&str]) -> Option<ClientHello
 
 #[cfg(test)]
 mod tests {
-    use tokio::io::AsyncReadExt;
     use tokio::io::{AsyncWriteExt, duplex};
 
     use super::*;
@@ -348,14 +293,10 @@ mod tests {
 
     const SERVED: &[&str] = &[ALPN_H2, ALPN_HTTP1];
 
-    fn lease() -> BodyLease {
-        BodyLease::empty(crate::body_pool::BodyPool::new(1 << 20))
-    }
-
     async fn peek(wire: Vec<u8>) -> (Result<ClientHello<'static>, HelloError>, Peeker) {
         let (mut far, near) = duplex(1 << 18);
         far.write_all(&wire).await.unwrap();
-        let mut peeker = Peeker::new(Box::new(near), Vec::new(), lease());
+        let mut peeker = Peeker::new(Box::new(near), Vec::new());
         let result = peek_client_hello(&mut peeker, SERVED).await;
         (result, peeker)
     }
@@ -420,14 +361,14 @@ mod tests {
         let header = [RECORD_TYPE_HANDSHAKE, 3, 1, 0x40, 0x01];
         far.write_all(&header).await.unwrap();
         drop(far);
-        let mut peeker = Peeker::new(Box::new(near), Vec::new(), lease());
+        let mut peeker = Peeker::new(Box::new(near), Vec::new());
         let result = peek_client_hello(&mut peeker, SERVED).await;
         assert!(matches!(result, Err(HelloError::NotClientHello)));
         assert_eq!(peeker.buf, header);
     }
 
     #[tokio::test(start_paused = true)]
-    async fn a_byte_after_the_hello_is_kept_within_what_was_charged() {
+    async fn a_byte_after_the_hello_is_kept() {
         let message = handshake(&hello_body("early.example.test", &["http/1.1"]));
         let one = record(&message);
         let two = [
@@ -444,54 +385,14 @@ mod tests {
             let mut wire = [head.clone(), sent.clone()].concat();
             let (mut far, near) = duplex(1 << 16);
             far.write_all(&sent).await.unwrap();
-            let mut peeker = Peeker::new(Box::new(near), head, lease());
+            let mut peeker = Peeker::new(Box::new(near), head);
             peek_client_hello(&mut peeker, SERVED).await.unwrap();
-            let charged = peeker.lease.accounted();
             far.write_all(&[7]).await.unwrap();
             let closed = tokio::time::timeout(std::time::Duration::from_secs(1), peeker.closed());
             assert!(closed.await.is_err(), "{name}: the client has not closed");
             wire.push(7);
             assert_eq!(peeker.buf, wire, "{name}");
-            assert!(peeker.buf.capacity() <= charged, "{name}: grew uncharged");
-            assert_eq!(peeker.lease.accounted(), charged, "{name}");
         }
-    }
-
-    #[tokio::test]
-    async fn the_buffer_and_the_joined_copy_are_both_charged() {
-        let message = handshake(&hello_body("split.example.test", &["http/1.1"]));
-        let wire = [
-            record(message.get(..10).unwrap()),
-            record(message.get(10..).unwrap()),
-        ]
-        .concat();
-        let (_, roomy) = peek(wire.clone()).await;
-        // Room for the buffer and the first record's copy, not for the joined message.
-        let pool = crate::body_pool::BodyPool::new(roomy.buf.capacity() + 20);
-        let (mut far, near) = duplex(1 << 16);
-        far.write_all(&wire).await.unwrap();
-        let lease = BodyLease::empty(pool.clone());
-        let mut peeker = Peeker::new(Box::new(near), Vec::new(), lease);
-        let result = peek_client_hello(&mut peeker, SERVED).await;
-        assert!(matches!(result, Err(HelloError::OverBudget)), "{result:?}");
-        assert!(pool.used() >= peeker.buf.len());
-        drop(peeker);
-        assert_eq!(pool.used(), 0);
-    }
-
-    #[tokio::test]
-    async fn the_budget_of_a_replayed_hello_returns_once_it_is_read() {
-        let pool = crate::body_pool::BodyPool::new(1 << 16);
-        let (_far, near) = duplex(64);
-        let mut lease = BodyLease::empty(pool.clone());
-        assert!(lease.ensure(5));
-        let peeker = Peeker::new(Box::new(near), b"hello".to_vec(), lease);
-        let mut stream = peeker.into_replay();
-        let mut part = [0u8; 4];
-        stream.read_exact(&mut part).await.unwrap();
-        assert_eq!(pool.used(), 5);
-        stream.read_exact(&mut part[..1]).await.unwrap();
-        assert_eq!(pool.used(), 0);
     }
 
     #[tokio::test]
