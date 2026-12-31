@@ -367,6 +367,14 @@ impl Platform for Names {
     fn system_dns(&self) -> Option<Vec<SocketAddr>> {
         None
     }
+
+    fn is_local_ip(&self, _ip: std::net::IpAddr) -> bool {
+        false
+    }
+
+    fn local_prefixes(&self) -> Vec<(std::net::IpAddr, u8)> {
+        Vec::new()
+    }
 }
 
 const MIXED_PORT: u16 = 7890;

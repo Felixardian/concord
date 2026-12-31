@@ -1,12 +1,12 @@
 use std::ffi::c_void;
-use std::net::Ipv4Addr;
+use std::net::{IpAddr, Ipv4Addr};
 use std::sync::Arc;
 
 use arc_swap::ArcSwapOption;
 use async_trait::async_trait;
 use concord_common::{FlowKey, ProcessInfo, RawSocket};
 use concord_ffi::{HostContext, Release};
-use concord_platform::{FdPressure, HostGateway, Platform, Protection};
+use concord_platform::{FdPressure, HostGateway, NativePlatform, Platform, Protection};
 
 pub type Protect = unsafe extern "C" fn(context: *mut c_void, fd: i32) -> bool;
 
@@ -44,6 +44,7 @@ pub struct OhosPlatform {
     host: ArcSwapOption<CHost>,
     pressure: FdPressure,
     gateway: HostGateway,
+    native: NativePlatform,
 }
 
 impl OhosPlatform {
@@ -52,6 +53,7 @@ impl OhosPlatform {
             host: ArcSwapOption::empty(),
             pressure: FdPressure::new(),
             gateway: HostGateway::default(),
+            native: NativePlatform::new(),
         }
     }
 
@@ -88,6 +90,18 @@ impl Platform for OhosPlatform {
 
     fn fd_pressure(&self) -> bool {
         self.pressure.should_block()
+    }
+
+    fn is_local_ip(&self, ip: IpAddr) -> bool {
+        self.native.is_local_ip(ip)
+    }
+
+    fn local_prefixes(&self) -> Vec<(IpAddr, u8)> {
+        self.native.lan_prefixes()
+    }
+
+    fn network_changed(&self) {
+        self.native.network_changed();
     }
 }
 
@@ -182,5 +196,15 @@ mod tests {
         assert!(platform.find_owner(&flow).await.is_none());
         assert!(platform.default_interface().is_none());
         assert_eq!(platform.system_dns(), Some(Vec::new()));
+    }
+
+    #[test]
+    fn the_devices_own_networks_are_those_of_its_lans() {
+        let platform = OhosPlatform::new();
+        let links = platform.local_prefixes();
+        assert_eq!(links, NativePlatform::new().lan_prefixes());
+        assert!(!links.iter().any(|(addr, _)| addr.is_loopback()));
+        assert!(platform.is_local_ip("127.0.0.1".parse().unwrap()));
+        assert!(!platform.is_local_ip("203.0.113.1".parse().unwrap()));
     }
 }

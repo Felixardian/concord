@@ -10,7 +10,7 @@ use crate::tailnet::Snapshot;
 
 impl Mesh {
     pub fn link_changed(&self) {
-        self.inner.active.load().link_changed(&*self.platform);
+        self.inner.active.load().link_changed();
     }
 
     pub fn snapshot(&self) -> Arc<Snapshot> {

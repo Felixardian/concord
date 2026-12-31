@@ -18,7 +18,7 @@ use crate::probe::Point;
 use crate::slot_view::{NameVerdict, canonical_dir_key};
 use crate::tailnet::{Sink as _, Snapshot};
 use crate::test_node::{ReleaseOnDrop, TestNode, TestState};
-use crate::testing::{digest, test_env, test_platform};
+use crate::testing::{TestPlatform, digest, test_env, test_platform};
 use crate::tunnel::{Bridge, Start};
 use concord_common::mesh::{MeshClaims, MeshLogin, NameClaim};
 
@@ -54,6 +54,17 @@ impl TailnetSlot {
             PathBuf::new(),
             DirReceipts::default(),
             tracked.tasks,
+        )
+    }
+
+    pub(crate) fn new_on(platform: &Arc<TestPlatform>) -> Self {
+        Self::for_mesh(
+            platform.clone(),
+            Tailnet::ephemeral(),
+            PathBuf::new(),
+            DirReceipts::default(),
+            crate::testing::Tracked::new().tasks,
+            watch::Sender::new(0),
         )
     }
 
@@ -802,7 +813,7 @@ fn expected_cell(phase: PhaseKind, event: EventKind) -> Expected {
             if phase.is_active() {
                 Expected {
                     res: R::Applied,
-                    publish_watch: true,
+                    publish_watch: phase.is_running(),
                     ..noop(R::Applied)
                 }
             } else {

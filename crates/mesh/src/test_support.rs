@@ -13,6 +13,7 @@ use crate::service::{Mesh, NodeStarter};
 use crate::service_start::StartConfig;
 use crate::slot::{DirReceipts, GenerationEnv, SlotEvent, StartLease, StartRequest, TailnetSlot};
 use crate::tailnet::{Sink, Tailnet};
+use crate::testing::TestPlatform;
 use crate::tunnel::{Bridge, Start};
 
 pub use crate::probe::{Hold, Point, Probes, Stall, Told};
@@ -105,6 +106,7 @@ pub fn mesh_with_starter(
 /// Slot-backed test harness exposing `MeshClaims` via the production `TailnetSlot` / `PublishedView`
 /// path (eliminating any parallel `Tailnet` DNS view outside `TailnetSlot`).
 pub struct TestSlotClaims {
+    platform: Arc<TestPlatform>,
     slot: TailnetSlot,
     generation: u64,
 }
@@ -112,11 +114,14 @@ pub struct TestSlotClaims {
 impl TestSlotClaims {
     pub fn new() -> Self {
         let tasks = Tasks::current(Default::default(), Default::default());
-        let slot = TailnetSlot::for_test(
+        let platform = Arc::<TestPlatform>::default();
+        let slot = TailnetSlot::for_mesh(
+            platform.clone(),
             Tailnet::ephemeral(),
             std::path::PathBuf::new(),
             DirReceipts::default(),
             tasks.clone(),
+            tokio::sync::watch::Sender::new(0),
         );
         let (attempt, _node_tasks) = Attempt::new(&tasks);
         let env = crate::testing::test_env();
@@ -128,10 +133,15 @@ impl TestSlotClaims {
             crate::slot::ApplyResult::Started { generation, .. } => generation,
             other => panic!("unexpected Start result in TestSlotClaims: {other:?}"),
         };
-        Self { slot, generation }
+        Self {
+            platform,
+            slot,
+            generation,
+        }
     }
 
     pub fn apply_netmap(&self, json: &str, links: &[(std::net::IpAddr, u8)]) {
+        self.platform.join(links);
         let res = self.slot.apply(SlotEvent::Digest {
             generation: self.generation,
             digest: crate::testing::digest(json),

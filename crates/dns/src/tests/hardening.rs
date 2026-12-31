@@ -1201,6 +1201,14 @@ impl concord_platform::Platform for DynamicSystemPlatform {
     fn system_dns(&self) -> Option<Vec<SocketAddr>> {
         Some(self.servers.lock().unwrap().clone())
     }
+
+    fn is_local_ip(&self, _ip: IpAddr) -> bool {
+        false
+    }
+
+    fn local_prefixes(&self) -> Vec<(IpAddr, u8)> {
+        Vec::new()
+    }
 }
 
 #[tokio::test]
@@ -1361,6 +1369,14 @@ impl concord_platform::Platform for OnlyTheTun {
 
     fn system_dns(&self) -> Option<Vec<SocketAddr>> {
         None
+    }
+
+    fn is_local_ip(&self, _ip: IpAddr) -> bool {
+        false
+    }
+
+    fn local_prefixes(&self) -> Vec<(IpAddr, u8)> {
+        Vec::new()
     }
 }
 

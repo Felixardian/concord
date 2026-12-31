@@ -1,11 +1,11 @@
-use std::net::{Ipv4Addr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::{Arc, OnceLock};
 
 use arc_swap::ArcSwapOption;
 use async_trait::async_trait;
 use concord_common::{FlowKey, Network, ProcessInfo, RawSocket};
 use concord_platform::owner::procnet;
-use concord_platform::{FdPressure, HostGateway, Platform, Protection};
+use concord_platform::{FdPressure, HostGateway, NativePlatform, Platform, Protection};
 
 const PROCFS_FROM_SDK: i32 = 29;
 const IPPROTO_TCP: i32 = 6;
@@ -27,6 +27,7 @@ pub struct AndroidPlatform<C> {
     sdk_version: OnceLock<SdkSource>,
     pressure: FdPressure,
     gateway: HostGateway,
+    native: NativePlatform,
     procfs: ProcfsLookup,
 }
 
@@ -47,6 +48,7 @@ impl<C: PlatformHost> AndroidPlatform<C> {
             sdk_version: OnceLock::new(),
             pressure: FdPressure::new(),
             gateway: HostGateway::default(),
+            native: NativePlatform::new(),
             procfs,
         }
     }
@@ -103,6 +105,18 @@ impl<C: PlatformHost> Platform for AndroidPlatform<C> {
 
     fn fd_pressure(&self) -> bool {
         self.pressure.should_block()
+    }
+
+    fn is_local_ip(&self, ip: IpAddr) -> bool {
+        self.native.is_local_ip(ip)
+    }
+
+    fn local_prefixes(&self) -> Vec<(IpAddr, u8)> {
+        self.native.lan_prefixes()
+    }
+
+    fn network_changed(&self) {
+        self.native.network_changed();
     }
 }
 
@@ -284,5 +298,15 @@ mod tests {
         assert!(platform.default_interface().is_none());
         assert_eq!(platform.system_dns(), Some(Vec::new()));
         assert!(!platform.fd_pressure());
+    }
+
+    #[test]
+    fn the_devices_own_networks_are_those_of_its_lans() {
+        let platform = platform(Recorder::default(), 34).0;
+        let links = platform.local_prefixes();
+        assert_eq!(links, NativePlatform::new().lan_prefixes());
+        assert!(!links.iter().any(|(addr, _)| addr.is_loopback()));
+        assert!(platform.is_local_ip("127.0.0.1".parse().unwrap()));
+        assert!(!platform.is_local_ip("203.0.113.1".parse().unwrap()));
     }
 }

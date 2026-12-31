@@ -1905,6 +1905,14 @@ impl Platform for Router {
     fn set_gateway(&self, gateway: Option<std::net::Ipv4Addr>) {
         *lock(&self.router) = gateway;
     }
+
+    fn is_local_ip(&self, ip: std::net::IpAddr) -> bool {
+        self.native.is_local_ip(ip)
+    }
+
+    fn local_prefixes(&self) -> Vec<(std::net::IpAddr, u8)> {
+        self.native.local_prefixes()
+    }
 }
 
 fn engine_behind(router: [u8; 4]) -> Arc<Engine> {

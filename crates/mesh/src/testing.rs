@@ -1,12 +1,15 @@
 use std::io;
 use std::net::{IpAddr, SocketAddr};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
+use concord_common::sync::lock;
 use concord_common::{
-    Address, BoxStream, DialCx, DialEnv, EventSink, HostResolver, IpVersion, LookupIps, NodeDialer,
-    PacketSession, SockOpts, SocketFactory,
+    Address, BoxStream, DialCx, DialEnv, EventSink, FlowKey, HostResolver, IpVersion, LookupIps,
+    NodeDialer, PacketSession, ProcessInfo, RawSocket, SockOpts, SocketFactory,
 };
+use concord_platform::{InterfaceInfo, Platform, Protection};
 use concord_tailscale::{BackendState, Digest, DigestDns, DigestPeer, IdentityEpoch};
 use serde_json::Value;
 use time::OffsetDateTime;
@@ -87,6 +90,52 @@ impl Bridge {
     /// The node reports the [`digest`] `json` stands for.
     pub(crate) fn shows(&self, json: &str) {
         self.digest(digest(json));
+    }
+}
+
+/// A device on the networks a test puts it on.
+#[derive(Default)]
+pub(crate) struct TestPlatform {
+    links: Mutex<Vec<(IpAddr, u8)>>,
+    reads: AtomicUsize,
+}
+
+impl TestPlatform {
+    pub(crate) fn join(&self, links: &[(IpAddr, u8)]) {
+        *lock(&self.links) = links.to_vec();
+    }
+
+    #[cfg(test)]
+    pub(crate) fn reads(&self) -> usize {
+        self.reads.load(Ordering::Relaxed)
+    }
+}
+
+#[async_trait]
+impl Platform for TestPlatform {
+    fn protect(&self, _socket: RawSocket) -> Protection {
+        Protection::Protected
+    }
+
+    async fn find_owner(&self, _flow: &FlowKey) -> Option<ProcessInfo> {
+        None
+    }
+
+    fn default_interface(&self) -> Option<InterfaceInfo> {
+        None
+    }
+
+    fn system_dns(&self) -> Option<Vec<SocketAddr>> {
+        Some(Vec::new())
+    }
+
+    fn is_local_ip(&self, _ip: IpAddr) -> bool {
+        false
+    }
+
+    fn local_prefixes(&self) -> Vec<(IpAddr, u8)> {
+        self.reads.fetch_add(1, Ordering::Relaxed);
+        lock(&self.links).clone()
     }
 }
 

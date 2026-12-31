@@ -60,9 +60,12 @@ impl LoopbackGuard {
         src: SocketAddr,
         is_local_ip: impl FnOnce(IpAddr) -> bool,
     ) -> io::Result<()> {
+        if !self.enabled {
+            return Ok(());
+        }
         let ip = unmap(src.ip());
         let local = ip.is_loopback() || ip.is_unspecified() || is_local_ip(ip);
-        if self.enabled && local && self.udp_ports.contains(&(ip.is_ipv6(), src.port())) {
+        if local && self.udp_ports.contains(&(ip.is_ipv6(), src.port())) {
             return Err(CoreError::Loopback(src.to_string()).into());
         }
         Ok(())
@@ -477,5 +480,13 @@ mod tests {
 
         drop(ticket);
         assert!(guard.check_udp_source(local, |_| true).is_ok());
+    }
+
+    #[test]
+    fn a_guard_that_is_off_asks_for_no_local_address() {
+        let guard = LoopbackGuard::new(false);
+        let source = "192.168.1.5:5000".parse().unwrap();
+        let asked = guard.check_udp_source(source, |_| panic!("asked"));
+        assert!(asked.is_ok());
     }
 }

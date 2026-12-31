@@ -4,10 +4,10 @@ use std::time::Duration;
 
 use concord_common::mesh::{MeshLogin, MeshStatus};
 use concord_common::sync::lock;
-use concord_platform::Platform;
 use tokio::sync::watch;
 
 use super::*;
+use crate::claims::Claims;
 
 #[derive(Debug)]
 pub(crate) enum TunnelGenErr {
@@ -60,7 +60,7 @@ impl SlotDeferred {
 }
 
 impl TailnetSlot {
-    #[cfg(any(test, feature = "test-support"))]
+    #[cfg(test)]
     pub(crate) fn for_test(
         tailnet: Tailnet,
         canonical_dir: PathBuf,
@@ -68,6 +68,7 @@ impl TailnetSlot {
         tasks: Tasks,
     ) -> Self {
         Self::for_mesh(
+            Arc::<crate::testing::TestPlatform>::default(),
             tailnet,
             canonical_dir,
             receipts,
@@ -77,6 +78,7 @@ impl TailnetSlot {
     }
 
     pub(crate) fn for_mesh(
+        platform: Arc<dyn Platform>,
         tailnet: Tailnet,
         canonical_dir: PathBuf,
         receipts: DirReceipts,
@@ -84,6 +86,7 @@ impl TailnetSlot {
         events: watch::Sender<u64>,
     ) -> Self {
         Self::with_state(
+            platform,
             tailnet,
             SlotPhase::Staged {
                 authority: Authority::Own,
@@ -95,10 +98,16 @@ impl TailnetSlot {
         )
     }
 
-    pub(crate) fn stopped(receipts: DirReceipts, tasks: Tasks, events: watch::Sender<u64>) -> Self {
+    pub(crate) fn stopped(
+        platform: Arc<dyn Platform>,
+        receipts: DirReceipts,
+        tasks: Tasks,
+        events: watch::Sender<u64>,
+    ) -> Self {
         let mut tailnet = Tailnet::ephemeral();
         tailnet.settle();
         Self::with_state(
+            platform,
             tailnet,
             SlotPhase::Stopped {
                 authority: Authority::Own,
@@ -111,6 +120,7 @@ impl TailnetSlot {
     }
 
     fn with_state(
+        platform: Arc<dyn Platform>,
         tailnet: Tailnet,
         phase: SlotPhase,
         canonical_dir: PathBuf,
@@ -131,6 +141,7 @@ impl TailnetSlot {
         };
         let view = ArcSwap::from_pointee(state.view());
         Self(Arc::new(SlotInner {
+            platform,
             state: Mutex::new(state),
             view,
             store,
@@ -393,7 +404,7 @@ impl TailnetSlot {
         Arc::ptr_eq(&self.0, &other.0)
     }
 
-    pub(crate) fn link_changed(&self, platform: &dyn Platform) {
+    pub(crate) fn link_changed(&self) {
         let launch = match &lock(&self.0.state).phase {
             SlotPhase::Active {
                 launch: Some(launch),
@@ -404,8 +415,32 @@ impl TailnetSlot {
         if let Some(launch) = launch {
             launch.link_changed();
         }
-        let links = platform.local_prefixes();
+        let links = self.0.platform.local_prefixes();
         let _ = self.apply(SlotEvent::RefreshLinks { links: &links });
+    }
+
+    /// The device may join or leave a network without a word from the host.
+    pub(crate) fn judged<T>(
+        &self,
+        judge: impl Fn(&Arc<PublishedView>) -> T,
+        on_links: impl FnOnce(&Claims, &T) -> bool,
+    ) -> T {
+        let view = self.0.view.load();
+        let verdict = judge(&view);
+        let claims = &view.snapshot.claims;
+        if on_links(claims, &verdict) {
+            let links = self.0.platform.local_prefixes();
+            if !claims.on_networks_of(&links) {
+                let _ = self.apply(SlotEvent::RefreshLinks { links: &links });
+                return judge(&self.0.view.load());
+            }
+        }
+        verdict
+    }
+
+    pub(crate) fn view_for(&self, ips: impl IntoIterator<Item = IpAddr>) -> Arc<PublishedView> {
+        let mut ips = ips.into_iter();
+        self.judged(Arc::clone, |claims, _| ips.any(|ip| claims.offered(ip)))
     }
 
     /// This generation's ready stack when `permit`'s view names it; `None` while only a later

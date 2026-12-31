@@ -34,6 +34,7 @@ impl Mesh {
         let (slot, guard) = matching.unwrap_or_else(|| {
             let tailnet = Tailnet::from_store(make_store());
             let slot = TailnetSlot::for_mesh(
+                self.platform.clone(),
                 tailnet,
                 canonical_dir.to_path_buf(),
                 self.inner.receipts.clone(),

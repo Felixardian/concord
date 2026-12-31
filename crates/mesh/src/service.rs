@@ -118,7 +118,12 @@ impl Mesh {
         let id = NEXT_MESH_ID.fetch_add(1, Ordering::Relaxed);
         let receipts = DirReceipts::default();
         let changes = watch::Sender::new(0);
-        let active = TailnetSlot::stopped(receipts.clone(), tasks.clone(), changes.clone());
+        let active = TailnetSlot::stopped(
+            platform.clone(),
+            receipts.clone(),
+            tasks.clone(),
+            changes.clone(),
+        );
         Arc::new(Mesh {
             platform,
             tasks,
@@ -200,6 +205,7 @@ impl Mesh {
         let slot = spec.as_ref().map_or_else(
             || {
                 TailnetSlot::stopped(
+                    self.platform.clone(),
                     self.inner.receipts.clone(),
                     self.tasks.clone(),
                     self.inner.changes.clone(),
@@ -375,7 +381,6 @@ impl Mesh {
             slot,
             dialer_proxy: (!config.dialer_proxy.is_empty())
                 .then(|| Arc::from(config.dialer_proxy.as_str())),
-            platform: self.platform.clone(),
             info: OutboundInfo {
                 name: Arc::from(TAILSCALE),
                 kind: OutboundKind::Tailscale,

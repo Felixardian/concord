@@ -40,6 +40,18 @@ impl Platform for IosPlatform {
     fn fd_pressure(&self) -> bool {
         self.pressure.should_block()
     }
+
+    fn is_local_ip(&self, ip: IpAddr) -> bool {
+        self.native.is_local_ip(ip)
+    }
+
+    fn local_prefixes(&self) -> Vec<(IpAddr, u8)> {
+        self.native.lan_prefixes()
+    }
+
+    fn network_changed(&self) {
+        self.native.network_changed();
+    }
 }
 
 #[cfg(test)]
@@ -54,5 +66,15 @@ mod tests {
             let found = platform.loopback_interface(dest).unwrap();
             assert!(found.addrs.contains(&dest), "{found:?}");
         }
+    }
+
+    #[test]
+    fn the_devices_own_networks_are_those_of_its_lans() {
+        let platform = IosPlatform::new();
+        let links = platform.local_prefixes();
+        assert_eq!(links, NativePlatform::new().lan_prefixes());
+        assert!(!links.iter().any(|(addr, _)| addr.is_loopback()));
+        assert!(platform.is_local_ip("127.0.0.1".parse().unwrap()));
+        assert!(!platform.is_local_ip("203.0.113.1".parse().unwrap()));
     }
 }

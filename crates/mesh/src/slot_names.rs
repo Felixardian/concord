@@ -120,19 +120,28 @@ impl MeshClaims for TailnetSlot {
     }
 
     fn addr(&self, ip: IpAddr) -> Option<Arc<str>> {
-        self.0.view.load().addr(ip)
+        self.judged(
+            |view| view.addr(ip),
+            |claims, held| claims.hangs_on_links(ip, held.is_some()),
+        )
     }
 
     fn subnet(&self, ip: IpAddr) -> Option<Arc<str>> {
-        self.0.view.load().subnet(ip)
+        self.judged(
+            |view| view.subnet(ip),
+            |claims, held| claims.hangs_on_links(ip, held.is_some()),
+        )
     }
 
     fn has_subnets(&self) -> bool {
-        self.0.view.load().has_subnets()
+        self.judged(
+            |view| view.has_subnets(),
+            |claims, has| !has && !claims.left_out().is_empty(),
+        )
     }
 
     fn outside(&self, ip: IpAddr) -> bool {
-        self.view().outside(ip)
+        self.view_for([ip]).outside(ip)
     }
 
     async fn place(
@@ -150,7 +159,7 @@ impl MeshClaims for TailnetSlot {
             Err(NameErr::Unanswered(err)) => return Some(Err(err)),
             Err(_) => return None,
         };
-        let view = self.view();
+        let view = self.view_for(ips.v4.iter().chain(&ips.v6).copied());
         let outside = ips.v4.iter().chain(&ips.v6).all(|ip| view.outside(*ip));
         Some(Ok(Placed { ips, outside }))
     }

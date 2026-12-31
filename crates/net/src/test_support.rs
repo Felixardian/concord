@@ -73,6 +73,14 @@ impl Platform for FakePlatform {
     fn fd_pressure(&self) -> bool {
         self.pressure.load(Ordering::Relaxed)
     }
+
+    fn is_local_ip(&self, _ip: IpAddr) -> bool {
+        false
+    }
+
+    fn local_prefixes(&self) -> Vec<(IpAddr, u8)> {
+        Vec::new()
+    }
 }
 
 pub async fn connect(addr: SocketAddr) -> TcpStream {

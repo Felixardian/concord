@@ -643,8 +643,10 @@ paths, fields, status codes, `Authorization: Bearer` secret and CORS. The differ
   rather than run without the lock. Its connections run on Concord's own IP stack, as WireGuard's do, which answers a
   peer's ping of the node.
   MagicDNS names, split-DNS suffixes, tailnet IPs (those of Tailscale Services too, whatever `accept-routes`
-  says) and accepted subnet routes (excluding routes that overlap the device's own local interface subnets;
-  `accept-routes` defaults to `false`) are claimed ahead of routing mode (`rule`, `global`, `direct`) and rules.
+  says) and accepted subnet routes (excluding routes that overlap the device's own local interface subnets:
+  on a phone those of its Wi-Fi, Ethernet or hotspot, not of a cellular link that has no broadcast; a connection or
+  UDP flow already open keeps its way when the device joins such a network; `accept-routes` defaults to `false`) are
+  claimed ahead of routing mode (`rule`, `global`, `direct`) and rules.
   `exit-node-allow-lan-access` is saved with the login and does not change where traffic goes: with an exit node in
   use, a LAN address sent to `TAILSCALE` leaves through it, so a `DIRECT` rule is what keeps the LAN direct.
   A tailnet name decides who resolves it, and the addresses it resolves to decide who carries it: with no exit node

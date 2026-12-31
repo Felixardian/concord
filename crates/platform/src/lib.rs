@@ -171,14 +171,10 @@ pub trait Platform: Send + Sync + 'static {
     }
 
     /// Whether `ip` is assigned to any interface of this machine.
-    fn is_local_ip(&self, _ip: IpAddr) -> bool {
-        false
-    }
+    fn is_local_ip(&self, ip: IpAddr) -> bool;
 
     /// Address prefixes of the device's own non-excluded interfaces.
-    fn local_prefixes(&self) -> Vec<(IpAddr, u8)> {
-        Vec::new()
-    }
+    fn local_prefixes(&self) -> Vec<(IpAddr, u8)>;
 
     /// Interfaces that never count as the default one, such as the TUN device.
     fn set_excluded_interfaces(&self, _names: Vec<String>) {}

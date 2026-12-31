@@ -8,6 +8,7 @@ use concord_common::mesh::MeshState;
 #[cfg(test)]
 use concord_common::sync::lock;
 use concord_common::{DialEnv, SockOpts, Tasks};
+use concord_platform::Platform;
 use concord_tailscale::Digest;
 use tokio::sync::{Notify, Semaphore, watch};
 use tokio_util::sync::CancellationToken;
@@ -479,8 +480,12 @@ impl SlotState {
                 if !self.phase.is_active() {
                     return StepOutcome::rejected();
                 }
-                self.tailnet.refresh_links(links);
-                StepOutcome::plain(ApplyResult::Applied, SlotEffect::Republish)
+                let effect = if self.tailnet.refresh_links(links) {
+                    SlotEffect::Republish
+                } else {
+                    SlotEffect::None
+                };
+                StepOutcome::plain(ApplyResult::Applied, effect)
             }
             SlotEvent::Fail { generation, reason } => self.apply_fail(generation, reason),
             SlotEvent::ConfigureStopped { lease } => self.apply_configure_stopped(lease),
@@ -491,6 +496,7 @@ impl SlotState {
 }
 
 struct SlotInner {
+    platform: Arc<dyn Platform>,
     state: Mutex<SlotState>,
     view: ArcSwap<PublishedView>,
     store: Arc<crate::remembered::SuffixStore>,

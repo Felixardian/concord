@@ -29,6 +29,13 @@ impl NativePlatform {
         netinfo::without_tun(servers, &sync::read(&self.tun_dns))
     }
 
+    /// `local_prefixes` for a phone: only of interfaces on a LAN. A carrier numbers its link from
+    /// private ranges too, and a subnet route that overlaps one is still wanted there.
+    #[cfg(unix)]
+    pub fn lan_prefixes(&self) -> Vec<(IpAddr, u8)> {
+        self.tables().lan_prefixes()
+    }
+
     fn tables(&self) -> Arc<netinfo::Tables> {
         self.tables.get(|| {
             let excluded = sync::read(&self.excluded).clone();
