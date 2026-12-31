@@ -10,10 +10,10 @@ use std::time::Duration;
 use async_trait::async_trait;
 use concord_common::HttpFacts;
 use concord_common::intercept::{
-    ConnMark, ConnTag, HeldConn, InterceptFlow, Route, RuleLabel, UpstreamRequest,
+    ConnTag, HeldConn, InterceptFlow, Route, RuleLabel, UpstreamRequest,
 };
 use concord_common::sync::lock;
-use concord_common::{BoxStream, Tasks};
+use concord_common::{BoxStream, Decryption, Tasks, Undecrypted};
 use hyper::client::conn::{http1 as client1, http2 as client2};
 use hyper::server::conn::{http1 as server1, http2 as server2};
 use hyper::service::service_fn;
@@ -125,6 +125,12 @@ struct Activity {
     done: Notify,
 }
 
+impl Activity {
+    fn never_began(&self) -> bool {
+        self.inflight.load(Ordering::Acquire) == 0 && lock(&self.last).is_none()
+    }
+}
+
 pub(crate) struct ActivityGuard(Arc<Activity>);
 
 impl Drop for ActivityGuard {
@@ -222,23 +228,24 @@ impl Session {
 
     /// Lists the connection `connect` opened as one requests are decrypted on.
     pub fn decrypted(&self) {
-        self.mark(ConnMark::Decrypted);
-    }
-
-    /// Lists it as one whose client refused the certificate.
-    pub fn refused(&self) {
-        self.mark(ConnMark::Refused);
-    }
-
-    fn mark(&self, mark: ConnMark) {
-        if let Some(held) = lock(&self.held).take() {
-            held.release(mark);
+        if let Some(held) = lock(&self.held).as_ref() {
+            held.release(Some(Decryption::Decrypted));
         }
     }
 
+    pub fn failed(&self, why: Undecrypted) {
+        self.let_go(Some(Decryption::Failed(why)));
+    }
+
     pub fn release(&self) {
+        self.let_go(None);
+    }
+
+    fn let_go(&self, decryption: Option<Decryption>) {
         *lock(&self.ready) = None;
-        self.mark(ConnMark::Plain);
+        if let Some(held) = lock(&self.held).take() {
+            held.release(decryption);
+        }
     }
 
     fn tls_client(
@@ -470,7 +477,7 @@ impl Session {
         S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
     {
         self.carry(io, h2).await;
-        self.finish();
+        self.finish(false);
     }
 
     /// [`serve`](Self::serve), also ended, relays included, once the CA it decrypts under is
@@ -483,8 +490,8 @@ impl Session {
     ) where
         S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
     {
-        self.carry(io, h2).with_cancellation_token(retired).await;
-        self.finish();
+        let carried = self.carry(io, h2).with_cancellation_token(retired).await;
+        self.finish(carried.is_none());
     }
 
     /// Drives the connection, then waits for the hijacked ones (WebSockets) still being relayed.
@@ -537,7 +544,14 @@ impl Session {
         }
     }
 
-    fn finish(&self) {
+    fn finish(&self, retired: bool) {
+        let ended_here = retired || self.core.replaced.is_cancelled() || self.ended.is_cancelled();
+        if !ended_here
+            && self.activity.never_began()
+            && let Some(held) = lock(&self.held).as_ref()
+        {
+            held.no_request();
+        }
         self.ended.cancel();
         lock(&self.pool).clear();
         self.release();

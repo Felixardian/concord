@@ -5,7 +5,7 @@ use std::time::Duration;
 use concord_common::sync::lock;
 use concord_common::{
     Address, BoxStream, CoreEvent, EventSink, FlowHandler as _, FlowMeta, InboundInfo, InboundKind,
-    Network, Special,
+    Network, Special, Undecrypted,
 };
 use concord_net::LoopbackGuard;
 use tokio::io::{AsyncReadExt, AsyncWriteExt, DuplexStream};
@@ -37,12 +37,16 @@ impl ConnInterceptor for Hears {
         if self.takes {
             return Offer::Serve(Box::pin(async move { drop(stream) }));
         }
-        let head = head.into();
-        Offer::Declined { stream, head }
+        Offer::Declined {
+            stream,
+            head: head.into(),
+            why: None,
+        }
     }
 
-    fn server_spoke_first(&self, _: &InterceptFlow) {
+    fn server_spoke_first(&self, _: &InterceptFlow) -> Option<Undecrypted> {
         self.server_first.fetch_add(1, Ordering::Relaxed);
+        Some(Undecrypted::ServerFirst)
     }
 
     fn drop_quic(&self, _: &InterceptFlow) -> bool {

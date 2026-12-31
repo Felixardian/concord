@@ -10,7 +10,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 
 use crate::capture::BodyPart;
-use crate::limits::{PRESSURE_NO_BODIES, PRESSURE_NO_SCRIPTS, PRESSURE_NONE, PRESSURE_RELAY};
+use crate::limits::{PRESSURE_NO_SCRIPTS, PRESSURE_NONE, PRESSURE_RELAY};
 use crate::script::testkit::{FakeRuntime, granted_program, sync_program};
 use crate::script::{
     EVENT_ENGINE_STARTED, EVENT_NETWORK_CHANGED, ScriptError, ScriptProgram, ScriptResponse,
@@ -287,7 +287,7 @@ async fn a_script_runs_only_on_the_heads_its_conditions_match() {
 }
 
 #[tokio::test]
-async fn pressure_sheds_scripts_then_bodies_then_the_relay() {
+async fn pressure_sheds_scripts_then_bodies_and_new_connections() {
     let counted = Arc::new(AtomicUsize::new(0));
     let program = {
         let counted = counted.clone();
@@ -322,7 +322,7 @@ async fn pressure_sheds_scripts_then_bodies_then_the_relay() {
     );
     assert_eq!(counted.load(Ordering::SeqCst), 1, "scripts are paused");
 
-    rig.mitm.set_pressure(PRESSURE_NO_BODIES);
+    rig.mitm.set_pressure(PRESSURE_RELAY);
     let request = client.request("POST", "/c", &[], "hello world");
     assert!(
         client
@@ -330,10 +330,9 @@ async fn pressure_sheds_scripts_then_bodies_then_the_relay() {
             .await
             .unwrap()
             .text()
-            .ends_with("|hello world")
+            .ends_with("|hello world"),
+        "an open connection goes on without its bodies"
     );
-
-    rig.mitm.set_pressure(PRESSURE_RELAY);
     assert!(
         !rig.mitm
             .engine()
@@ -2458,7 +2457,7 @@ async fn body_rewrite_to_script_handoff_respects_limits_buffer_and_pressure() {
     );
     assert_eq!(lock(&seen).len(), count_before);
 
-    rig.mitm.set_pressure(PRESSURE_NO_BODIES);
+    rig.mitm.set_pressure(PRESSURE_RELAY);
     let req = client.request("POST", "/same", &[], "hello foo");
     assert_eq!(
         client.send(req).await.unwrap().text(),

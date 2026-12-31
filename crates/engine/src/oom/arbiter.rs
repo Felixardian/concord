@@ -1,14 +1,13 @@
 //! The process's memory pressure: the host's signals and the watchdog's reading, published as
 //! one value while the engine's lifetime is open.
 
-use std::num::NonZeroU8;
 use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 
 use concord_common::Tasks;
 use concord_common::pressure::{MemoryPressure, PressurePublisher};
 use concord_common::sync::lock;
-use concord_mitm::{PRESSURE_NO_BODIES, PRESSURE_NO_SCRIPTS, PRESSURE_NONE, PRESSURE_RELAY};
+use concord_mitm::{PRESSURE_NO_SCRIPTS, PRESSURE_NONE, PRESSURE_RELAY};
 use tokio::sync::Notify;
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
@@ -17,24 +16,25 @@ use crate::engine::{Claim, Lifecycle, MitmService};
 
 const PRESSURE_HOLD: Duration = Duration::from_secs(60);
 
-fn host_to_pool_pressure(level: u8) -> MemoryPressure {
+/// What a host reports as `core.setPressure` takes it.
+fn reported(level: i32) -> MemoryPressure {
     match level {
-        PRESSURE_NONE | PRESSURE_NO_SCRIPTS => MemoryPressure::None,
-        PRESSURE_NO_BODIES => MemoryPressure::Warning,
-        PRESSURE_RELAY..=u8::MAX => MemoryPressure::Critical,
+        ..=0 => MemoryPressure::None,
+        1 => MemoryPressure::Warning,
+        2.. => MemoryPressure::Critical,
     }
 }
 
-fn watchdog_to_mitm_level(level: MemoryPressure) -> u8 {
+fn to_mitm_level(level: MemoryPressure) -> u8 {
     match level {
         MemoryPressure::None => PRESSURE_NONE,
-        MemoryPressure::Warning => PRESSURE_NO_BODIES,
+        MemoryPressure::Warning => PRESSURE_NO_SCRIPTS,
         MemoryPressure::Critical => PRESSURE_RELAY,
     }
 }
 
 struct HostHold {
-    level: NonZeroU8,
+    level: MemoryPressure,
     timer: CancellationToken,
 }
 
@@ -51,14 +51,18 @@ pub(super) struct Levels {
 }
 
 impl Levels {
-    fn host_level(&self) -> u8 {
-        self.host.as_ref().map_or(0, |hold| hold.level.get())
+    fn host_level(&self) -> MemoryPressure {
+        self.host
+            .as_ref()
+            .map_or(MemoryPressure::None, |hold| hold.level)
     }
 
     /// Holds `level` until its timer, which the returned token stops, lets it go; a signal below
     /// the level held changes nothing.
-    fn hold_host(&mut self, level: u8) -> Option<CancellationToken> {
-        let level = NonZeroU8::new(level).filter(|level| level.get() >= self.host_level())?;
+    fn hold_host(&mut self, level: MemoryPressure) -> Option<CancellationToken> {
+        if level == MemoryPressure::None || level < self.host_level() {
+            return None;
+        }
         let timer = CancellationToken::new();
         self.host = Some(HostHold {
             level,
@@ -67,12 +71,8 @@ impl Levels {
         Some(timer)
     }
 
-    fn effective_pool(&self) -> MemoryPressure {
-        host_to_pool_pressure(self.host_level()).max(self.watchdog)
-    }
-
-    fn effective_mitm(&self) -> u8 {
-        self.host_level().max(watchdog_to_mitm_level(self.watchdog))
+    fn effective(&self) -> MemoryPressure {
+        self.host_level().max(self.watchdog)
     }
 }
 
@@ -112,7 +112,7 @@ impl PressureArbiter {
         if self.has_budget && levels.watchdog < MemoryPressure::Critical {
             return PRESSURE_NONE;
         }
-        levels.effective_mitm()
+        to_mitm_level(levels.effective())
     }
 
     pub(super) fn wake(&self) -> &Arc<Notify> {
@@ -128,7 +128,7 @@ impl PressureArbiter {
     }
 
     fn publish_locked(&self, levels: &Levels) {
-        self.publisher.set(levels.effective_pool());
+        self.publisher.set(levels.effective());
         self.mitm.apply_effective_pressure(self.mitm_level(levels));
     }
 
@@ -149,7 +149,7 @@ impl PressureArbiter {
 
     pub(crate) fn install_mitm<T>(&self, swap: impl FnOnce(u8) -> T) -> T {
         let levels = lock(&self.levels);
-        self.publisher.set(levels.effective_pool());
+        self.publisher.set(levels.effective());
         swap(self.mitm_level(&levels))
     }
 
@@ -177,12 +177,8 @@ impl PressureArbiter {
         self.write_watchdog_locked(&mut levels, MemoryPressure::None);
     }
 
-    pub(crate) fn set_host_with_actions(
-        self: &Arc<Self>,
-        level: i32,
-        on_high_pressure: impl FnOnce(),
-    ) {
-        let level = u8::try_from(level.clamp(0, PRESSURE_RELAY.into())).unwrap_or(0);
+    pub(crate) fn set_host_with_actions(self: &Arc<Self>, level: i32, on_pressure: impl FnOnce()) {
+        let level = reported(level);
         let held = {
             let mut levels = lock(&self.levels);
             if !self.life.is_open() {
@@ -198,8 +194,8 @@ impl PressureArbiter {
             self.tasks
                 .spawn_to_end(run_host_hold_timer(Arc::downgrade(self), deadline, stop));
         }
-        if level >= PRESSURE_NO_BODIES {
-            on_high_pressure();
+        if level != MemoryPressure::None {
+            on_pressure();
         }
     }
 }

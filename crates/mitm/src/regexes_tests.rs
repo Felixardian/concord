@@ -15,7 +15,7 @@ fn short_memory_keeps_no_regex_of_any_section() {
     assert!(new.get(&ad).is_some());
     assert!(new.get(&bad).is_none());
 
-    assert!(pressure.set(PRESSURE_NO_BODIES));
+    assert!(pressure.set(PRESSURE_RELAY));
     pool.shed();
     assert_eq!(Arc::strong_count(&running), 1);
     assert!(running.is_match("ad").unwrap());

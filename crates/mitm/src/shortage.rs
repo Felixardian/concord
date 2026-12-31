@@ -5,12 +5,12 @@ use std::hash::Hash;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use concord_common::Undecrypted;
 use concord_common::sync::lock;
 use tokio::time::Instant;
 
 use crate::rules::BodyRewrite;
 use crate::script::ScriptError;
-use crate::undecrypted::Undecrypted;
 
 const TELL_AGAIN: Duration = Duration::from_secs(60);
 

@@ -3,9 +3,9 @@ use std::sync::atomic::Ordering;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use concord_common::{
-    Change, ConnEnd, ConnFailure, ConnRecord, ConnStep, ConnTiming, DnsRecord, EndReason, Excerpt,
-    FailureKind, FindProcessMode as EngineLookup, LogLevel as EngineLevel,
-    Network as EngineNetwork, Origin, StateChange, TunnelMode as EngineMode,
+    Change, ConnEnd, ConnFailure, ConnRecord, ConnStep, ConnTiming, Decryption, DnsRecord,
+    EndReason, Excerpt, FailureKind, FindProcessMode as EngineLookup, LogLevel as EngineLevel,
+    Network as EngineNetwork, Origin, StateChange, TunnelMode as EngineMode, Undecrypted,
 };
 use concord_engine::{
     DelayRecord as EngineDelay, Failure, GeneralView, MatchedRule, Need, NodeStateView,
@@ -14,12 +14,13 @@ use concord_engine::{
 };
 use concord_proto::ApiError;
 use concord_proto::types::{
-    Capabilities, ChangeOrigin, ConnectionEnd, ConnectionEndReason, ConnectionFailure,
-    ConnectionFailureKind, ConnectionInfo, ConnectionTiming, CoreEvent, DelayRecord, DnsEntry,
-    DnsQueryResult, DnsQuestion, DnsRecord as WireRecord, FaultReason, FaultService, Features,
-    FindProcessMode, GeneralState, ListParams, LogLevel, Network, ProviderInfo, ProviderKind,
-    ProxyState, RuleMatch, RuleNeed, ServiceFault, StateChangeKind, TunState, TunnelMode,
-    UnknownRule, UrlHealth, UsageBatch, UsageEntry, Warning, WarningSubject,
+    Capabilities, ChangeOrigin, ConnectionDecryption, ConnectionEnd, ConnectionEndReason,
+    ConnectionFailure, ConnectionFailureKind, ConnectionInfo, ConnectionTiming, CoreEvent,
+    DecryptionOutcome, DelayRecord, DnsEntry, DnsQueryResult, DnsQuestion, DnsRecord as WireRecord,
+    FaultReason, FaultService, Features, FindProcessMode, GeneralState, ListParams, LogLevel,
+    Network, ProviderInfo, ProviderKind, ProxyState, RuleMatch, RuleNeed, ServiceFault,
+    StateChangeKind, TunState, TunnelMode, UnknownRule, UrlHealth, UsageBatch, UsageEntry, Warning,
+    WarningSubject,
 };
 use serde_json::Value;
 
@@ -312,8 +313,9 @@ pub fn connection_info(record: &ConnRecord) -> ConnectionInfo {
         rematch_name: some(&meta.rematch_name),
         special_rules: some(&meta.special_rules),
         special_proxy: some(&meta.special_proxy),
-        mitm: record.mitm.load(Ordering::Relaxed),
-        mitm_refused: record.mitm_refused.load(Ordering::Relaxed),
+        mitm: record.is_decrypted(),
+        mitm_refused: record.decryption.get() == Some(&Decryption::Failed(Undecrypted::Refused)),
+        decryption: record.decryption.get().map(connection_decryption),
         chains: record.chains.iter().map(ToString::to_string).collect(),
         provider_chains: record
             .provider_chains
@@ -361,6 +363,19 @@ pub fn connection_end(id: u64, end: &ConnEnd) -> ConnectionEnd {
         },
         ended_at: unix_millis(end.at),
         message: end.message.clone(),
+        no_request: end.no_request,
+    }
+}
+
+fn connection_decryption(decryption: &Decryption) -> ConnectionDecryption {
+    let (outcome, why) = match decryption {
+        Decryption::Decrypted => (DecryptionOutcome::Decrypted, None),
+        Decryption::Relayed(why) => (DecryptionOutcome::Relayed, Some(why)),
+        Decryption::Failed(why) => (DecryptionOutcome::Failed, Some(why)),
+    };
+    ConnectionDecryption {
+        outcome,
+        reason: why.map(|why| why.wire_name().to_string()),
     }
 }
 
@@ -769,6 +784,40 @@ mod tests {
             value["inboundType"].is_string(),
             "the inbound kind is real data"
         );
+    }
+
+    #[test]
+    fn a_decryption_is_told_with_its_reason_and_beside_the_older_flags() {
+        for (decryption, told, mitm, refused) in [
+            (None, json!(null), false, false),
+            (
+                Some(Decryption::Decrypted),
+                json!({"outcome": "decrypted"}),
+                true,
+                false,
+            ),
+            (
+                Some(Decryption::Relayed(Undecrypted::ServerFirst)),
+                json!({"outcome": "relayed", "reason": "server_first"}),
+                false,
+                false,
+            ),
+            (
+                Some(Decryption::Failed(Undecrypted::Refused)),
+                json!({"outcome": "failed", "reason": "refused"}),
+                false,
+                true,
+            ),
+        ] {
+            let record = record("example.com", None);
+            if let Some(decryption) = decryption {
+                record.decryption.set(decryption).unwrap();
+            }
+            let value = serde_json::to_value(connection_info(&record)).unwrap();
+            assert_eq!(value["decryption"], told);
+            assert_eq!(value["mitm"] == json!(true), mitm, "{told}");
+            assert_eq!(value["mitmRefused"] == json!(true), refused, "{told}");
+        }
     }
 
     #[test]

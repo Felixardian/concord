@@ -586,7 +586,7 @@ async fn mitm_captures_the_exchanges_of_a_decrypted_connection() {
         .engine
         .connections()
         .into_iter()
-        .find(|record| record.mitm.load(Ordering::SeqCst))
+        .find(|record| record.is_decrypted())
         .expect("no connection is marked as decrypted");
     let id = decrypted.id.clone();
     let mut list = None;
@@ -669,7 +669,7 @@ async fn mitm_lists_the_requests_it_answers_or_the_rules_reject() {
         .iter()
         .filter_map(|event| match event {
             CoreEvent::Request(record)
-                if record.mitm.load(Ordering::SeqCst)
+                if record.is_decrypted()
                     && record.chains.iter().map(|c| c.as_ref()).eq(["REJECT"]) =>
             {
                 Some(record.clone())

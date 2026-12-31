@@ -121,14 +121,14 @@ async fn mitm_rebuild_inherits_arbiter_pressure_without_resurrecting_or_downgrad
     let dir3 = tempfile::tempdir().unwrap();
     let fx = EngineFixture::new_async().await;
     fx.engine.set_pressure(3);
-    assert_eq!(fx.engine.mitm().pressure(), 3);
+    assert_eq!(fx.engine.mitm().pressure(), 2);
 
     fx.engine.set_pressure(1);
     fx.engine
         .init_async(dir2.path().to_str().unwrap(), 0)
         .await
         .unwrap();
-    assert_eq!(fx.engine.mitm().pressure(), 3);
+    assert_eq!(fx.engine.mitm().pressure(), 2);
 
     tokio::time::pause();
     tokio::time::advance(Duration::from_secs(61)).await;

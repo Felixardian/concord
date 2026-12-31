@@ -54,7 +54,7 @@ impl SetUp {
             Ok((Direction::Download, first)) => {
                 self.greeting = Bytes::from(first);
                 if let Some(slot) = inner.interceptor.load_full() {
-                    slot.0.server_spoke_first(&asked);
+                    self.undecrypted = slot.0.server_spoke_first(&asked);
                 }
             }
             Ok((Direction::Upload, first)) => {
@@ -65,9 +65,10 @@ impl SetUp {
                         session.await;
                         return None;
                     }
-                    Offer::Declined { stream, head } => {
+                    Offer::Declined { stream, head, why } => {
                         self.stream = stream;
                         self.head = head;
+                        self.undecrypted = why;
                     }
                     Offer::Silent { stream } => self.stream = stream,
                 }

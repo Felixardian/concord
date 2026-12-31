@@ -265,6 +265,7 @@ Fixed MITM certificate and connection limits:
 - A decrypted HTTP/1.1 or HTTP/2 client connection is closed after `30 s` with no request under way; a request head still arriving counts as idle, so a client sending one slowly is closed too. HTTP/2 connections used to stay open up to `5 min` idle; a client opens a new one when it next sends a request.
 - A decrypted connection with a request under way is not closed for lack of progress, since a silent long poll or event stream looks the same as a stalled one. It holds its `max-sessions` slot until either side or MITM ends it; connections past the limit are relayed undecrypted. A connection still waiting for its server holds no slot.
 - A connection to a host under `hostname` that is not decrypted, one whose client sends a server name that is not listed included, is logged with the host and the reason, once a minute for each pair, with how many more there were; with `256` pairs remembered, a new one may have the others logged again sooner. A client that refuses the certificate is logged each time. One that the rules reject is logged by the rules alone, and one left out by `sources`, or with decryption off, is not logged.
+- `connection.watch` and `connection.list` give a decrypted connection, and one logged as above, a `decryption`: `decrypted`, `relayed` when it was passed on as it came, or `failed` when it was closed instead. The last two have a `reason`: `pressure`, `sessions`, `untrusted`, `silent`, `server_first`, `foreign`, `malformed`, `protocol`, `unlisted`, `cut` or `unaccepted` for one passed on, `refused`, `unfinished`, `unsigned` or `untrusted` for one closed; more may be added. `decrypted` also takes in the plain HTTP connections MITM serves and one the rules reject once its request is read. A connection whose server could not be reached has only its `failure`. A decrypted connection whose client leaves, or sits idle for `30 s`, without sending a request ends with `noRequest`, as one an app opened ahead of need does and one an app gave up on; one that a new profile, a replaced CA or the core itself closes does not. Two are not told of: QUIC that `auto-quic-block: false` lets through has no `decryption`, and where the rules must read a request to choose a route, a connection that sends none is never dialed and so not listed.
 - `$httpClient` follows up to `20` redirects, as browsers do, turning only a `POST` into a `GET` on `301` and `302`; its `timeout` (default `5 s`) bounds the whole request, the upstream TLS handshake included. A `timeout` below `300` is in seconds, as in Surge; `300` or more is in milliseconds, as in Loon.
 
 ### MITM In An iOS Packet Tunnel
@@ -300,7 +301,7 @@ What the process takes as a whole is held in two steps:
 | Memory in use | What happens | Until |
 | --- | --- | --- |
 | `40 MiB` | Caches are released, and new connections are relayed as they came, with a warning that names the host. Those decrypted already go on, with their rewrites and scripts | Below `40 MiB` |
-| `45 MiB` | The memory watchdog closes every connection and raises pressure level `3` below | Below `40 MiB` |
+| `45 MiB` | The memory watchdog closes every connection and raises pressure level `2` below | Below `40 MiB` |
 
 Both follow from the 50 MiB and the watchdog's safety margin of 5 MiB. A connection relayed in either step, or past
 `max-sessions`, stays so for as long as it lasts: no rewrite, mock or HTTP script acts on it, those that reject
@@ -311,13 +312,19 @@ system's pressure asks for one, so connections decrypted already can take memory
 connection past both `max-sessions` and `40 MiB` is reported as undecrypted for want of memory.
 
 MITM memory pressure levels, reported by the host through `core.setPressure` or raised by the memory watchdog (in an iOS
-Packet Tunnel only level `3`, and only by the watchdog); each level adds to the ones below it, and new work runs again
-once the level is back down. A level the host reports holds for 60 s from the last such report; a lower one, `0`
-included, does not lift it sooner.
+Packet Tunnel only level `2`, and only by the watchdog); the second adds to the first, and new work runs again once the
+level is back down. A level the host reports holds for 60 s from the last such report; a lower one, `0` included, does
+not lift it sooner. Anything above `2` is taken as `2`.
 
 - `1`: no HTTP, cron or event script starts, nor one run by hand. An HTTP request or response goes on unchanged, a
   cron or event run is skipped rather than put off, and a script run by hand answers with the reason. `SCRIPT` rules
-  and `dns` scripts run at every level, since skipping one could route around what it rejects.
-- `2`: bodies are not rewritten, and capture keeps none, dropping those it holds. The compiled patterns of the rules are
-  let go, and each is compiled again for every match until the level is back down.
-- `3`: new connections are not intercepted.
+  and `dns` scripts run at every level, since skipping one could route around what it rejects. Bodies are still
+  rewritten and captured, within `body-buffer` and `capture-bytes`.
+- `2`: new connections are not intercepted, so nothing is rewritten or rejected on them. A level the host reports closes
+  no connection: those decrypted already go on without body rewrites. Capture keeps no bodies, dropping those it holds.
+  The compiled patterns of the rules are let go, and each is compiled again for every match until the level is back
+  down.
+
+Either level releases the free buffers in the shared pools, and buffers done with while it lasts do not go back to them.
+A watchdog with `memory-limit` set raises level `1` where it arms, two margins below the limit, and `2` where it
+triggers, one below. Triggering also closes every connection, unless `memory-report-only` is set.

@@ -10,7 +10,8 @@ use std::time::Duration;
 
 use concord_common::sync::lock;
 use concord_common::{
-    Address, CoreEvent, EventSink, FlowHandler as _, FlowMeta, InboundInfo, InboundKind, Network,
+    Address, ConnRecord, CoreEvent, Decryption, EventSink, FlowHandler as _, FlowMeta, InboundInfo,
+    InboundKind, Network, Undecrypted,
 };
 use concord_test_support::eventually;
 use rustls_pki_types::pem::PemObject;
@@ -32,7 +33,10 @@ const ADDRESS: &str = "192.0.2.1";
 const GREETING: &[u8] = b"SSH-2.0-origin\r\n";
 
 #[derive(Default)]
-struct Opened(Mutex<Vec<(String, bool, String)>>);
+struct Opened(
+    Mutex<Vec<(String, bool, String)>>,
+    Mutex<Vec<Arc<ConnRecord>>>,
+);
 
 impl EventSink for Opened {
     fn enabled(&self) -> bool {
@@ -41,7 +45,7 @@ impl EventSink for Opened {
 
     fn publish(&self, event: CoreEvent) {
         if let CoreEvent::Request(record) = event {
-            let mitm = record.mitm.load(std::sync::atomic::Ordering::Relaxed);
+            let mitm = record.is_decrypted();
             let by = format!("{} {}", record.rule_payload, record.chains[0]);
             let meta = &record.meta;
             let named = if meta.host.is_empty() {
@@ -50,6 +54,7 @@ impl EventSink for Opened {
                 &meta.host
             };
             lock(&self.0).push((named.to_string(), mitm, by));
+            lock(&self.1).push(record);
         }
     }
 }
@@ -363,4 +368,101 @@ async fn a_client_whose_server_name_the_rules_reject_is_not_relayed_by_its_addre
         }
     }
     assert!(left.is_empty(), "{left:#?}");
+}
+
+#[tokio::test]
+async fn a_connection_tells_what_decryption_came_to_past_a_reload_and_its_end() {
+    let rig = Rig::start().await;
+    let mut decrypted = rig.shake(rig.open(LISTED), LISTED).await.unwrap();
+    assert_eq!(status(&mut decrypted, "/").await, "200");
+    let mut relayed = rig.silent("ssh.test").await;
+    relayed.read_exact(&mut [0; GREETING.len()]).await.unwrap();
+    let distrusting = ClientConfig::builder()
+        .with_root_certificates(RootCertStore::empty())
+        .with_no_client_auth();
+    let refusing = TlsConnector::from(Arc::new(distrusting))
+        .connect(ServerName::try_from(LISTED).unwrap(), rig.open(LISTED));
+    let refused = timeout(PATIENCE, refusing).await.expect("no handshake");
+    assert!(refused.is_err());
+    let mut outside = rig.open("outside.test");
+    outside.write_all(b"x").await.unwrap();
+
+    let expected = [
+        (LISTED, Some(Decryption::Decrypted)),
+        (
+            "ssh.test",
+            Some(Decryption::Relayed(Undecrypted::ServerFirst)),
+        ),
+        (LISTED, Some(Decryption::Failed(Undecrypted::Refused))),
+        ("outside.test", None),
+    ];
+    let told = || -> Vec<_> {
+        let records = lock(&rig.opened.1);
+        let result = |record: &Arc<ConnRecord>| record.decryption.get().copied();
+        records
+            .iter()
+            .map(|record| (record.meta.host.to_string(), result(record)))
+            .collect()
+    };
+    let is_told = || {
+        let told = told();
+        expected
+            .iter()
+            .all(|(host, result)| told.contains(&((*host).to_string(), *result)))
+    };
+    assert!(eventually(is_told).await, "{:?}", told());
+    rig.engine.host_setup(setup_request()).await.unwrap();
+    assert!(is_told(), "{:?}", told());
+    drop((decrypted, relayed, outside));
+    let ended = || {
+        lock(&rig.opened.1)
+            .iter()
+            .all(|record| record.end().is_some())
+    };
+    assert!(eventually(ended).await);
+    assert!(is_told(), "{:?}", told());
+
+    let _idle = rig.shake(rig.open(LISTED), LISTED).await.unwrap();
+    rig.engine.shutdown().await;
+    assert!(eventually(ended).await);
+    let last = lock(&rig.opened.1).last().unwrap().clone();
+    assert!(last.is_decrypted());
+    assert!(!last.end().unwrap().no_request);
+}
+
+#[tokio::test]
+async fn the_connection_relayed_after_its_server_was_tried_tells_why() {
+    let rig = Rig::start().await;
+    let shaken = rig.shake(rig.open("ssh.test"), "ssh.test").await;
+    assert!(shaken.is_none());
+    assert_eq!(*lock(&rig.dialed), ["ssh.test", "ssh.test"]);
+    let told = || {
+        let records = lock(&rig.opened.1);
+        let relayed = records.last().and_then(|record| record.decryption.get());
+        relayed == Some(&Decryption::Relayed(Undecrypted::Unaccepted))
+    };
+    assert!(
+        eventually(told).await,
+        "the relayed connection has no reason"
+    );
+    rig.engine.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_connection_left_undecrypted_and_rejected_by_the_rules_tells_no_result() {
+    for (exit, result) in [
+        ("up", Some(Decryption::Relayed(Undecrypted::Foreign))),
+        ("REJECT", None),
+        ("REJECT-DROP", None),
+    ] {
+        let rig = Rig::ruled(&format!("  - MATCH,{exit}\n")).await;
+        let mut client = rig.open(LISTED);
+        client.write_all(b"neither TLS nor HTTP\r\n").await.unwrap();
+        let opened = || !lock(&rig.opened.1).is_empty();
+        assert!(eventually(opened).await, "{exit}: nothing was listed");
+        let record = lock(&rig.opened.1)[0].clone();
+        assert_eq!(&*record.chains[0], exit);
+        assert_eq!(record.decryption.get().copied(), result, "{exit}");
+        rig.engine.shutdown().await;
+    }
 }

@@ -65,6 +65,12 @@
   which could not reach the Internet. In global mode with `TAILSCALE` selected, clearing the exit node now sends
   traffic `DIRECT`, where connections outside the tailnet were refused before; setting one again brings the selection
   back. Rules and groups that name `TAILSCALE` are not affected.
+- `core.setPressure` has two levels instead of three. `1` stops scripts as before, and now also releases caches. `2` now
+  does what `3` did: new connections are not decrypted, so MITM rules do not act on them. Before, it left out body
+  rewrites and captured bodies, and let go of compiled patterns, but still decrypted new connections. `3` is still
+  accepted and taken as `2`.
+- When the memory watchdog of `memory-limit` arms, two margins below the limit, only scripts stop. Body rewrites and
+  captured bodies stopped there too, and now go on until it triggers.
 
 ### Features
 
@@ -98,6 +104,8 @@
 - A module can name the User-Agent of its downloads with `user-agent`.
 - Hosts can give `source.whole` a `sha256` in `config.apply`. A file without that digest is refused, and the config in
   force stays.
+- With MITM on, a connection says in `decryption` whether it was decrypted, passed on undecrypted or closed, and why.
+  One that was decrypted and ended before its client sent a request ends with `noRequest`.
 - `provider.list` and `provider.get` say in `loadError` why a rule set has never loaded, and in `fromModule` that a MITM
   module brought it.
 - `provider.get`, `provider.update` and `provider.sideLoad` take a `type` of `proxy` or `rule`. With it, only a provider

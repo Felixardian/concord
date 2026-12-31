@@ -407,6 +407,7 @@ async fn a_declined_flow_replays_the_prefix_and_dials_with_its_original_runtime(
             Offer::Declined {
                 stream,
                 head: head.into(),
+                why: None,
             }
         }
 

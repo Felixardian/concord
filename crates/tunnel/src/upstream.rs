@@ -3,13 +3,13 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Weak};
 
 use async_trait::async_trait;
-use concord_common::{ConnEnd, ConnRecord, ConnStep, io_error};
+use concord_common::{ConnEnd, ConnRecord, ConnStep, Decryption, EndReason, io_error};
 use tokio_util::sync::CancellationToken;
 
 use crate::flow::FlowState;
 use crate::intercept::{
-    ConnMark, ConnTag, DialFailure, HeldConn, InterceptFlow, Route, RouteDecision, RoutePlan,
-    RuleLabel, Upstream, UpstreamDialer, UpstreamRequest,
+    ConnTag, DialFailure, HeldConn, InterceptFlow, Route, RouteDecision, RoutePlan, RuleLabel,
+    Upstream, UpstreamDialer, UpstreamRequest,
 };
 use crate::metered::Metered;
 use crate::route::Decision;
@@ -58,23 +58,28 @@ impl HeldConn for Held {
         &self.conn
     }
 
-    fn release(&self, mark: ConnMark) {
+    fn release(&self, decryption: Option<Decryption>) {
         if self.released.swap(true, Ordering::AcqRel) {
             return;
         }
-        match mark {
-            ConnMark::Plain => {}
-            ConnMark::Decrypted => {
-                self.tracked.record.timing.mark(ConnStep::Decrypted);
-                self.tracked.record.mitm.store(true, Ordering::Relaxed);
-            }
-            ConnMark::Refused => self
-                .tracked
-                .record
-                .mitm_refused
-                .store(true, Ordering::Relaxed),
+        let record = &self.tracked.record;
+        if let Some(decryption) = decryption {
+            let _ = record.decryption.set(decryption);
+        }
+        if record.is_decrypted() {
+            record.timing.mark(ConnStep::Decrypted);
         }
         self.table.list_under(&self.tracked, &self.closing);
+    }
+
+    fn no_request(&self) {
+        let record = &self.tracked.record;
+        if !record.is_closed() {
+            record.set_end(ConnEnd {
+                no_request: true,
+                ..ConnEnd::new(EndReason::Finished)
+            });
+        }
     }
 
     fn mark(&self, step: ConnStep) {
@@ -84,7 +89,7 @@ impl HeldConn for Held {
 
 impl Drop for Held {
     fn drop(&mut self) {
-        self.release(ConnMark::Plain);
+        self.release(None);
     }
 }
 
@@ -149,7 +154,7 @@ impl RoutePlan for Plan {
                 held: Some(Arc::new(held)),
             });
         }
-        record.mitm.store(true, Ordering::Relaxed);
+        let _ = record.decryption.set(Decryption::Decrypted);
         let conn = ConnTag::of(&record);
         let Some(registration) = inner.table.register_under(record, &closing) else {
             return Err(all_closed());
@@ -237,7 +242,7 @@ impl UpstreamDialer for TunnelUpstream {
         record.rule_index = rule.and_then(|rule| rule.index);
         record.timing = flow.timing.clone();
         let record = Arc::new(record);
-        record.mitm.store(true, Ordering::Relaxed);
+        let _ = record.decryption.set(Decryption::Decrypted);
         let conn = ConnTag::of(&record);
         drop(inner.table.register(record, 0));
         Some(conn)

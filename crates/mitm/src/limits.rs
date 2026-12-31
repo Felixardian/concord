@@ -241,10 +241,9 @@ fn resolve_written(raw: RawLimits) -> Result<Limits, LimitError> {
 
 pub const PRESSURE_NONE: u8 = 0;
 pub const PRESSURE_NO_SCRIPTS: u8 = 1;
-pub const PRESSURE_NO_BODIES: u8 = 2;
-pub const PRESSURE_RELAY: u8 = 3;
+pub const PRESSURE_RELAY: u8 = 2;
 
-/// Effective MITM memory pressure level (`0..=3`), computed and pushed by the engine arbiter.
+/// Effective MITM memory pressure level (`0..=2`), computed and pushed by the engine arbiter.
 #[derive(Default)]
 pub struct Pressure {
     level: AtomicU8,
@@ -259,7 +258,7 @@ impl Pressure {
         } else if after == PRESSURE_NONE && before != PRESSURE_NONE {
             tracing::info!("[MITM] memory pressure eased");
         }
-        after >= PRESSURE_NO_BODIES && before < PRESSURE_NO_BODIES
+        after >= PRESSURE_RELAY && before < PRESSURE_RELAY
     }
 
     pub fn level(&self) -> u8 {

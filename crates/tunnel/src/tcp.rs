@@ -8,7 +8,8 @@ use concord_common::query_trail::traced;
 use concord_common::stream::PeekedStream;
 use concord_common::task::until_cancelled;
 use concord_common::{
-    Address, Answer, BoxStream, ConnEnd, ConnStep, EndReason, FlowMeta, Network, Stream,
+    Address, Answer, BoxStream, ConnEnd, ConnStep, Decryption, EndReason, FlowMeta, Network,
+    Stream, Undecrypted,
 };
 use concord_group::{SmartFlow, Touch};
 use concord_net::{Direction, Meter, RelayEnd, RelayOutcome, relay};
@@ -81,6 +82,7 @@ pub(crate) async fn handle(
         dialed: (remote, decision, tap),
         greeting,
         ended,
+        undecrypted,
     }))) = until_cancelled(scope.as_ref().unwrap_or(&closing), setting_up).await
     else {
         return;
@@ -90,6 +92,11 @@ pub(crate) async fn handle(
     let mut record = record_of(&flow, &decision, &remote);
     if let (Some(scope), Some(record)) = (&scope, Arc::get_mut(&mut record)) {
         record.cancel = scope.child_token();
+    }
+    if let Some(why) = undecrypted
+        && decision.reject().is_none()
+    {
+        let _ = record.decryption.set(Decryption::Relayed(why));
     }
     let Some(registration) = inner.table.register_under(record, &closing) else {
         return;
@@ -145,6 +152,7 @@ struct SetUp {
     greeting: Bytes,
     /// How the connection failed before either side spoke.
     ended: Option<RelayEnd>,
+    undecrypted: Option<Undecrypted>,
 }
 
 pub(crate) type Dialed = (BoxStream, Decision, Option<SmartFlow>);
@@ -208,6 +216,7 @@ async fn ask_interceptor(
         None => Offer::Declined {
             stream,
             head: head.into(),
+            why: None,
         },
     }
 }
@@ -224,7 +233,7 @@ async fn reach(
 ) -> Option<SetUp> {
     let mut live = runtime.live();
     let mut offer = ask_interceptor(inner, || flow.intercept(), stream, head).await;
-    let (mut stream, head, dialed, silent) = loop {
+    let (mut stream, head, dialed, silent, undecrypted) = loop {
         match offer {
             Offer::Taken => return None,
             Offer::Serve(session) => {
@@ -236,6 +245,7 @@ async fn reach(
             Offer::Declined {
                 mut stream,
                 mut head,
+                why,
             } => {
                 let dialed = dial_reading_first_bytes(
                     inner,
@@ -247,7 +257,7 @@ async fn reach(
                     answer.is_some(),
                 )
                 .await;
-                break (stream, head, dialed, None);
+                break (stream, head, dialed, None, why);
             }
             Offer::Silent { mut stream } => {
                 let asked = flow.intercept();
@@ -260,7 +270,7 @@ async fn reach(
                 let first = match dialed {
                     Ok(Some(dialed)) => {
                         flow = dialing;
-                        break (stream, Bytes::new(), dialed, Some(asked));
+                        break (stream, Bytes::new(), dialed, Some(asked), None);
                     }
                     Ok(None) => {
                         // Held for as long as the client is silent, it would outlive its config.
@@ -303,6 +313,7 @@ async fn reach(
         dialed,
         greeting: Bytes::new(),
         ended: None,
+        undecrypted,
     };
     match silent {
         Some(asked) => set_up.hear_out(inner, asked).await,

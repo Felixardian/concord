@@ -258,7 +258,7 @@ impl WatchdogCore {
         self.state
     }
 
-    /// External pressure signal (`core.setPressure(>= 2)`), matching `sing-box`
+    /// External pressure signal (`core.setPressure(>= 1)`), matching `sing-box`
     /// `service/oomkiller/timer_darwin.go:5-16`.
     pub(crate) fn notify_external_pressure(&mut self) {
         self.force_min_interval = true;

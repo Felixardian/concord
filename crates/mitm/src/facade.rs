@@ -6,7 +6,7 @@ use arc_swap::ArcSwapOption;
 use async_trait::async_trait;
 use concord_common::budget::BudgetExceeded;
 use concord_common::intercept::{ConnInterceptor, InterceptFlow, Offer, UpstreamDialer};
-use concord_common::{BoxStream, EventSink, Tasks};
+use concord_common::{BoxStream, EventSink, Tasks, Undecrypted};
 use concord_config::mitm::MitmDef;
 use concord_config::mitm::module::{ModuleInput, ModuleLimit};
 use concord_platform::HomeDir;
@@ -158,14 +158,14 @@ impl ConnInterceptor for Router {
             None => Offer::Declined {
                 stream,
                 head: head.into(),
+                why: None,
             },
         }
     }
 
-    fn server_spoke_first(&self, flow: &InterceptFlow) {
-        if let Some(engine) = &*self.current.load() {
-            engine.server_spoke_first(flow);
-        }
+    fn server_spoke_first(&self, flow: &InterceptFlow) -> Option<Undecrypted> {
+        let current = self.current.load();
+        current.as_ref()?.server_spoke_first(flow)
     }
 
     fn drop_quic(&self, flow: &InterceptFlow) -> bool {

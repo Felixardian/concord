@@ -37,7 +37,7 @@ async fn held(rig: &Rig, flow: InterceptFlow) -> Duration {
     let (mut near, offer) = offer_on(rig.mitm.interceptor(), flow);
     let (mut stream, silent) = match offer.await.unwrap() {
         Offer::Silent { stream } => (stream, true),
-        Offer::Declined { stream, head } if head.is_empty() => (stream, false),
+        Offer::Declined { stream, head, .. } if head.is_empty() => (stream, false),
         _ => panic!("taken or read"),
     };
     let held = started.elapsed();

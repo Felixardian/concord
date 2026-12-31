@@ -4,6 +4,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use crate::conn::ConnRecord;
+use crate::decryption::{Decryption, Undecrypted};
 use crate::serve::ServeFuture;
 use crate::{
     Address, BoxStream, ConnStep, ConnTiming, CoreError, FlowMeta, Host, HttpFacts, InboundKind,
@@ -122,6 +123,8 @@ pub enum Offer {
     Declined {
         stream: BoxStream,
         head: bytes::Bytes,
+        /// `None` for a connection it does not cover.
+        why: Option<Undecrypted>,
     },
     /// The client has said nothing yet. Offer it again with what it says first, unless its
     /// server speaks before it.
@@ -134,7 +137,10 @@ pub trait ConnInterceptor: Send + Sync {
     async fn offer(&self, flow: &InterceptFlow, stream: BoxStream, head: Vec<u8>) -> Offer;
 
     /// A flow reported [`Offer::Silent`] is relayed, since its server spoke before its client.
-    fn server_spoke_first(&self, _flow: &InterceptFlow) {}
+    /// Answers as [`Offer::Declined`]'s `why` does.
+    fn server_spoke_first(&self, _flow: &InterceptFlow) -> Option<Undecrypted> {
+        None
+    }
 
     fn drop_quic(&self, flow: &InterceptFlow) -> bool;
 
@@ -144,18 +150,13 @@ pub trait ConnInterceptor: Send + Sync {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum ConnMark {
-    Plain,
-    Decrypted,
-    Refused,
-}
-
-/// Dropped without a release, it lists as `ConnMark::Plain`.
+/// Dropped without a release, it lists as `None` does.
 pub trait HeldConn: Send + Sync {
     fn conn(&self) -> &Arc<ConnTag>;
-    /// `ConnMark::Decrypted` also marks `ConnStep::Decrypted`.
-    fn release(&self, mark: ConnMark);
+    /// `Decryption::Decrypted` also marks `ConnStep::Decrypted`.
+    fn release(&self, decryption: Option<Decryption>);
+    /// Its client left without a request; called before the connection is dropped.
+    fn no_request(&self);
     fn mark(&self, step: ConnStep);
 }
 

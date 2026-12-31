@@ -140,6 +140,8 @@ dto! {
         pub mitm: bool,
         #[serde(default)]
         pub mitm_refused: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub decryption: Option<ConnectionDecryption>,
         /// The exit first.
         pub chains: Vec<String>,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -201,6 +203,13 @@ dto! {
         pub decrypted: Option<u32>,
     }
 
+    pub struct ConnectionDecryption {
+        pub outcome: DecryptionOutcome,
+        /// One of the codes in `docs/usage.md`; more may be added.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub reason: Option<String>,
+    }
+
     pub struct ConnectionFailure {
         pub kind: ConnectionFailureKind,
         /// The error as the core logs it.
@@ -230,6 +239,8 @@ dto! {
         /// The error's text for `timeout`, `reset` and `error`, for display only.
         #[serde(default, skip_serializing_if = "String::is_empty")]
         pub message: String,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        pub no_request: bool,
     }
 
     /// An `opened` entry that a client already has is a repeat and replaces it.
@@ -447,6 +458,14 @@ pub enum ConnectionFailureKind {
     Dns,
     Handshake,
     Other,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum DecryptionOutcome {
+    Decrypted,
+    Relayed,
+    Failed,
 }
 
 /// Why a connection ended. `local`, `remote`: that side finished first. `finished`: both

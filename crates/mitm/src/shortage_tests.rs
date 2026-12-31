@@ -15,7 +15,7 @@ use serde_json::json;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 use crate::capture::BodyPart;
-use crate::limits::{HostCeilings, PRESSURE_NO_BODIES};
+use crate::limits::{HostCeilings, PRESSURE_RELAY};
 use crate::script::testkit::{Behavior, FakeProgram, FakeRuntime, granted_program, sync_program};
 use crate::script::{ScriptResponse, ScriptResult};
 use crate::shortage::MemoryLine;
@@ -199,8 +199,8 @@ async fn a_memory_limit_without_ceilings_holds_a_jq_rewrite_too() {
 async fn pressure_that_pauses_the_work_names_it_too() {
     let small = small(ROOMY).await;
     assert!(small.rig.config(on_bodies()).await.is_empty());
-    small.rig.mitm.set_pressure(PRESSURE_NO_BODIES);
     let mut client = small.rig.client().await;
+    small.rig.mitm.set_pressure(PRESSURE_RELAY);
     let (warnings, guard) = capture_warnings();
     client.get("/s").await;
     client.get("/r").await;
@@ -322,7 +322,7 @@ async fn a_connection_past_the_session_limit_is_named() {
     first.get("/").await;
     let engine = small.rig.mitm.engine().unwrap();
     let (warnings, guard) = capture_warnings();
-    assert!(engine.core.enter_session("second.test").is_none());
+    assert!(engine.core.enter_session("second.test").is_err());
     drop(guard);
     let warnings = lock(&warnings);
     assert_eq!(warnings.len(), 1, "{warnings:?}");
@@ -359,7 +359,7 @@ async fn memory_is_asked_about_at_the_session_limit_too() {
         short.store(is_short, Ordering::SeqCst);
         let before = asked.load(Ordering::SeqCst);
         let (warnings, guard) = capture_warnings();
-        assert!(engine.core.enter_session("second.test").is_none());
+        assert!(engine.core.enter_session("second.test").is_err());
         drop(guard);
         assert_eq!(asked.load(Ordering::SeqCst), before + 1);
         let warnings = lock(&warnings);

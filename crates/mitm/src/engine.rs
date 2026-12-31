@@ -12,7 +12,7 @@ use concord_common::intercept::{
     ConnInterceptor, FlowName, InterceptFlow, Offer, SERVER_NAME_WAIT, UpstreamDialer,
 };
 use concord_common::sync::lock;
-use concord_common::{BoxStream, CoreEvent, EventSink, ScriptNotification};
+use concord_common::{BoxStream, CoreEvent, EventSink, ScriptNotification, Undecrypted};
 use concord_config::mitm::ScriptKind;
 use concord_tls::{ClientConfig, TlsError, TrustStore};
 use rustls::AlertDescription;
@@ -39,7 +39,6 @@ use crate::session::{Scheme, Session, Unopened};
 use crate::shortage::{self, Room, Shortage, Unrun};
 use crate::target::{HTTP_PORT, HTTPS_PORT};
 use crate::task::Tasks;
-use crate::undecrypted::Undecrypted;
 
 const FIRST_BYTE_WAIT: Duration = Duration::from_secs(5);
 const HEAD_WAIT: Duration = Duration::from_secs(10);
@@ -232,39 +231,38 @@ impl Core {
 
     /// Runs for every TCP connection, so it has to be cheap. Without TLS
     /// decryption only plain HTTP is offered, which never runs on 443.
-    pub fn match_tcp(&self, flow: &InterceptFlow) -> bool {
+    pub(crate) fn covers(&self, flow: &InterceptFlow) -> Result<bool, Undecrypted> {
+        let left = |why: Option<Undecrypted>| why.map_or(Ok(false), Err);
         if !self.admits(flow) {
-            return false;
+            return Ok(false);
         }
         if self.shared.pressure.level() >= PRESSURE_RELAY {
-            self.tell_listed(flow, Undecrypted::Pressure);
-            return false;
+            return left(self.tell_listed(flow, Undecrypted::Pressure));
         }
         let hosts = &self.config.hosts;
         let port = flow.port;
         let domain = flow.domain();
         if port == HTTP_PORT && (self.config.plain_http || self.shared.dialer.reads_http(flow)) {
-            return true;
+            return Ok(true);
         }
         if port == HTTPS_PORT && !self.has_authority() {
-            self.tell_listed(flow, Undecrypted::Untrusted);
-            return false;
+            return left(self.tell_listed(flow, Undecrypted::Untrusted));
         }
         if !domain.is_empty() {
             let listed = self.lists(flow);
             if !listed && port == HTTPS_PORT && flow.name.is_sniffed() {
-                self.tell_unlisted(flow, domain);
+                return left(self.tell_unlisted(flow, domain));
             }
-            return listed;
+            return Ok(listed);
         }
         let Some(ip) = flow.dst_ip else {
-            return false;
+            return Ok(false);
         };
         if port == HTTPS_PORT && hosts.includes_any() {
-            return true;
+            return Ok(true);
         }
         let mut buf = [0u8; 45];
-        hosts.matches(fmt_ip(ip, &mut buf), port)
+        Ok(hosts.matches(fmt_ip(ip, &mut buf), port))
     }
 
     /// Neither a name of `flow` nor, where no server name is to come, its address is left out.
@@ -308,12 +306,12 @@ impl Core {
         listed.then(|| Instant::now() + HEAD_WAIT)
     }
 
-    /// `flow` and the server to decrypt it as, `None` when that server is not listed.
+    /// `flow` and the server to decrypt it as, an error when that server is not listed.
     fn server_of(
         &self,
         flow: &InterceptFlow,
         sent: Cow<'_, str>,
-    ) -> Option<(InterceptFlow, String)> {
+    ) -> Result<(InterceptFlow, String), Option<Undecrypted>> {
         let named = !sent.is_empty();
         let server_name = if named {
             sent.into_owned()
@@ -322,8 +320,7 @@ impl Core {
         };
         let hosts = &self.config.hosts;
         if !hosts.matches_sniffed(&server_name, flow.port) {
-            self.tell_unlisted(flow, &server_name);
-            return None;
+            return Err(self.tell_unlisted(flow, &server_name));
         }
         let mut flow = flow.clone();
         if named && !self.lists(&flow) {
@@ -335,7 +332,7 @@ impl Core {
             }
             flow.name.sniff(&server_name);
         }
-        Some((flow, server_name))
+        Ok((flow, server_name))
     }
 
     /// Whether the section decrypts the name `flow` is known by.
@@ -350,22 +347,19 @@ impl Core {
         }
     }
 
-    fn tell_listed(&self, flow: &InterceptFlow, why: Undecrypted) {
-        if self.config.decrypt_tls && self.lists(flow) {
-            self.tell(why, flow.domain(), None);
-        }
+    fn tell_listed(&self, flow: &InterceptFlow, why: Undecrypted) -> Option<Undecrypted> {
+        (self.config.decrypt_tls && self.lists(flow)).then(|| self.tell(why, flow.domain(), None))
     }
 
-    fn tell_unlisted(&self, flow: &InterceptFlow, sent: &str) {
-        if let Some(dialed) = flow.name.dialed()
-            && self.config.hosts.matches(dialed, flow.port)
-        {
-            self.tell(Undecrypted::Unlisted, dialed, Some(&sent.escape_debug()));
-        }
+    fn tell_unlisted(&self, flow: &InterceptFlow, sent: &str) -> Option<Undecrypted> {
+        let dialed = flow.name.dialed()?;
+        let listed = self.config.hosts.matches(dialed, flow.port);
+        listed.then(|| self.tell(Undecrypted::Unlisted, dialed, Some(&sent.escape_debug())))
     }
 
-    fn tell(&self, why: Undecrypted, host: &str, error: Option<&dyn Display>) {
+    fn tell(&self, why: Undecrypted, host: &str, error: Option<&dyn Display>) -> Undecrypted {
         self.shared.room.tell_undecrypted(why, host, error);
+        why
     }
 
     pub fn drop_quic(&self, flow: &InterceptFlow) -> bool {
@@ -401,24 +395,23 @@ impl Core {
         self.sessions.load(Ordering::Relaxed)
     }
 
-    /// Whether a connection opened besides `open` others is left to the tunnel, which is told.
-    fn refuses(&self, open: usize, host: &str) -> bool {
+    /// Tells why a connection opened besides `open` others is left to the tunnel, if it is.
+    fn check_room(&self, open: usize, host: &str) -> Result<(), Undecrypted> {
         let limit = self.config.limits.max_sessions;
         let why = if self.shared.room.check() {
             Undecrypted::Pressure
         } else if limit > 0 && open >= limit {
             Undecrypted::Sessions
         } else {
-            return false;
+            return Ok(());
         };
-        self.tell(why, host, None);
-        true
+        Err(self.tell(why, host, None))
     }
 
-    pub fn enter_session(self: &Arc<Self>, host: &str) -> Option<SessionSlot> {
+    pub fn enter_session(self: &Arc<Self>, host: &str) -> Result<SessionSlot, Undecrypted> {
         let open = self.sessions.fetch_add(1, Ordering::Relaxed);
         let slot = SessionSlot { core: self.clone() };
-        (!self.refuses(open, host)).then_some(slot)
+        self.check_room(open, host).map(|()| slot)
     }
 
     pub(crate) fn check_script_pressure(&self, kind: ScriptKind) -> Result<(), Shortage> {
@@ -549,26 +542,26 @@ impl MitmEngine {
     ) -> Offer {
         let core = &self.core;
         if !core.has_authority() {
-            core.tell_listed(flow, Undecrypted::Untrusted);
-            return declined(peeker);
+            return declined(peeker, core.tell_listed(flow, Undecrypted::Untrusted));
         }
         let protocols = core.client_protocols();
         let hello = match read_hello(&mut peeker, protocols, deadline).await {
             Ok(hello) => hello,
             Err(why) => {
-                core.tell_listed(flow, why);
-                return declined(peeker);
+                return declined(peeker, core.tell_listed(flow, why));
             }
         };
-        let Some((flow, server_name)) = core.server_of(flow, hello.server_name) else {
-            return declined(peeker);
+        let (flow, server_name) = match core.server_of(flow, hello.server_name) {
+            Ok(server) => server,
+            Err(why) => return declined(peeker, why),
         };
         if hello.alpn == Alpn::Unserved {
-            core.tell(Undecrypted::Protocol, &server_name, None);
-            return declined(peeker);
+            let why = core.tell(Undecrypted::Protocol, &server_name, None);
+            return declined(peeker, Some(why));
         }
-        if core.refuses(core.sessions.load(Ordering::Relaxed), &server_name) {
-            return declined(peeker);
+        let open = core.sessions.load(Ordering::Relaxed);
+        if let Err(why) = core.check_room(open, &server_name) {
+            return declined(peeker, Some(why));
         }
         let session = Session::new(
             core.clone(),
@@ -587,15 +580,18 @@ impl MitmEngine {
             }
         }
         // Taken only now, so that connections waiting for their servers keep no other out.
-        let Some(slot) = core.enter_session(&server_name) else {
-            session.release();
-            return declined(peeker);
+        let slot = match core.enter_session(&server_name) {
+            Ok(slot) => slot,
+            Err(why) => {
+                session.release();
+                return declined(peeker, Some(why));
+            }
         };
         // Taken only now, so trust withdrawn while the hello and the upstream were awaited holds.
         let Some(authorized) = core.authority() else {
-            core.tell(Undecrypted::Untrusted, &server_name, None);
+            let why = core.tell(Undecrypted::Untrusted, &server_name, None);
             session.release();
-            return declined(peeker);
+            return declined(peeker, Some(why));
         };
         let ca = &authorized.ca;
         let deadline = Instant::now() + ACCEPT_TIMEOUT;
@@ -604,27 +600,27 @@ impl MitmEngine {
             let config = match timeout_at(deadline, signing).await {
                 Ok(Ok(config)) => config,
                 Ok(Err(err)) => {
-                    core.tell(Undecrypted::Unsigned, &server_name, Some(&err));
-                    return None;
+                    return Err(core.tell(Undecrypted::Unsigned, &server_name, Some(&err)));
                 }
                 Err(late) => {
-                    core.tell(Undecrypted::Unsigned, &server_name, Some(&late));
-                    return None;
+                    return Err(core.tell(Undecrypted::Unsigned, &server_name, Some(&late)));
                 }
             };
             let io = peeker.into_replay();
             let accepted = timeout_at(deadline, TlsAcceptor::from(config).accept(io)).await;
-            Some(accepted.unwrap_or_else(|late| Err(late.into())))
+            Ok(accepted.unwrap_or_else(|late| Err(late.into())))
         };
         let handshake = authorized.revoked.run_until_cancelled(handshake).await;
         let Some(accepted) = authorized.admits(handshake) else {
-            core.tell(Undecrypted::Untrusted, &server_name, None);
-            session.release();
+            session.failed(core.tell(Undecrypted::Untrusted, &server_name, None));
             return Offer::Taken;
         };
-        let Some(accepted) = accepted else {
-            session.release();
-            return Offer::Taken;
+        let accepted = match accepted {
+            Ok(accepted) => accepted,
+            Err(why) => {
+                session.failed(why);
+                return Offer::Taken;
+            }
         };
         match accepted {
             Ok(tls) => {
@@ -637,16 +633,14 @@ impl MitmEngine {
                 }));
             }
             Err(err) if refused_certificate(&err) => {
-                session.refused();
                 tracing::warn!(
                     "[MITM] {} refused the certificate for {server_name}: install the CA, or exclude the host if the app pins its certificate",
                     flow.meta.src
                 );
-                session.release();
+                session.failed(Undecrypted::Refused);
             }
             Err(err) => {
-                core.tell(Undecrypted::Unfinished, &server_name, Some(&err));
-                session.release();
+                session.failed(core.tell(Undecrypted::Unfinished, &server_name, Some(&err)));
             }
         }
         Offer::Taken
@@ -668,8 +662,7 @@ impl MitmEngine {
             Unopened::Cut(err) => (Undecrypted::Cut, err),
             Unopened::Unaccepted(err) => (Undecrypted::Unaccepted, err),
         };
-        core.tell(why, server_name, Some(&err));
-        declined(peeker)
+        declined(peeker, Some(core.tell(why, server_name, Some(&err))))
     }
 }
 
@@ -736,19 +729,22 @@ async fn read_hello(
     }
 }
 
-fn declined(peeker: Peeker) -> Offer {
+fn declined(peeker: Peeker, why: Option<Undecrypted>) -> Offer {
     let (stream, head) = peeker.into_parts();
-    Offer::Declined { stream, head }
+    Offer::Declined { stream, head, why }
 }
 
 #[async_trait]
 impl ConnInterceptor for MitmEngine {
     async fn offer(&self, flow: &InterceptFlow, stream: BoxStream, head: Vec<u8>) -> Offer {
         let core = &self.core;
-        let matched = core.match_tcp(flow);
+        let (matched, why) = match core.covers(flow) {
+            Ok(matched) => (matched, None),
+            Err(why) => (false, Some(why)),
+        };
         if !matched && !core.reads_server_name(flow) {
             let head = head.into();
-            return Offer::Declined { stream, head };
+            return Offer::Declined { stream, head, why };
         }
         let mut peeker = Peeker::new(stream, head);
         if flow.port == HTTPS_PORT && is_silent(&mut peeker, matched).await {
@@ -758,21 +754,20 @@ impl ConnInterceptor for MitmEngine {
         if !matched {
             return match core.asks_for_listed(flow, &peeker) {
                 Some(deadline) => self.offer_tls(flow, peeker, deadline).await,
-                None => declined(peeker),
+                None => declined(peeker, None),
             };
         }
         match sniff(&mut peeker).await {
             Sniffed::Tls(deadline) => return self.offer_tls(flow, peeker, deadline).await,
             Sniffed::Other(why) => {
-                if let Some(why) = why {
-                    core.tell_listed(flow, why);
-                }
-                return declined(peeker);
+                let why = why.and_then(|why| core.tell_listed(flow, why));
+                return declined(peeker, why);
             }
             Sniffed::Http => {}
         }
-        let Some(slot) = core.enter_session(&host_of(flow)) else {
-            return declined(peeker);
+        let slot = match core.enter_session(&host_of(flow)) {
+            Ok(slot) => slot,
+            Err(why) => return declined(peeker, Some(why)),
         };
         let session = Session::new(core.clone(), Scheme::Http, host_of(flow), flow.clone());
         let io = peeker.into_replay();
@@ -782,9 +777,10 @@ impl ConnInterceptor for MitmEngine {
         }))
     }
 
-    fn server_spoke_first(&self, flow: &InterceptFlow) {
+    fn server_spoke_first(&self, flow: &InterceptFlow) -> Option<Undecrypted> {
         let core = &self.core;
-        core.tell(Undecrypted::ServerFirst, &host_of(flow), None);
+        let why = core.tell(Undecrypted::ServerFirst, &host_of(flow), None);
+        core.lists(flow).then_some(why)
     }
 
     fn drop_quic(&self, flow: &InterceptFlow) -> bool {

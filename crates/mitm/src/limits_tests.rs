@@ -89,8 +89,8 @@ fn pressure_tracks_effective_level_and_reports_body_shed_crossing() {
     assert_eq!(pressure.level(), PRESSURE_NONE);
     assert!(!pressure.set(PRESSURE_NO_SCRIPTS));
     assert_eq!(pressure.level(), PRESSURE_NO_SCRIPTS);
-    assert!(pressure.set(PRESSURE_NO_BODIES));
-    assert!(!pressure.set(PRESSURE_RELAY));
+    assert!(pressure.set(PRESSURE_RELAY));
+    assert!(!pressure.set(PRESSURE_RELAY + 1));
     assert_eq!(pressure.level(), PRESSURE_RELAY);
     assert!(!pressure.set(PRESSURE_NO_SCRIPTS));
     assert_eq!(pressure.level(), PRESSURE_NO_SCRIPTS);

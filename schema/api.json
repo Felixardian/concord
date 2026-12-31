@@ -4362,6 +4362,16 @@
           "type": "boolean",
           "default": false
         },
+        "decryption": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ConnectionDecryption"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
         "chains": {
           "type": "array",
           "items": {
@@ -4443,6 +4453,32 @@
         "rule",
         "upload",
         "download"
+      ]
+    },
+    "ConnectionDecryption": {
+      "type": "object",
+      "properties": {
+        "outcome": {
+          "$ref": "#/$defs/DecryptionOutcome"
+        },
+        "reason": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "One of the codes in `docs/usage.md`; more may be added."
+        }
+      },
+      "required": [
+        "outcome"
+      ]
+    },
+    "DecryptionOutcome": {
+      "type": "string",
+      "enum": [
+        "decrypted",
+        "relayed",
+        "failed"
       ]
     },
     "ConnectionFailure": {
@@ -4643,6 +4679,9 @@
         "message": {
           "type": "string",
           "description": "The error's text for `timeout`, `reset` and `error`, for display only."
+        },
+        "noRequest": {
+          "type": "boolean"
         }
       },
       "required": [

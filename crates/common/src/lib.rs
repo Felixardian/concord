@@ -37,6 +37,8 @@ pub mod addr_codec;
 #[cfg(feature = "io")]
 pub mod conn;
 #[cfg(feature = "io")]
+pub mod decryption;
+#[cfg(feature = "io")]
 pub mod dial;
 #[cfg(feature = "io")]
 pub mod dns_relay;
@@ -110,6 +112,8 @@ pub use window::{H2WindowLimit, QuicWindowLimit};
 
 #[cfg(feature = "io")]
 pub use conn::{ConnEnd, ConnFailure, ConnMeta, ConnRecord, EndReason, FailureKind};
+#[cfg(feature = "io")]
+pub use decryption::{Decryption, Undecrypted};
 #[cfg(feature = "io")]
 pub use error::{CoreError, Joined, io_error, is_refused, no_retry, shared};
 #[cfg(feature = "io")]
