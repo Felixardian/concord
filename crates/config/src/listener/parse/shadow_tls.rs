@@ -1,3 +1,4 @@
+use concord_common::plugin::ShadowTlsVersion;
 use indexmap::IndexMap;
 use serde_json::Value;
 
@@ -46,8 +47,12 @@ pub(super) fn shadow_tls(f: &mut Fields<'_>) -> Result<Option<R<ShadowTlsServer>
     if !enable {
         return Ok(None);
     }
+    let Some(version) = ShadowTlsVersion::from_number(version) else {
+        let reason = format!("shadow-tls: unknown protocol version: {version}");
+        return Ok(Some(skip(reason)));
+    };
     let decoded = ShadowTlsServer {
-        version: 0,
+        version,
         password,
         users,
         handshake,
@@ -55,25 +60,21 @@ pub(super) fn shadow_tls(f: &mut Fields<'_>) -> Result<Option<R<ShadowTlsServer>
         strict_mode,
         wildcard_sni,
     };
-    Ok(Some(checked(decoded, version)))
+    Ok(Some(checked(decoded)))
 }
 
 /// `transport/shadowtls/server.go:53-89`; v1 builds no handshake by server name
 /// (`listener/shadowtls/listener.go:29-35`).
-fn checked(mut server: ShadowTlsServer, version: i64) -> R<ShadowTlsServer> {
-    server.version = match u8::try_from(version) {
-        Ok(version @ 1..=3) => version,
-        _ => return skip(format!("shadow-tls: unknown protocol version: {version}")),
-    };
-    if server.version == 3 && server.users.is_empty() {
+fn checked(mut server: ShadowTlsServer) -> R<ShadowTlsServer> {
+    if server.version == ShadowTlsVersion::V3 && server.users.is_empty() {
         return skip("shadow-tls: at least one user is required");
     }
     if server.handshake.dest.is_empty()
-        && (server.wildcard_sni == WildcardSni::Off || server.version < 3)
+        && (server.wildcard_sni == WildcardSni::Off || server.version != ShadowTlsVersion::V3)
     {
         return skip("shadow-tls: missing default handshake information");
     }
-    if server.version == 1 {
+    if server.version == ShadowTlsVersion::V1 {
         server.handshake_for_server_name.clear();
     }
     if let Some((name, _)) = server

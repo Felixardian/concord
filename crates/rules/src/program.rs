@@ -119,26 +119,6 @@ pub enum CompileError {
     TooManyTargets,
 }
 
-impl CompileError {
-    /// Set when the failure is an absent geo file, which the caller may download and retry.
-    pub fn invalid_geo_file(&self) -> Option<GeoFile> {
-        match self {
-            CompileError::Geo { source, .. } => source.invalid_file(),
-            _ => None,
-        }
-    }
-
-    pub fn missing_geo_file(&self) -> Option<GeoFile> {
-        match self {
-            CompileError::Geo {
-                source: GeoError::Missing { file, .. },
-                ..
-            } => Some(*file),
-            _ => None,
-        }
-    }
-}
-
 pub struct RouteProgram {
     /// Index 0 is the main list, `n + 1` the n-th sub-rule list.
     pub(crate) progs: Box<[Prog]>,

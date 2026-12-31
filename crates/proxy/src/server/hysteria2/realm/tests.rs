@@ -337,15 +337,17 @@ async fn start_stun_responder() -> (SocketAddr, tokio::task::JoinHandle<()>) {
 }
 
 fn make_realm_config(realm_addr: SocketAddr, stun_addr: SocketAddr) -> Arc<RealmConfig> {
-    realm_config(Hysteria2Realm {
+    let mut cfg = realm_config(Hysteria2Realm {
         enable: true,
         server_url: format!("http://{realm_addr}"),
         token: "tok".into(),
         realm_id: "r1".into(),
-        stun_servers: vec![stun_addr.to_string()],
+        stun_servers: vec!["gone.test:3478".into(), stun_addr.to_string()],
         ..Default::default()
     })
-    .unwrap()
+    .unwrap();
+    Arc::get_mut(&mut cfg).unwrap().resolver = Some(Arc::new(crate::testing::IpOnly));
+    cfg
 }
 
 #[test]

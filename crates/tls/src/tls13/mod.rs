@@ -5,5 +5,4 @@ pub(crate) mod finish;
 pub(crate) mod flight;
 pub(crate) mod schedule;
 pub(crate) mod share;
-pub(crate) mod stream;
 pub(crate) mod wire;

@@ -274,20 +274,14 @@ jobs:
     timeout-minutes: 90
     strategy:
       fail-fast: false
-      # The three ABIs FlClash's `cargoCore` builds, with the clang prefix and CMake ABI it gives each.
+      # The three ABIs FlClash's `cargoCore` builds.
       matrix:
         include:
           - target: aarch64-linux-android
-            clang: aarch64-linux-android
-            abi: arm64-v8a
             # The release `libconcord.so` budget in bytes.
             budget: 46000000
           - target: armv7-linux-androideabi
-            clang: armv7a-linux-androideabi
-            abi: armeabi-v7a
           - target: x86_64-linux-android
-            clang: x86_64-linux-android
-            abi: x86_64
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -302,8 +296,6 @@ jobs:
         uses: ./.github/actions/android-ndk
         with:
           target: ${{ matrix.target }}
-          clang: ${{ matrix.clang }}
-          abi: ${{ matrix.abi }}
 
       - name: Clippy
         run: >-

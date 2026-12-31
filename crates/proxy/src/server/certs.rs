@@ -11,6 +11,7 @@ use concord_platform::{FileWatch, HomeDir};
 use concord_tls::has_certificate_pem;
 use concord_tls::server::{
     Certs, ClientAuth as TlsClientAuth, EchCerts, EchKeys, ServerOptions, ServerTlsError, TcpCerts,
+    TlsServer,
 };
 use rcgen::{
     CertificateParams, DistinguishedName, KeyPair, PKCS_ECDSA_P256_SHA256, PKCS_ED25519,
@@ -326,10 +327,7 @@ impl TlsSetup {
         Self::with_parts(tls, material, watch, None, env)
     }
 
-    pub(super) fn new_tcp(
-        tcp: &TcpTls,
-        env: &ServerEnv<'_>,
-    ) -> Result<TlsSetup<TcpCerts>, ServerError> {
+    fn new_tcp(tcp: &TcpTls, env: &ServerEnv<'_>) -> Result<TlsSetup<TcpCerts>, ServerError> {
         let tls = &tcp.tls;
         let (material, watch, ech_watch) = if tcp.ech_key.is_empty() {
             let (certs, watch) = load(
@@ -353,6 +351,17 @@ impl TlsSetup {
         };
         TlsSetup::with_parts(tls, material, watch, ech_watch, env)
     }
+}
+
+/// The TLS server of a TCP listener; it reloads its certificate while the watches live.
+pub(super) fn tcp_tls(
+    tls: &TcpTls,
+    alpn: Vec<Vec<u8>>,
+    env: &ServerEnv<'_>,
+) -> Result<(TlsServer, CertificateWatches), ServerError> {
+    let setup = TlsSetup::new_tcp(tls, env)?;
+    let server = TlsServer::new(&setup.options(alpn))?;
+    Ok((server, setup.watches))
 }
 
 impl<C: Clone> TlsSetup<C> {

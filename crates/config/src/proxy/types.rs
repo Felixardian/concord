@@ -1,4 +1,5 @@
 use concord_common::IpVersion;
+use concord_common::plugin::ShadowTlsVersion;
 use concord_common::xhttp::{XhttpClientOptions, XhttpReuse};
 use indexmap::IndexMap;
 
@@ -85,7 +86,7 @@ impl TlsOpts {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ShadowTlsLayer {
     pub password: String,
-    pub version: u8,
+    pub version: ShadowTlsVersion,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -231,11 +232,11 @@ pub enum SsPlugin {
     Jls(JlsPlugin),
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ShadowTlsOpts {
     pub host: String,
     pub password: String,
-    pub version: u8,
+    pub version: ShadowTlsVersion,
     pub fingerprint: String,
     pub skip_cert_verify: bool,
     pub alpn: Vec<String>,

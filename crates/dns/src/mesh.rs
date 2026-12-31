@@ -10,7 +10,7 @@ use hickory_proto::op::{Message, ResponseCode};
 use hickory_proto::rr::{Name, RecordType};
 
 use crate::client::{decode, encode};
-use crate::engine::Resolver;
+use crate::engine::{Resolver, families};
 use crate::msg;
 use crate::resolver::DNS_TIMEOUT;
 
@@ -101,8 +101,7 @@ impl Resolver {
             Ok(None) => return None,
             Err(err) => return Some(Err(err)),
         };
-        let want_v4 = version != IpVersion::Ipv6;
-        let want_v6 = version == IpVersion::Ipv6 || (version != IpVersion::Ipv4 && ipv6);
+        let (want_v4, want_v6) = families(version, ipv6);
         Some(lookup(mesh, host, want_v4, want_v6).await)
     }
 }

@@ -1,6 +1,5 @@
 use std::io;
 use std::sync::{Arc, Mutex};
-use std::time::UNIX_EPOCH;
 
 use aes::Aes128;
 use aes::cipher::{BlockCipherEncrypt, KeyInit};
@@ -17,7 +16,7 @@ use super::chain::{self, ChainKind, chain_open_packet, chain_seal_packet};
 use super::cipher::kdf;
 use super::stream::{Decode, Encode, codec};
 use crate::ctx::{BuildError, Clock};
-use crate::util::invalid_data;
+use crate::util::{invalid_data, unix_secs};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Hash {
@@ -249,11 +248,7 @@ impl ProtocolFactory {
     }
 
     fn now(&self) -> u32 {
-        (self.clock)()
-            .duration_since(UNIX_EPOCH)
-            .map_or(0, |elapsed| {
-                u32::try_from(elapsed.as_secs()).unwrap_or(u32::MAX)
-            })
+        u32::try_from(unix_secs((self.clock)())).unwrap_or(u32::MAX)
     }
 
     pub(super) fn wrap(&self, io: BoxStream, iv: Vec<u8>) -> BoxStream {

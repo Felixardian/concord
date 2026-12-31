@@ -2,6 +2,7 @@
 //! dependency, so `concord-config` and `concord-rules` can use them without tokio.
 
 pub mod addr;
+#[cfg(feature = "io")]
 pub mod backoff;
 #[cfg(feature = "io")]
 pub mod basic;
@@ -15,9 +16,11 @@ mod excerpt;
 pub mod http_text;
 pub mod meta;
 pub mod options;
+pub mod plugin;
 pub mod pressure;
 pub mod quota;
 pub mod redirect;
+pub mod seen;
 pub mod sync;
 mod timing;
 pub mod tls_wire;

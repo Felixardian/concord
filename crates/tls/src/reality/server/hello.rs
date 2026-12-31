@@ -633,7 +633,6 @@ mod tests {
                 support_x25519mlkem768: true,
             },
             Some(crate::ClientFingerprint::Chrome),
-            Vec::new(),
             crate::TrustStore::from_parts(Vec::new(), b"", Vec::new()),
             &None,
         )

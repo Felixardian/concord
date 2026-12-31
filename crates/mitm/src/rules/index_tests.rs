@@ -1,7 +1,7 @@
 use std::sync::Arc;
 
 use super::*;
-use crate::rules::parse_url_rewrite;
+use crate::rules::testkit::parse_url_rewrite;
 use crate::script::Script;
 
 const PATTERNS: [&str; 17] = [
@@ -53,6 +53,40 @@ const URLS: [&str; 27] = [
     "https://shop.test/v2/promo/1?x=/ads/",
     "https://cdn.test/Ads/x.png",
 ];
+
+impl UrlIndex {
+    /// The rules no literal looks up.
+    pub(super) fn always(&self) -> Vec<usize> {
+        let mut rules = [self.always_fancy.as_slice(), &self.regex_set_owners].concat();
+        rules.sort_unstable();
+        rules
+    }
+
+    fn always_fancy(&self) -> &[usize] {
+        &self.always_fancy
+    }
+
+    fn literal_owners(&self) -> Vec<usize> {
+        self.literals.rules()
+    }
+
+    fn regex_set_owners(&self) -> &[usize] {
+        &self.regex_set_owners
+    }
+}
+
+impl Rules {
+    fn index_of_url_rewrites(&self) -> UrlIndex {
+        UrlIndex::new(self.url_rewrites.iter().map(|rule| Some(&rule.pattern)))
+    }
+
+    fn url_rewrite_candidates(&self, url: &str) -> impl Iterator<Item = &crate::rules::UrlRewrite> {
+        self.scan_request(url)
+            .url_rewrites
+            .into_iter()
+            .filter_map(|idx| self.url_rewrites.get(idx as usize))
+    }
+}
 
 fn rules_of(patterns: &[&str]) -> Rules {
     let mut rules = Rules::default();

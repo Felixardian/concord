@@ -5,6 +5,7 @@
 )]
 
 use bytes::BytesMut;
+use concord_common::plugin::ShadowTlsVersion;
 use concord_config::proxy::ProxyKind;
 use concord_config::{Capabilities, parse_proxy};
 use concord_tls::TrustStore;
@@ -146,7 +147,7 @@ fn shadow_tls_options_are_read_as_the_ss_plugin_reads_them() {
     let tls = opts.shadow_tls.as_ref().unwrap();
     assert_eq!(
         (tls.host.as_str(), tls.password.as_str(), tls.version),
-        ("a.test", "pw", 2)
+        ("a.test", "pw", ShadowTlsVersion::V2)
     );
     assert!(tls.skip_cert_verify);
     assert_eq!(tls.alpn, ["h2"]);

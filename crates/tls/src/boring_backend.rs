@@ -309,14 +309,10 @@ impl BoringConnector {
         let Some((keys, alpn)) = handoff(stream.ssl(), &slot)? else {
             return Ok(TlsConn::Boring(Box::new(stream)));
         };
-        let placeholder: BoxStream = Box::new(tokio::io::duplex(1).0);
-        let io = std::mem::replace(stream.get_mut(), RecordIo::new(placeholder));
-        Ok(TlsConn::Record(Box::new(RecordStream::new(
-            io,
+        Ok(TlsConn::Record(Box::new(take_record(
+            &mut stream,
             keys,
             alpn,
-            Vec::new(),
-            Vec::new(),
         ))))
     }
 
@@ -448,6 +444,17 @@ fn record_state(ssl: &SslRef, key_block: bool) -> RecordState {
         closed: !ssl.shutdown_state().is_empty(),
         key_block: key_block.then(|| ssl.key_block().ok()).flatten(),
     }
+}
+
+/// Moves the transport under BoringSSL's stream to the native record engine.
+pub(crate) fn take_record(
+    stream: &mut BoringStream,
+    keys: Keys,
+    alpn: Option<Vec<u8>>,
+) -> RecordStream {
+    let placeholder: BoxStream = Box::new(tokio::io::duplex(1).0);
+    let io = std::mem::replace(stream.get_mut(), RecordIo::new(placeholder));
+    RecordStream::new(io, keys, alpn, Vec::new(), Vec::new())
 }
 
 /// The record keys to carry on without BoringSSL; None keeps BoringSSL's stream.

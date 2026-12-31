@@ -1,5 +1,4 @@
 use std::io;
-use std::time::UNIX_EPOCH;
 
 use bytes::{Buf, BytesMut};
 use concord_common::BoxStream;
@@ -8,7 +7,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use super::protocol::{Hash, hmac, rand_below, rand_bytes};
 use super::stream::{Decode, Encode, READ_CHUNK, Record, codec, codec_after};
 use crate::ctx::{BuildError, Clock};
-use crate::util::invalid_data;
+use crate::util::{invalid_data, unix_secs};
 
 const HEADER_END: &[u8] = b"\r\n\r\n";
 const MAX_HEADER: usize = 32 * 1024;
@@ -301,11 +300,7 @@ impl ObfsFactory {
     }
 
     fn tls_hello(&self) -> Vec<u8> {
-        let now = (self.clock)()
-            .duration_since(UNIX_EPOCH)
-            .map_or(0, |elapsed| {
-                u32::try_from(elapsed.as_secs()).unwrap_or(u32::MAX)
-            });
+        let now = u32::try_from(unix_secs((self.clock)())).unwrap_or(u32::MAX);
         let mut data = vec![3, 3];
         let auth_start = data.len();
         data.extend_from_slice(&now.to_be_bytes());

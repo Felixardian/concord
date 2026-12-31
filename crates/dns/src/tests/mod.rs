@@ -963,7 +963,7 @@ fn a_disabled_dns_hands_out_no_fake_ips() {
     let mut cfg = fake_ip_config("udp://127.0.0.1:53".to_string());
     cfg.enable = false;
     let (resolver, _) = build(&cfg);
-    assert!(!resolver.fake_ip_enabled());
+    assert!(!resolver.enhancer.fake_ip_enabled());
     assert!(!resolver.mapping_enabled());
     assert!(!resolver.is_fake_ip(ip("198.18.0.5")));
 }

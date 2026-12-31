@@ -15,8 +15,8 @@ use concord_common::{
 use concord_config::net::parse_unsigned_ranges;
 use concord_config::proxy::{Hysteria2Opts, ProxyDef};
 use concord_quic::{
-    Brutal, Hop, MAX_IDLE, ObfsSpec, QuicStream, SharedConn, Transport, bbr_window, io_error,
-    or_default,
+    Brutal, GeckoOptions, Hop, MAX_IDLE, ObfsSpec, QuicStream, SharedConn, Transport, bbr_window,
+    io_error, or_default,
 };
 use quinn::congestion::ControllerFactory;
 
@@ -322,15 +322,15 @@ fn obfs_spec(opts: &Hysteria2Opts) -> Result<ObfsSpec, BuildError> {
     let password = opts.obfs_password.as_bytes().to_vec();
     let spec = match opts.obfs.as_str() {
         "salamander" => ObfsSpec::Salamander(password),
-        "gecko" => ObfsSpec::Gecko {
+        "gecko" => GeckoOptions::new(
             password,
-            min: opts.obfs_min_packet_size as usize,
-            max: opts.obfs_max_packet_size as usize,
-        },
+            opts.obfs_min_packet_size as usize,
+            opts.obfs_max_packet_size as usize,
+        )
+        .map(ObfsSpec::Gecko)
+        .map_err(|err| BuildError::invalid(err.to_string()))?,
         other => return Err(BuildError::invalid(format!("unknown obfs type: {other}"))),
     };
-    spec.check()
-        .map_err(|err| BuildError::invalid(err.to_string()))?;
     Ok(spec)
 }
 

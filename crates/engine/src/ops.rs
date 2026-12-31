@@ -16,6 +16,9 @@ use crate::views::{ValidationIssue, WarningView};
 
 const PARSE_STACK_BYTES: usize = 32 * 1024 * 1024;
 
+/// The working copy of the profile, in the home directory.
+pub const PROFILE_FILE: &str = "config.yaml";
+
 /// The longest file the profile parser can take: a byte order mark and the `u32::MAX` bytes of
 /// text `concord_config::yaml::parse_document` indexes. Nothing longer is read.
 pub(crate) const PROFILE_FILE_LIMIT: u64 = u32::MAX as u64 + 3;

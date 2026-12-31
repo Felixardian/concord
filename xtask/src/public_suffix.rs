@@ -311,10 +311,7 @@ mod tests {
             .lines()
             .find_map(|line| line.strip_prefix("sha256 "))
             .expect("VERSION names the list's sha256");
-        let digest: String = Sha256::digest(&list)
-            .iter()
-            .map(|byte| format!("{byte:02x}"))
-            .collect();
+        let digest = hex::encode(Sha256::digest(&list));
         assert_eq!(
             digest, pinned,
             "{LIST} differs from the revision VERSION pins"

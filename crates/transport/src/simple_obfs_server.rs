@@ -8,22 +8,23 @@ use concord_common::BoxStream;
 use concord_common::http_date::http_date;
 use concord_common::http_text::is_token;
 use concord_common::layered::Layered;
+use concord_common::plugin::SimpleObfsMode;
 use rand::RngExt;
 
 use crate::http_obfs::{FirstRequest, HeadStrip};
 use crate::http1::{HeadReader, invalid, percent_decode};
 use crate::request_target::split_request_target;
 use crate::server::MAX_REQUEST_HEAD;
-use crate::simple_obfs::{ObfsMode, TlsRead, TlsWrite};
+use crate::simple_obfs::{TlsRead, TlsWrite};
 
 static NGINX_VERSION: LazyLock<(u8, u8)> = LazyLock::new(|| {
     let mut rng = rand::rng();
     (rng.random_range(0..11), rng.random_range(0..12))
 });
 
-pub fn wrap_simple_obfs_server(io: BoxStream, mode: ObfsMode) -> BoxStream {
+pub fn wrap_simple_obfs_server(io: BoxStream, mode: SimpleObfsMode) -> BoxStream {
     match mode {
-        ObfsMode::Http => Box::new(Layered::new(
+        SimpleObfsMode::Http => Box::new(Layered::new(
             io,
             HeadStrip::validated(
                 HeadReader::with_limit(MAX_REQUEST_HEAD).with_line_check(check_head_line),
@@ -31,7 +32,7 @@ pub fn wrap_simple_obfs_server(io: BoxStream, mode: ObfsMode) -> BoxStream {
             ),
             FirstRequest::new(Box::new(http_response)),
         )),
-        ObfsMode::Tls => Box::new(Layered::new(
+        SimpleObfsMode::Tls => Box::new(Layered::new(
             io,
             TlsRead::server(),
             TlsWrite::new(server_hello),
@@ -181,7 +182,7 @@ mod tests {
     use super::*;
     use crate::simple_obfs::{ObfsOptions, wrap};
 
-    async fn round_trip(mode: ObfsMode) {
+    async fn round_trip(mode: SimpleObfsMode) {
         let (client_io, server_io) = duplex(1 << 16);
         let mut client = wrap(
             Box::new(client_io),
@@ -226,8 +227,8 @@ mod tests {
 
     #[tokio::test]
     async fn http_and_tls_obfs_round_trip_between_client_and_server() {
-        round_trip(ObfsMode::Http).await;
-        round_trip(ObfsMode::Tls).await;
+        round_trip(SimpleObfsMode::Http).await;
+        round_trip(SimpleObfsMode::Tls).await;
     }
 
     #[tokio::test]
@@ -250,7 +251,7 @@ mod tests {
             &b"GET / HTTP/1.1\r\nConnection: Upgrade\r\nTransfer-Encoding: chunked\r\nTransfer-Encoding: chunked\r\n\r\n"[..],
         ] {
             let (mut peer, server_io) = duplex(1024);
-            let mut server = wrap_simple_obfs_server(Box::new(server_io), ObfsMode::Http);
+            let mut server = wrap_simple_obfs_server(Box::new(server_io), SimpleObfsMode::Http);
             peer.write_all(bad).await.unwrap();
             drop(peer);
             let err = server.read(&mut [0u8; 16]).await.unwrap_err();
@@ -269,7 +270,7 @@ mod tests {
             &b"GET http://[fe80::1%25\xff]/ HTTP/1.1\r\nConnection: Upgrade\r\n\r\nhello"[..],
         ] {
             let (mut peer, server_io) = duplex(1024);
-            let mut server = wrap_simple_obfs_server(Box::new(server_io), ObfsMode::Http);
+            let mut server = wrap_simple_obfs_server(Box::new(server_io), SimpleObfsMode::Http);
             peer.write_all(ok).await.unwrap();
             let mut got = [0u8; 5];
             server.read_exact(&mut got).await.unwrap();
@@ -277,7 +278,7 @@ mod tests {
         }
 
         let (mut peer, server_io) = duplex(1 << 16);
-        let mut server = wrap_simple_obfs_server(Box::new(server_io), ObfsMode::Http);
+        let mut server = wrap_simple_obfs_server(Box::new(server_io), SimpleObfsMode::Http);
         let flood = tokio::spawn(async move {
             let line = [b'X'; 4096];
             for _ in 0..300 {
@@ -309,7 +310,7 @@ mod tests {
             &b"GET / HTTP/1.1\r\nHost: a\x01\r\nX"[..],
         ] {
             let (mut peer, server_io) = duplex(1024);
-            let mut server = wrap_simple_obfs_server(Box::new(server_io), ObfsMode::Http);
+            let mut server = wrap_simple_obfs_server(Box::new(server_io), SimpleObfsMode::Http);
             peer.write_all(early_reject).await.unwrap();
             let err = tokio::time::timeout(Duration::from_secs(2), server.read(&mut [0u8; 16]))
                 .await
@@ -332,7 +333,7 @@ mod tests {
             &b"GET / HTTP/1.1\r\nHost: a\x01\r\n"[..],
         ] {
             let (mut peer, server_io) = duplex(1024);
-            let mut server = wrap_simple_obfs_server(Box::new(server_io), ObfsMode::Http);
+            let mut server = wrap_simple_obfs_server(Box::new(server_io), SimpleObfsMode::Http);
             peer.write_all(wait_for_head).await.unwrap();
             assert!(
                 tokio::time::timeout(Duration::from_millis(80), server.read(&mut [0u8; 16]))
@@ -347,7 +348,7 @@ mod tests {
     #[tokio::test]
     async fn http_server_streams_without_buffering_huge_content_length() {
         let (mut peer, server_io) = duplex(1024);
-        let mut server = wrap_simple_obfs_server(Box::new(server_io), ObfsMode::Http);
+        let mut server = wrap_simple_obfs_server(Box::new(server_io), SimpleObfsMode::Http);
         peer.write_all(
             b"GET / HTTP/1.1\r\nHost: a.test\r\nConnection: Upgrade\r\nContent-Length: 999999999\r\n\r\nhello",
         )
@@ -377,7 +378,7 @@ mod tests {
     #[tokio::test]
     async fn tls_server_streams_long_sni_byte_by_byte_and_rejects_truncated_length() {
         let (mut peer, server_io) = duplex(4096);
-        let mut server = wrap_simple_obfs_server(Box::new(server_io), ObfsMode::Tls);
+        let mut server = wrap_simple_obfs_server(Box::new(server_io), SimpleObfsMode::Tls);
         let mut wire = vec![0u8; 9 * 16 - 4];
         wire.extend_from_slice(&[0, 2, b'h', b'i']);
         wire.extend_from_slice(&[0u8; 7]);
@@ -396,7 +397,7 @@ mod tests {
         assert_eq!(&got, b"hibye");
 
         let (mut peer, server_io) = duplex(1024);
-        let mut server = wrap_simple_obfs_server(Box::new(server_io), ObfsMode::Tls);
+        let mut server = wrap_simple_obfs_server(Box::new(server_io), SimpleObfsMode::Tls);
         peer.write_all(&[0u8; 9 * 16 - 4 + 1]).await.unwrap();
         drop(peer);
         let err = server.read(&mut [0u8; 16]).await.unwrap_err();

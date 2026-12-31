@@ -40,9 +40,7 @@ use policy::CertPolicy;
 pub use policy::provider;
 pub use quic::{QuicOffer, QuicTls};
 pub use reality::SessionIdSealer;
-pub use record::{TlsRead, TlsWrite};
-pub use record_io::RecordIo;
-pub use tls13::stream::Tls13Stream;
+pub use record::{RecordStream, TlsRead, TlsWrite};
 pub use trust::{SystemRoots, TrustStore, parse_certificates};
 
 pub use rustls::ClientConfig;
@@ -66,15 +64,7 @@ pub fn quic_client_config(
     trust: Arc<TrustStore>,
     alpn: &[&str],
 ) -> Result<Arc<ClientConfig>, TlsError> {
-    let policy = Arc::new(CertPolicy::new(options, trust)?);
-    let auth = client_auth::load_client_auth(options)?;
-    rustls_backend::client_config(
-        policy,
-        alpn_bytes(alpn),
-        auth,
-        true,
-        options.ech_config_list.as_deref(),
-    )
+    client_config(options, trust, alpn, true)
 }
 
 /// The global `skip-cert-verify` is passed here by the caller and nowhere else.
@@ -87,27 +77,24 @@ pub fn http_client_config(
         skip_cert_verify,
         ..TlsOptions::default()
     };
-    http_client_config_for(&options, trust, alpn)
+    client_config(&options, trust, alpn, false)
 }
 
-pub fn http_client_config_for(
+fn client_config(
     options: &TlsOptions,
     trust: Arc<TrustStore>,
     alpn: &[&str],
+    tls13_only: bool,
 ) -> Result<Arc<ClientConfig>, TlsError> {
     let policy = Arc::new(CertPolicy::new(options, trust)?);
     let auth = client_auth::load_client_auth(options)?;
     rustls_backend::client_config(
         policy,
-        alpn_bytes(alpn),
+        alpn.iter().map(|proto| proto.as_bytes().to_vec()).collect(),
         auth,
-        false,
+        tls13_only,
         options.ech_config_list.as_deref(),
     )
-}
-
-fn alpn_bytes(alpn: &[&str]) -> Vec<Vec<u8>> {
-    alpn.iter().map(|proto| proto.as_bytes().to_vec()).collect()
 }
 
 #[cfg(any(test, feature = "fuzzing"))]

@@ -8,6 +8,7 @@ use std::collections::HashSet;
 use std::net::{IpAddr, SocketAddr};
 
 use concord_common::Address;
+use concord_common::plugin::{ShadowTlsVersion, SimpleObfsMode};
 use indexmap::IndexMap;
 use ipnetwork::IpNetwork;
 
@@ -237,7 +238,7 @@ pub struct MuxBrutal {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ShadowTlsServer {
-    pub version: u8,
+    pub version: ShadowTlsVersion,
     pub password: String,
     pub users: Vec<(String, String)>,
     pub handshake: ShadowTlsHandshake,
@@ -309,12 +310,6 @@ pub enum WildcardSni {
     Off,
     Authed,
     All,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum SimpleObfsMode {
-    Http,
-    Tls,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

@@ -12,7 +12,7 @@ use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use super::frames::{ALERT, APPLICATION_DATA, FrameReader, HEADER, MAX_PLAINTEXT};
 use crate::http1::invalid;
 use crate::outgoing::Outgoing;
-use crate::read_byte::poll_within;
+use crate::read_byte::{poll_fill, poll_within};
 
 pub(super) const HMAC_SIZE: usize = 4;
 pub(super) const HMAC_HEADER: usize = HEADER + HMAC_SIZE;
@@ -87,21 +87,8 @@ impl ReadLayer for V2Read {
             if self.remaining > 0 {
                 return poll_within(io, cx, buf, &mut self.remaining);
             }
-            let Some(window) = self.head.get_mut(self.head_have..) else {
-                return Poll::Ready(Err(invalid("shadow-tls: header window")));
-            };
-            let mut window = ReadBuf::new(window);
-            ready!(Pin::new(&mut *io).poll_read(cx, &mut window))?;
-            let got = window.filled().len();
-            if got == 0 {
-                if self.head_have == 0 {
-                    return Poll::Ready(Ok(()));
-                }
-                return Poll::Ready(Err(io::ErrorKind::UnexpectedEof.into()));
-            }
-            self.head_have += got;
-            if self.head_have < HEADER {
-                continue;
+            if !ready!(poll_fill(io, cx, &mut self.head, &mut self.head_have))? {
+                return Poll::Ready(Ok(()));
             }
             self.head_have = 0;
             let [kind, _, _, hi, lo] = self.head;

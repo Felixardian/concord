@@ -145,12 +145,7 @@ fn value_at(document: &ParsedDocument, segments: &[String]) -> Value {
 /// A top-level key, compact rule lines read as the list they stand for.
 fn key_of<'d>(document: &'d ParsedDocument, key: &str) -> Option<Cow<'d, Value>> {
     match (&document.rules, key) {
-        (Some(lines), "rules") => Some(Cow::Owned(Value::Array(
-            lines
-                .iter()
-                .map(|line| Value::String(line.to_string()))
-                .collect(),
-        ))),
+        (Some(lines), "rules") => Some(Cow::Owned(Value::Array(lines.to_values()))),
         _ => document.root.get(key).map(Cow::Borrowed),
     }
 }

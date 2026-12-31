@@ -19,7 +19,7 @@ use super::crypto::{
 use super::one_shot::{one_shot_open, one_shot_seal};
 use crate::addr_codec::VMESS;
 use crate::ctx::Clock;
-use crate::util::invalid_data;
+use crate::util::{invalid_data, unix_secs};
 use crate::v2ray::user_id;
 
 const CMD_TCP: u8 = 1;
@@ -233,9 +233,7 @@ impl VmessCfg {
     }
 
     fn seconds(&self) -> u64 {
-        (self.clock)()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map_or(0, |elapsed| elapsed.as_secs())
+        unix_secs((self.clock)())
     }
 
     pub(super) fn prepare_with_rng(

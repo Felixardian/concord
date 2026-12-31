@@ -290,11 +290,7 @@ pub(crate) fn start_runner(
         options,
         source,
         TunDeps {
-            sink: Arc::new(HandlerSink::new(
-                handler,
-                &options.inbound_name,
-                tasks.clone(),
-            )),
+            sink: Arc::new(HandlerSink::new(handler, tasks.clone())),
             dns: Some(tunnel.live_dns()),
             congestion,
             exclusion: hooks.exclusion,

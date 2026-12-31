@@ -9,7 +9,7 @@ use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
 use crate::http1::invalid;
 use crate::outgoing::Outgoing;
-use crate::read_byte::poll_within;
+use crate::read_byte::{poll_fill, poll_within};
 
 const FIRST_PADDINGS: usize = 16;
 const MAX_FRAME: usize = 65535;
@@ -147,28 +147,15 @@ impl ReadLayer for PaddedRead {
             }
             match &mut this.read {
                 Read::Header { buf: head, have } => {
-                    let Some(window) = head.get_mut(*have..) else {
-                        return Poll::Ready(Err(invalid("padding header window")));
+                    if !ready!(poll_fill(io, cx, head, have))? {
+                        return Poll::Ready(Ok(()));
+                    }
+                    let [d0, d1, p0, p1] = *head;
+                    this.read = Read::Data {
+                        left: usize::from(u16::from_be_bytes([d0, d1])),
+                        padding: usize::from(u16::from_be_bytes([p0, p1])),
                     };
-                    let mut window = ReadBuf::new(window);
-                    ready!(Pin::new(&mut *io).poll_read(cx, &mut window))?;
-                    let got = window.filled().len();
-                    if got == 0 {
-                        return Poll::Ready(if *have == 0 {
-                            Ok(())
-                        } else {
-                            Err(io::ErrorKind::UnexpectedEof.into())
-                        });
-                    }
-                    *have += got;
-                    if *have == head.len() {
-                        let [d0, d1, p0, p1] = *head;
-                        this.read = Read::Data {
-                            left: usize::from(u16::from_be_bytes([d0, d1])),
-                            padding: usize::from(u16::from_be_bytes([p0, p1])),
-                        };
-                        this.frames += 1;
-                    }
+                    this.frames += 1;
                 }
                 Read::Data { left, padding } => {
                     if *left == 0 {

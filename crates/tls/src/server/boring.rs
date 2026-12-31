@@ -19,7 +19,6 @@ use super::{EchCerts, ServerPolicy, ServerTlsError, select_alpn};
 use crate::TlsConn;
 use crate::boring_backend::{self, BoringStream, LogSlot};
 use crate::ech::build_ssl_ech_keys;
-use crate::record::RecordStream;
 use crate::record_io::RecordIo;
 
 pub(super) struct BoringCert {
@@ -227,9 +226,7 @@ impl BoringServer {
             }
             return Ok(TlsConn::Boring(Box::new(stream)));
         };
-        let placeholder: BoxStream = Box::new(tokio::io::duplex(1).0);
-        let io = std::mem::replace(stream.get_mut(), RecordIo::new(placeholder));
-        let mut record = RecordStream::new(io, keys, alpn, Vec::new(), Vec::new()).serving();
+        let mut record = boring_backend::take_record(&mut stream, keys, alpn).serving();
         if matches!(read_mode, ReadMode::Unaligned) {
             record = record.strict_eof();
             record.set_unaligned();

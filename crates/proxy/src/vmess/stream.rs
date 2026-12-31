@@ -10,9 +10,7 @@ use concord_transport::Outgoing;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
 use super::cfb::CfbDecryptor;
-use super::crypto::{
-    BodyDecoder, BodyEncoder, CHUNK, Chunk, Frame, OVERHEAD, Security, legacy_response_decryptor,
-};
+use super::crypto::{BodyDecoder, BodyEncoder, CHUNK, Chunk, Frame, OVERHEAD, Security};
 use super::header::{
     HandshakeAuth, HeaderAead, OutboundRequest, Request, RequestTarget, SEALED_LENGTH, VmessCfg,
 };
@@ -203,7 +201,7 @@ impl ReadBufState {
     ) -> Poll<io::Result<ResponseKeys>> {
         let (key, nonce) = request.response_legacy_keys();
         if self.cfb.is_none() {
-            self.cfb = Some(legacy_response_decryptor(&key, &nonce)?);
+            self.cfb = Some(CfbDecryptor::new(&key, &nonce)?);
         }
         ready!(self.poll_fill_exact(cx, io, 4))?;
         let command_len = self
@@ -255,7 +253,7 @@ impl ReadBufState {
         self.pending = body.total;
         self.release();
         if request.security == Security::Legacy {
-            self.cfb = Some(legacy_response_decryptor(&body.key, &body.nonce)?);
+            self.cfb = Some(CfbDecryptor::new(&body.key, &body.nonce)?);
             self.deciphered = self.start;
         }
         Poll::Ready(Ok(()))
@@ -567,7 +565,7 @@ impl<S> VmessStream<S> {
     ) -> io::Result<Self> {
         let decoder = BodyDecoder::new(&request, &request.key, &request.nonce)?;
         let cfb = (request.security == Security::Legacy)
-            .then(|| legacy_response_decryptor(&request.key, &request.nonce))
+            .then(|| CfbDecryptor::new(&request.key, &request.nonce))
             .transpose()?;
         let handshake = OutboundHandshake::Response(response_head);
         Ok(VmessStream {
@@ -1246,7 +1244,7 @@ pub(super) mod tests {
 
             let mut body = strip_aead_handshake(&cmd_key, &stream.io.wire).to_vec();
             if security == Security::Legacy {
-                legacy_response_decryptor(&stream.request.key, &stream.request.nonce)
+                CfbDecryptor::new(&stream.request.key, &stream.request.nonce)
                     .unwrap()
                     .decrypt(&mut body)
                     .unwrap();

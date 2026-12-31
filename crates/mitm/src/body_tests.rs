@@ -731,7 +731,8 @@ fn each_replacement_of_a_rule_is_charged_beside_the_one_it_reads() {
     assert!(lease.ensure(400));
     let fallback = lease.clone();
     let input = Bytes::from(vec![b'a'; 400]);
-    let rule = crate::rules::parse_body_rewrite("http-response ^http:// a bb bb cc").unwrap();
+    let rule =
+        crate::rules::testkit::parse_body_rewrite("http-response ^http:// a bb bb cc").unwrap();
     let done = apply_rules(Content::Plain(input), &[Arc::new(rule)], 4096, lease);
     let (_, lease) = done.unwrap();
     // The input, the first output of 800 and the second of 800 were alive together.
@@ -763,7 +764,8 @@ async fn the_buffers_of_one_body_are_charged_together() {
     let alive = wire_len + decoded_len(&content);
     assert!(pool.used() >= alive, "{} < {alive}", pool.used());
 
-    let rule = crate::rules::parse_body_rewrite("http-response ^http:// a bb c d").unwrap();
+    let rule =
+        crate::rules::testkit::parse_body_rewrite("http-response ^http:// a bb c d").unwrap();
     let (outcome, lease) = apply_rules(content, &[Arc::new(rule)], 1024, lease).unwrap();
     let crate::rewrite::RewriteOutcome::Rewritten(out) = outcome else {
         panic!("expected Rewritten");

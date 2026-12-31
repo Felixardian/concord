@@ -117,15 +117,8 @@ impl TlsConnector {
         let client_auth = load_client_auth(&options)?;
 
         if let Some(reality) = options.reality.clone() {
-            // mihomo's REALITY hello carries the uTLS preset's ALPN whatever the node or
-            // its network asks for.
-            let client = RealityClient::new(
-                reality,
-                options.client_fingerprint,
-                Vec::new(),
-                trust,
-                &options.tasks,
-            )?;
+            let client =
+                RealityClient::new(reality, options.client_fingerprint, trust, &options.tasks)?;
             return Ok(Self {
                 server_name,
                 engine: Engine::Tls13(client),
@@ -357,7 +350,7 @@ impl TlsConnector {
             )),
             Engine::Boring(connector) if aligned => connector.connect(name, io).await?,
             Engine::Boring(connector) => connector.connect_buffered(name, io).await?,
-            Engine::Tls13(client) => TlsConn::Tls13(Box::new(client.connect(io, &name).await?)),
+            Engine::Tls13(client) => TlsConn::Record(Box::new(client.connect(io, &name).await?)),
         };
         if !aligned {
             conn.set_unaligned();

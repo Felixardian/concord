@@ -9,12 +9,13 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
+use concord_common::plugin::SimpleObfsMode;
 use concord_common::serve::{
     DatagramSeal, DatagramService, InboundCx, Opened, Peer, ServeFuture, StreamService,
 };
 use concord_common::{Address, BoxStream, ClockOffset, InboundKind, PacketBuf, PeekedStream};
 use concord_config::listener::SsServer;
-use concord_transport::{ObfsMode, wrap_simple_obfs_server};
+use concord_transport::wrap_simple_obfs_server;
 use shadowsocks::config::{ServerType, ServerUser, ServerUserManager};
 use shadowsocks::context::{Context as SsContext, SharedContext};
 use shadowsocks::crypto::{CipherCategory, CipherKind};
@@ -25,7 +26,7 @@ use tokio::net::TcpStream;
 
 use super::front::AuthFront;
 use super::mux::{Mux, MuxServe};
-use super::{ServerError, bounded, flows, obfs_mode, user};
+use super::{ServerError, bounded, flows, user};
 use crate::ss::crypto::{ServerStream, SsKey, parse_method};
 use crate::ss::udp::wire::{
     self as udp, Cipher2022, EcbKey, Header2022, Legacy, Open2022, PacketIds, Scheme, Seal2022,
@@ -68,7 +69,7 @@ enum OneUdp {
 pub(super) struct Ss {
     kind: CipherKind,
     keys: Keys,
-    simple_obfs: Option<ObfsMode>,
+    simple_obfs: Option<SimpleObfsMode>,
     kept: Arc<Kept>,
     mux: Arc<MuxServe>,
     clock: Arc<ClockOffset>,
@@ -164,7 +165,7 @@ pub(super) fn build(
             }
         }
     };
-    let simple_obfs = server.simple_obfs.map(obfs_mode);
+    let simple_obfs = server.simple_obfs;
     Ok(Arc::new(Ss {
         kind,
         keys,

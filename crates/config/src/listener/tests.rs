@@ -1,3 +1,4 @@
+use concord_common::plugin::ShadowTlsVersion;
 use concord_common::xhttp::{DataPlacement, IdPlacement, PaddingPlacement};
 use serde_json::{Value, json};
 
@@ -302,7 +303,7 @@ fn a_shadow_tls_block_is_read_as_mihomo_decodes_it() {
     else {
         panic!("shadow-tls security")
     };
-    assert_eq!(shadow.version, 3);
+    assert_eq!(shadow.version, ShadowTlsVersion::V3);
     assert_eq!(
         shadow.users,
         [
@@ -345,7 +346,7 @@ fn a_shadow_tls_block_is_read_as_mihomo_decodes_it() {
         json!({"enable": true, "version": "1", "handshake": {"dest": "a.test:443"},
         "handshake-for-server-name": {"b.test": {"dest": ""}}, "wildcard-sni": "any"}),
     );
-    assert_eq!(v1.version, 1);
+    assert_eq!(v1.version, ShadowTlsVersion::V1);
     assert!(v1.handshake_for_server_name.is_empty());
     assert_eq!(v1.wildcard_sni, WildcardSni::Off);
     for listener in [

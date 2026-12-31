@@ -54,6 +54,25 @@ fn unmask(
 pub struct GeckoRange;
 
 #[derive(Clone)]
+pub struct GeckoOptions {
+    password: Vec<u8>,
+    min: usize,
+    max: usize,
+}
+
+impl GeckoOptions {
+    /// A size of 0 is the default one.
+    pub fn new(password: Vec<u8>, min: usize, max: usize) -> Result<Self, GeckoRange> {
+        let min = if min == 0 { GECKO_DEFAULT_MIN } else { min };
+        let max = if max == 0 { GECKO_DEFAULT_MAX } else { max };
+        if min > max || max > GECKO_MAX_ON_WIRE {
+            return Err(GeckoRange);
+        }
+        Ok(GeckoOptions { password, min, max })
+    }
+}
+
+#[derive(Clone)]
 pub(crate) struct Salamander {
     password: Vec<u8>,
 }
@@ -242,21 +261,16 @@ pub(crate) struct Gecko {
 }
 
 impl Gecko {
-    pub(crate) fn new(password: &[u8], min: usize, max: usize) -> Result<Self, GeckoRange> {
-        let min = if min == 0 { GECKO_DEFAULT_MIN } else { min };
-        let max = if max == 0 { GECKO_DEFAULT_MAX } else { max };
-        if min > max || max > GECKO_MAX_ON_WIRE {
-            return Err(GeckoRange);
-        }
-        Ok(Gecko {
-            salamander: Salamander::new(password),
-            min,
-            max,
+    pub(crate) fn new(options: &GeckoOptions) -> Self {
+        Gecko {
+            salamander: Salamander::new(&options.password),
+            min: options.min,
+            max: options.max,
             next_id: 0,
             pending: HashMap::new(),
             per_source: HashMap::new(),
             last_sweep: Instant::now(),
-        })
+        }
     }
 
     /// Appends the datagrams that carry `packet`, each one sealed.
@@ -508,9 +522,13 @@ mod tests {
         assert!(open(&Salamander::new(b"x"), &mut [0u8; 8]).is_none());
     }
 
+    fn gecko_with(password: &[u8], min: usize, max: usize) -> Gecko {
+        Gecko::new(&GeckoOptions::new(password.to_vec(), min, max).unwrap())
+    }
+
     #[test]
     fn gecko_passes_short_header_packets_whole() {
-        let mut gecko = Gecko::new(b"pw", 0, 0).unwrap();
+        let mut gecko = gecko_with(b"pw", 0, 0);
         let mut datagrams = Vec::new();
         gecko.seal(&[0x41, 1, 2, 3], &mut datagrams);
         assert_eq!(datagrams.len(), 1);
@@ -523,7 +541,7 @@ mod tests {
 
     #[test]
     fn gecko_fragments_long_header_packets_and_reassembles_them() {
-        let mut gecko = Gecko::new(b"pw", 512, 1200).unwrap();
+        let mut gecko = gecko_with(b"pw", 512, 1200);
         let packet: Vec<u8> = std::iter::once(0xc0)
             .chain((0..1100u32).map(|i| (i % 251) as u8))
             .collect();
@@ -547,13 +565,13 @@ mod tests {
 
     #[test]
     fn gecko_rejects_a_bad_size_range() {
-        assert!(Gecko::new(b"pw", 900, 800).is_err());
-        assert!(Gecko::new(b"pw", 10, 4096).is_err());
+        assert!(GeckoOptions::new(b"pw".to_vec(), 900, 800).is_err());
+        assert!(GeckoOptions::new(b"pw".to_vec(), 10, 4096).is_err());
     }
 
     #[test]
     fn a_fragment_with_an_impossible_header_is_dropped() {
-        let mut gecko = Gecko::new(b"pw", 0, 0).unwrap();
+        let mut gecko = gecko_with(b"pw", 0, 0);
         let salamander = Salamander::new(b"pw");
         let mut datagram = Vec::new();
         salamander.seal(&[FRAGMENT_FLAG, 1, 0x91, 0, 0, 7], &mut datagram);
@@ -574,7 +592,7 @@ mod tests {
             "a587111e36de7dc40eb22f72ef179b7a652ad0fdc768c7c60e4bfc1758",
             "32a712bdc1b863c7f7b2e16380c6269285a150240c9c4370ccf55e3f8e5c1b3dbd1b68d33f61dd495497a345b1",
         ];
-        let mut gecko = Gecko::new(b"gecko-pw", 1, 64).unwrap();
+        let mut gecko = gecko_with(b"gecko-pw", 1, 64);
         let mut whole = None;
         for datagram in wire {
             let mut bytes = hex::decode(datagram).unwrap();

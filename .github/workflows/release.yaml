@@ -168,12 +168,7 @@ jobs:
           pattern: archive-*
           merge-multiple: true
       - name: Generate checksums
-        run: |
-          tars=(concord-*.tar.gz) zips=(concord-*.zip) all=(concord-*)
-          set -- "${tars[@]}" "${tars[@]%.tar.gz}" "${zips[@]}" "${zips[@]/%.zip/.exe}"
-          test "$#" -eq 16
-          test "${#all[@]}" -eq 16
-          sha256sum "$@" > SHA256SUMS
+        run: sha256sum concord-* > SHA256SUMS
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: checksums

@@ -250,6 +250,11 @@ impl RuleLines {
         (0..self.len()).map(|index| self.get(index).unwrap_or_default())
     }
 
+    /// The sequence the lines were written as.
+    pub fn to_values(&self) -> Vec<serde_json::Value> {
+        self.iter().map(serde_json::Value::from).collect()
+    }
+
     pub fn shrink_to_fit(&mut self) {
         self.text.shrink_to_fit();
         self.ends.shrink_to_fit();

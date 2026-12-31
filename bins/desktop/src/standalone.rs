@@ -7,6 +7,7 @@ use std::process::ExitCode;
 use std::sync::Arc;
 
 use concord_api::{Control, ControlService, Delivery, EventStream};
+use concord_engine::ops::PROFILE_FILE;
 use concord_proto::types::{CoreInitParams, LogEntry, LogLevel, LogWatchParams};
 use concord_proto::{ApiError, ErrorData};
 use futures_util::StreamExt;
@@ -27,8 +28,6 @@ Usage: concord run [-c <file>] [-d <directory>] [options]
 The profile is copied to <directory>/config.yaml, which the core owns. SIGHUP re-reads it.
 ";
 
-const CONFIG_FILE: &str = "config.yaml";
-
 #[derive(Debug, PartialEq)]
 pub enum Command {
     Run(Options),
@@ -39,19 +38,13 @@ pub enum Command {
 pub struct Options {
     pub config: Option<PathBuf>,
     pub home: PathBuf,
-    pub memory_watchdog: Option<bool>,
-    pub memory_limit: Option<u64>,
-    pub memory_safety_margin: Option<u64>,
-    pub memory_report_only: Option<bool>,
+    pub watchdog: concord_proto::types::Options,
 }
 
 pub fn parse(args: impl IntoIterator<Item = String>) -> Result<Command, String> {
     let mut config = None;
     let mut home = None;
-    let mut memory_watchdog = None;
-    let mut memory_limit = None;
-    let mut memory_safety_margin = None;
-    let mut memory_report_only = None;
+    let mut watchdog = concord_proto::types::Options::default();
     let mut args = args.into_iter();
     while let Some(arg) = args.next() {
         match arg.as_str() {
@@ -64,11 +57,11 @@ pub fn parse(args: impl IntoIterator<Item = String>) -> Result<Command, String> 
                 let value = args.next().ok_or_else(|| format!("{arg} needs a value"))?;
                 home = Some(PathBuf::from(value));
             }
-            "--memory-watchdog" => memory_watchdog = Some(true),
-            "--memory-report-only" => memory_report_only = Some(true),
+            "--memory-watchdog" => watchdog.memory_watchdog = Some(true),
+            "--memory-report-only" => watchdog.memory_report_only = Some(true),
             "--memory-limit" => {
                 let value = args.next().ok_or_else(|| format!("{arg} needs a value"))?;
-                memory_limit = Some(
+                watchdog.memory_limit = Some(
                     value
                         .parse::<u64>()
                         .map_err(|_| format!("{arg}: invalid byte count {value}"))?,
@@ -76,7 +69,7 @@ pub fn parse(args: impl IntoIterator<Item = String>) -> Result<Command, String> 
             }
             "--memory-safety-margin" => {
                 let value = args.next().ok_or_else(|| format!("{arg} needs a value"))?;
-                memory_safety_margin = Some(
+                watchdog.memory_safety_margin = Some(
                     value
                         .parse::<u64>()
                         .map_err(|_| format!("{arg}: invalid byte count {value}"))?,
@@ -92,10 +85,7 @@ pub fn parse(args: impl IntoIterator<Item = String>) -> Result<Command, String> 
     Ok(Command::Run(Options {
         config,
         home,
-        memory_watchdog,
-        memory_limit,
-        memory_safety_margin,
-        memory_report_only,
+        watchdog,
     }))
 }
 
@@ -153,13 +143,7 @@ async fn start(control: &Arc<Control>, options: &Options) -> Result<PathBuf, Str
         })
         .await
         .map_err(|err| err.to_string())?;
-    control.set_cli_watchdog_options(concord_proto::types::Options {
-        memory_watchdog: options.memory_watchdog,
-        memory_limit: options.memory_limit,
-        memory_safety_margin: options.memory_safety_margin,
-        memory_report_only: options.memory_report_only,
-        ..Default::default()
-    });
+    control.set_cli_watchdog_options(options.watchdog.clone());
     point(control, options).map_err(|err| err.to_string())?;
     load(control, options, &home).await?;
     control
@@ -187,7 +171,7 @@ fn absolute(path: &Path) -> std::io::Result<PathBuf> {
 async fn load(control: &Control, options: &Options, home: &Path) -> Result<(), String> {
     let source = match options.config.as_deref() {
         Some(config) => absolute(config).map_err(|err| err.to_string())?,
-        None => home.join(CONFIG_FILE),
+        None => home.join(PROFILE_FILE),
     };
     let applied = match control
         .reload_profile_as(concord_api::Origin::Host, concord_api::Reload::Started)
@@ -321,19 +305,19 @@ mod tests {
         let expected = Command::Run(Options {
             config: Some(PathBuf::from("a.yaml")),
             home: PathBuf::from("home"),
-            memory_watchdog: None,
-            memory_limit: None,
-            memory_safety_margin: None,
-            memory_report_only: None,
+            watchdog: Default::default(),
         });
         assert_eq!(parse_args(&["-c", "a.yaml", "-d", "home"]), Ok(expected));
         let expected = Command::Run(Options {
             config: Some(PathBuf::from("a.yaml")),
             home: PathBuf::from("home"),
-            memory_watchdog: Some(true),
-            memory_limit: Some(104_857_600),
-            memory_safety_margin: Some(5_242_880),
-            memory_report_only: Some(true),
+            watchdog: concord_proto::types::Options {
+                memory_watchdog: Some(true),
+                memory_limit: Some(104_857_600),
+                memory_safety_margin: Some(5_242_880),
+                memory_report_only: Some(true),
+                ..Default::default()
+            },
         });
         assert_eq!(
             parse_args(&[
@@ -387,7 +371,7 @@ mod tests {
     async fn a_profile_refused_on_load_changes_neither_the_working_file_nor_the_runtime() {
         let dir = tempfile::tempdir().unwrap();
         let config = dir.path().join("profile.yaml");
-        let working = dir.path().join(CONFIG_FILE);
+        let working = dir.path().join(PROFILE_FILE);
         let good = "mixed-port: 0\nlog-level: warning\n";
         let bad = "mixed-port: 0\nlog-level: debug\nproxy-providers:\n  \
                    p: {type: file, path: p.yaml, payload: [{name: n, type: direct}]}\n\
@@ -397,10 +381,7 @@ mod tests {
         let options = Options {
             config: Some(config.clone()),
             home: dir.path().to_path_buf(),
-            memory_watchdog: None,
-            memory_limit: None,
-            memory_safety_margin: None,
-            memory_report_only: None,
+            watchdog: Default::default(),
         };
         load(&control, &options, dir.path()).await.unwrap();
         let level = control
@@ -454,10 +435,7 @@ mod tests {
         Options {
             config: config.map(|name| home.join(name)),
             home: home.to_path_buf(),
-            memory_watchdog: None,
-            memory_limit: None,
-            memory_safety_margin: None,
-            memory_report_only: None,
+            watchdog: Default::default(),
         }
     }
 
@@ -498,18 +476,15 @@ mod tests {
         let options = Options {
             config: Some(config.clone()),
             home: dir.path().to_path_buf(),
-            memory_watchdog: Some(true),
-            memory_limit: Some(256 << 20),
-            memory_safety_margin: Some(16 << 20),
-            memory_report_only: Some(true),
+            watchdog: concord_proto::types::Options {
+                memory_watchdog: Some(true),
+                memory_limit: Some(256 << 20),
+                memory_safety_margin: Some(16 << 20),
+                memory_report_only: Some(true),
+                ..Default::default()
+            },
         };
-        control.set_cli_watchdog_options(concord_proto::types::Options {
-            memory_watchdog: options.memory_watchdog,
-            memory_limit: options.memory_limit,
-            memory_safety_margin: options.memory_safety_margin,
-            memory_report_only: options.memory_report_only,
-            ..Default::default()
-        });
+        control.set_cli_watchdog_options(options.watchdog.clone());
         load(&control, &options, dir.path()).await.unwrap();
         control.engine_start(Default::default()).await.unwrap();
 

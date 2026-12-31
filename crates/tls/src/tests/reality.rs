@@ -96,7 +96,7 @@ async fn round_trips_for_every_fingerprint_and_key_exchange() {
             };
             let (_, got) = tokio::join!(writing, reading);
             assert_eq!(got, payload, "{fp}");
-            assert!(matches!(conn, TlsConn::Tls13(_)));
+            assert!(matches!(conn, TlsConn::Record(_)));
             if fp != ClientFingerprint::Random {
                 let offered = fp.spec().is_some_and(|s| s.offers_mlkem());
                 let want = if client_mlkem && server_hybrid && offered {

@@ -1,6 +1,6 @@
 use std::borrow::Cow;
 
-use concord_proto::ApiError;
+use concord_proto::{ApiError, ErrorObject};
 use serde::{Deserialize, Deserializer};
 use serde_json::value::RawValue;
 
@@ -48,14 +48,20 @@ fn frame_len(id: &str, key: &[u8], body: &[u8]) -> usize {
     HEAD.len() + id.len() + key.len() + body.len() + 1
 }
 
-fn error_body(error: &ApiError) -> Vec<u8> {
-    serde_json::to_vec(&error.to_object()).unwrap_or_else(|_| {
+fn error_body(error: &ErrorObject) -> Vec<u8> {
+    serde_json::to_vec(error).unwrap_or_else(|_| {
         br#"{"code":-32603,"message":"encode error","data":{"kind":"internal"}}"#.to_vec()
     })
 }
 
 pub fn error_response(id: Option<&str>, error: &ApiError) -> Vec<u8> {
-    frame(id.unwrap_or("null"), ERROR, &error_body(error))
+    frame(id.unwrap_or("null"), ERROR, &error_body(&error.to_object()))
+}
+
+pub fn protocol_error(code: i32, id: Option<&str>, error: &ApiError) -> Vec<u8> {
+    let mut object = error.to_object();
+    object.code = code;
+    frame(id.unwrap_or("null"), ERROR, &error_body(&object))
 }
 
 pub fn result_room(id: &str, max: u64) -> usize {
@@ -68,7 +74,7 @@ pub fn result_room(id: &str, max: u64) -> usize {
 pub fn reply_within(id: &str, outcome: Result<&[u8], &ApiError>, max: u64) -> Option<Vec<u8>> {
     let (key, body) = match outcome {
         Ok(result) => (RESULT, Cow::Borrowed(result)),
-        Err(error) => (ERROR, Cow::Owned(error_body(error))),
+        Err(error) => (ERROR, Cow::Owned(error_body(&error.to_object()))),
     };
     (frame_len(id, key, &body) as u64 <= max).then(|| frame(id, key, &body))
 }
@@ -104,4 +110,27 @@ pub fn event_params(sub: u64, seq: u64, events: &[Vec<u8>], dropped: u64) -> Vec
 
 pub fn resync_params(sub: u64, seq: u64) -> Vec<u8> {
     format!("{{\"sub\":{sub},\"seq\":{seq},\"resync\":true}}").into_bytes()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// FlClash tells replies apart by how their bytes begin.
+    #[test]
+    fn an_error_frame_keeps_its_bytes() {
+        let error = ApiError::invalid_params("no \"method\"");
+        let framed = |code, frame: Vec<u8>| {
+            let data = r#"{"kind":"invalid_params"}"#;
+            let body = format!(r#"{{"code":{code},"message":"no \"method\"","data":{data}}}"#);
+            let text = String::from_utf8(frame).unwrap();
+            assert!(text.ends_with(&format!(r#","error":{body}}}"#)), "{text}");
+            text
+        };
+        let refused = framed(-32600, protocol_error(-32600, Some("7"), &error));
+        assert!(refused.starts_with(r#"{"jsonrpc":"2.0","id":7,"error":{"#));
+        let unparsed = framed(-32700, protocol_error(-32700, None, &error));
+        assert!(unparsed.starts_with(r#"{"jsonrpc":"2.0","id":null,"error":{"#));
+        framed(-32602, error_response(Some("7"), &error));
+    }
 }

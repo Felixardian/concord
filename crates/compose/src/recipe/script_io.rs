@@ -51,11 +51,7 @@ pub fn script_input(document: &ParsedDocument) -> Result<String> {
         }
     }
     if let Some(lines) = &document.rules {
-        let items = lines
-            .iter()
-            .map(|line| Value::String(line.to_string()))
-            .collect();
-        entry(&mut out, "rules", &Value::Array(items))?;
+        entry(&mut out, "rules", &Value::Array(lines.to_values()))?;
     }
     for (key, list) in CONTAINERS {
         let given = document.root.get(key).is_some_and(|value| !value.is_null());

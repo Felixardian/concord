@@ -651,7 +651,8 @@ mod tests {
 
         use tokio::io::AsyncReadExt;
 
-        use super::crypto::{BodyDecoder, Chunk, legacy_response_decryptor};
+        use super::cfb::CfbDecryptor;
+        use super::crypto::{BodyDecoder, Chunk};
 
         let cases = [
             ("none", RequestOptions::default()),
@@ -726,7 +727,7 @@ mod tests {
                 .expect("wire read timed out")
                 .unwrap();
             if security == Security::Legacy {
-                legacy_response_decryptor(&request.key, &request.nonce)
+                CfbDecryptor::new(&request.key, &request.nonce)
                     .unwrap()
                     .decrypt(&mut body)
                     .unwrap();

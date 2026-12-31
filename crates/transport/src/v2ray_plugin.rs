@@ -10,7 +10,7 @@ use crate::mux_cool::{
     META_MIN_LEN, OPTION_DATA, STATUS_END, STATUS_KEEP, STATUS_KEEP_ALIVE, STATUS_NEW, frame_header,
 };
 use crate::outgoing::Outgoing;
-use crate::read_byte::poll_within;
+use crate::read_byte::{poll_fill, poll_within};
 use crate::ws::{self, WsOptions};
 
 const MAX_META: usize = 512;
@@ -104,18 +104,8 @@ impl ReadLayer for Read {
             match &mut *self {
                 Read::Ended => return Poll::Ready(Ok(())),
                 Read::MetaLen { buf: raw, have } | Read::DataLen { buf: raw, have } => {
-                    let Some(window) = raw.get_mut(*have..) else {
-                        return Poll::Ready(Err(io::ErrorKind::InvalidData.into()));
-                    };
-                    let mut window = ReadBuf::new(window);
-                    ready!(Pin::new(&mut *io).poll_read(cx, &mut window))?;
-                    let got = window.filled().len();
-                    if got == 0 {
+                    if !ready!(poll_fill(io, cx, raw, have))? {
                         return Poll::Ready(Err(io::ErrorKind::UnexpectedEof.into()));
-                    }
-                    *have += got;
-                    if *have < 2 {
-                        continue;
                     }
                     let value = usize::from(u16::from_be_bytes(*raw));
                     let is_meta = matches!(*self, Read::MetaLen { .. });

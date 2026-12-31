@@ -10,6 +10,7 @@ use std::sync::{Arc, Mutex};
 
 use aws_lc_rs::constant_time::verify_slices_are_equal;
 use concord_common::addr::join_host_port;
+use concord_common::plugin::ShadowTlsVersion;
 use concord_common::serve::HANDSHAKE_TIMEOUT;
 use concord_common::sync::lock;
 use concord_common::{BoxStream, PeekedStream};
@@ -29,13 +30,6 @@ const V2_FALLBACK_AFTER: usize = 2;
 /// Go's `io.Copy` buffer: the client hashes whole writes (`v2.go:52-64`).
 const V2_COPY: usize = 32 * 1024;
 const V2_HASH: usize = 8;
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum ShadowTlsVersion {
-    V1,
-    V2,
-    V3,
-}
 
 /// `wildcard-sni` (`server.go:263-273`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]

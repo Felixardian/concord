@@ -21,7 +21,7 @@ pub use detect::inspect_rule_set;
 use crate::domain_set::{DomainSet, DomainSetBuilder};
 use crate::error::FormatError;
 use crate::eval::{Ev, EvResult, Names};
-use crate::geo::{GeoFile, GeoStore};
+use crate::geo::{GeoError, GeoFile, GeoStore};
 use crate::mrs::{self, MrsBehavior, MrsPayload};
 use crate::prog::Prog;
 use crate::program::{CompileEnv, CompileError};
@@ -91,9 +91,18 @@ pub enum GeoFault {
 
 impl GeoFault {
     pub fn of(err: &CompileError) -> Option<GeoFault> {
-        err.missing_geo_file()
-            .map(GeoFault::Missing)
-            .or_else(|| err.invalid_geo_file().map(GeoFault::Invalid))
+        match err {
+            CompileError::Geo { source, .. } => GeoFault::from_geo(source),
+            _ => None,
+        }
+    }
+
+    /// Set when fetching the file may mend the failure.
+    pub fn from_geo(err: &GeoError) -> Option<GeoFault> {
+        match err {
+            GeoError::Missing { file, .. } => Some(GeoFault::Missing(*file)),
+            err => err.invalid_file().map(GeoFault::Invalid),
+        }
     }
 }
 

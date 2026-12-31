@@ -8,12 +8,12 @@ use concord_config::listener::{
     HttpCarriers as HttpCarriersDef, Security, TcpSecurity, UserSecurity,
 };
 use concord_tls::server::TlsServer;
-use concord_tls::{Tls13Stream, TlsConn};
+use concord_tls::{RecordStream, TlsConn};
 use concord_transport::XhttpServer;
 use concord_transport::server::{self, AuthHandle, HttpCarriers, OnStream};
 use tokio::net::TcpStream;
 
-use super::certs::{CertificateWatches, TlsSetup};
+use super::certs::{CertificateWatches, tcp_tls};
 use super::jls::JlsFront;
 use super::mux::Mux;
 use super::reality::RealityFront;
@@ -51,11 +51,10 @@ impl Front {
         let security = match security {
             TcpSecurity::Plain => FrontSecurity::Plain,
             TcpSecurity::Tls(tls) => {
-                let setup = TlsSetup::new_tcp(tls, env)?;
-                let server = TlsServer::new(&setup.options(carriers.alpn()))?;
+                let (server, watches) = tcp_tls(tls, carriers.alpn(), env)?;
                 FrontSecurity::Tls {
                     server,
-                    _cert_watches: setup.watches,
+                    _cert_watches: watches,
                 }
             }
             TcpSecurity::Wrapped(Security::Reality(reality)) => FrontSecurity::Wrap(Wrap::Reality(
@@ -238,9 +237,15 @@ impl<C: Conn> Fronted<C> {
         self.front.carriers.is_empty() && self.conn.takes_records()
     }
 
-    async fn tls13(self: Arc<Self>, stream: Tls13Stream, peer: Peer, cx: Arc<InboundCx>, mux: Mux) {
+    async fn tls13(
+        self: Arc<Self>,
+        stream: RecordStream,
+        peer: Peer,
+        cx: Arc<InboundCx>,
+        mux: Mux,
+    ) {
         if self.takes_records() {
-            let tls = TlsConn::Tls13(Box::new(stream));
+            let tls = TlsConn::Record(Box::new(stream));
             self.conn.clone().handle_tls(tls, peer, cx, mux).await;
         } else {
             self.carry(Box::new(stream), peer, cx, mux).await;
@@ -382,6 +387,7 @@ pub(super) mod carried_testing {
 mod tests {
     use std::sync::Mutex;
 
+    use concord_common::plugin::ShadowTlsVersion;
     use concord_config::listener::{MuxBrutal, MuxServer};
     use concord_test_support::tcp_pair;
     use concord_tls::server::{Certs, ClientAuth, ServerOptions};
@@ -545,7 +551,7 @@ mod tests {
     async fn a_connection_past_shadow_tls_hands_a_mux_that_may_run_brutal() {
         let decoy = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let shadow_tls = ShadowFront::new(&ShadowTlsDef {
-            version: 1,
+            version: ShadowTlsVersion::V1,
             password: String::new(),
             users: Vec::new(),
             handshake: ShadowTlsHandshake {

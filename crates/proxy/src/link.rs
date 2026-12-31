@@ -1548,6 +1548,7 @@ mod jls_tests {
 
     #[test]
     fn jls_security_modes_use_the_shared_validation_for_both_sides() {
+        use concord_common::plugin::ShadowTlsVersion;
         use concord_config::proxy::{JlsOpts, RealityOpts, ShadowTlsLayer, TlsOpts};
         let auth = JlsOpts {
             username: "name".into(),
@@ -1565,7 +1566,7 @@ mod jls_tests {
             assert!(err.ends_with("JLS requires TLS"), "{err}");
             tls.shadow_tls = Some(ShadowTlsLayer {
                 password: "pw".into(),
-                version: 3,
+                version: ShadowTlsVersion::V3,
             });
             let err = super::check_security(&tls, true, download)
                 .err()

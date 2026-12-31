@@ -205,11 +205,15 @@ impl Session {
         lock(&self.relays).push(self.tasks.spawn(relay));
     }
 
+    fn is_own_server(&self, host: &str, port: u16) -> bool {
+        port == self.flow.port && host.eq_ignore_ascii_case(&self.host)
+    }
+
     /// The client connection's flow for the server it came for, so that it is
     /// routed as it would be undecrypted, and a copy pointed at any other
     /// address a rewrite sends a request to.
     pub fn upstream_flow(&self, host: &str, port: u16) -> InterceptFlow {
-        if port == self.flow.port && host.eq_ignore_ascii_case(&self.host) {
+        if self.is_own_server(host, port) {
             return self.flow.clone();
         }
         self.flow.retarget(host, port)
@@ -217,10 +221,7 @@ impl Session {
 
     /// The connection `connect` opened, when a request to `host` and `port` would go out on it.
     pub(crate) fn opened_for(&self, host: &str, port: u16) -> Option<u64> {
-        if self.per_request.load(Ordering::Relaxed)
-            || port != self.flow.port
-            || !host.eq_ignore_ascii_case(&self.host)
-        {
+        if self.per_request.load(Ordering::Relaxed) || !self.is_own_server(host, port) {
             return None;
         }
         lock(&self.opened).as_ref().map(|conn| conn.seq)
@@ -263,8 +264,7 @@ impl Session {
     /// could leave it elsewhere, or it goes to a server a rewrite chose.
     pub fn routes_apart(&self, host: &str, port: u16) -> bool {
         self.per_request.load(Ordering::Relaxed)
-            || (port != self.flow.port || !host.eq_ignore_ascii_case(&self.host))
-                && self.core.shared.dialer.reads_http(&self.flow)
+            || !self.is_own_server(host, port) && self.core.shared.dialer.reads_http(&self.flow)
     }
 
     /// Shows `chain` on the exchange and lists a connection that never opened, closed at once.
@@ -333,8 +333,7 @@ impl Session {
         let ready = slot.as_ref()?;
         let negotiated_h2 = ready.tls.get_ref().1.alpn_protocol() == Some(ALPN_H2.as_bytes());
         let fits = key.https
-            && key.port == self.flow.port
-            && key.host.eq_ignore_ascii_case(&self.host)
+            && self.is_own_server(&key.host, key.port)
             && key
                 .route
                 .as_ref()

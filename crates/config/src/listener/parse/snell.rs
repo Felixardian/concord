@@ -1,7 +1,9 @@
+use concord_common::plugin::SimpleObfsMode;
+
 use super::{R, non_reality_security, skip};
 use crate::error::ConfigError;
 use crate::lenient::Fields;
-use crate::listener::{SimpleObfsMode, SnellServer};
+use crate::listener::SnellServer;
 use crate::protocol::snell_v6;
 
 pub(super) fn snell_server(f: &mut Fields<'_>) -> R<SnellServer> {
@@ -23,28 +25,20 @@ pub(super) fn snell_server(f: &mut Fields<'_>) -> R<SnellServer> {
         return skip("snell inbound mode is only supported on version 6");
     }
     let udp = f.opt_bool("udp")?.unwrap_or(true);
-    let simple_obfs = match f.sub("obfs-opts")? {
-        Some(mut opts) => {
-            let obfs_mode = opts.string("mode")?;
-            let _host = opts.string("host")?;
-            opts.finish()?;
-            match obfs_mode.as_str() {
-                "" => None,
-                "http" => Some(SimpleObfsMode::Http),
-                "tls" => Some(SimpleObfsMode::Tls),
-                other => return skip(format!("snell inbound obfs mode error: {other}")),
-            }
-        }
-        None => None,
-    };
+    let mut obfs_mode = String::new();
+    if let Some(mut opts) = f.sub("obfs-opts")? {
+        obfs_mode = opts.string("mode")?;
+        let _host = opts.string("host")?;
+        opts.finish()?;
+    }
+    let simple_obfs = SimpleObfsMode::parse(&obfs_mode);
+    if simple_obfs.is_none() && !obfs_mode.is_empty() {
+        return skip(format!("snell inbound obfs mode error: {obfs_mode}"));
+    }
     if version == 6 {
-        if let Some(obfs_mode) = simple_obfs {
-            let label = match obfs_mode {
-                SimpleObfsMode::Http => "http",
-                SimpleObfsMode::Tls => "tls",
-            };
+        if simple_obfs.is_some() {
             return skip(format!(
-                "snell inbound version 6 does not support obfs mode {label}"
+                "snell inbound version 6 does not support obfs mode {obfs_mode}"
             ));
         }
         if let Err(reason) = snell_v6(&psk, &mode) {

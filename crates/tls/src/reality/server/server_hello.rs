@@ -1,13 +1,16 @@
 use crate::tls13::wire::{
     EXT_ALPN, EXT_COOKIE, EXT_EC_POINT_FORMATS, EXT_ECH, EXT_EXTENDED_MASTER_SECRET, EXT_KEY_SHARE,
     EXT_PRE_SHARED_KEY, EXT_RENEGOTIATION_INFO, EXT_SCT, EXT_SERVER_NAME, EXT_SESSION_TICKET,
-    EXT_STATUS_REQUEST, EXT_SUPPORTED_VERSIONS, HS_SERVER_HELLO, put_len16,
+    EXT_STATUS_REQUEST, EXT_SUPPORTED_VERSIONS, HS_SERVER_HELLO,
 };
 use std::collections::HashSet;
 use std::io;
 
 use crate::error::invalid_data;
-use crate::tls13::wire::{Cursor, KeyShareEntry, ServerHelloView, parse_alpn_single, put_u24};
+use crate::tls13::wire::{
+    Cursor, KeyShareEntry, ServerHelloView, handshake_message, parse_alpn_single, put_extension,
+    put_vec16, put_vec16_extension,
+};
 
 /// Go's `serverHelloMsg` in metacubex/utls `v1.9.0-alpha.1`: the fields `unmarshal` reads
 /// (`handshake_messages.go:905-1037`), which `marshal` writes back in its own order
@@ -118,29 +121,29 @@ impl<'a> ServerHelloMsg<'a> {
     pub(super) fn marshal(&self) -> io::Result<Vec<u8>> {
         let mut exts = Vec::new();
         if self.ocsp_stapling {
-            add(&mut exts, EXT_STATUS_REQUEST, &[])?;
+            put_extension(&mut exts, EXT_STATUS_REQUEST, &[])?;
         }
         if self.ticket_supported {
-            add(&mut exts, EXT_SESSION_TICKET, &[])?;
+            put_extension(&mut exts, EXT_SESSION_TICKET, &[])?;
         }
         if let Some(renegotiation) = self.secure_renegotiation {
-            add(&mut exts, EXT_RENEGOTIATION_INFO, &vec8(renegotiation)?)?;
+            put_extension(&mut exts, EXT_RENEGOTIATION_INFO, &vec8(renegotiation)?)?;
         }
         if self.extended_master_secret {
-            add(&mut exts, EXT_EXTENDED_MASTER_SECRET, &[])?;
+            put_extension(&mut exts, EXT_EXTENDED_MASTER_SECRET, &[])?;
         }
         if !self.alpn_protocol.is_empty() {
-            add(&mut exts, EXT_ALPN, &vec16(&vec8(self.alpn_protocol)?)?)?;
+            put_vec16_extension(&mut exts, EXT_ALPN, &vec8(self.alpn_protocol)?)?;
         }
         if !self.scts.is_empty() {
             let mut list = Vec::new();
             for sct in &self.scts {
-                list.extend_from_slice(&vec16(sct)?);
+                put_vec16(&mut list, sct)?;
             }
-            add(&mut exts, EXT_SCT, &vec16(&list)?)?;
+            put_vec16_extension(&mut exts, EXT_SCT, &list)?;
         }
         if self.supported_version != 0 {
-            add(
+            put_extension(
                 &mut exts,
                 EXT_SUPPORTED_VERSIONS,
                 &self.supported_version.to_be_bytes(),
@@ -148,30 +151,30 @@ impl<'a> ServerHelloMsg<'a> {
         }
         if self.share_group != 0 {
             let mut share = self.share_group.to_be_bytes().to_vec();
-            share.extend_from_slice(&vec16(self.share)?);
-            add(&mut exts, EXT_KEY_SHARE, &share)?;
+            put_vec16(&mut share, self.share)?;
+            put_extension(&mut exts, EXT_KEY_SHARE, &share)?;
         }
         if let Some(identity) = self.selected_identity {
-            add(&mut exts, EXT_PRE_SHARED_KEY, &identity.to_be_bytes())?;
+            put_extension(&mut exts, EXT_PRE_SHARED_KEY, &identity.to_be_bytes())?;
         }
         if !self.cookie.is_empty() {
-            add(&mut exts, EXT_COOKIE, &vec16(self.cookie)?)?;
+            put_vec16_extension(&mut exts, EXT_COOKIE, self.cookie)?;
         }
         if self.selected_group != 0 {
-            add(&mut exts, EXT_KEY_SHARE, &self.selected_group.to_be_bytes())?;
+            put_extension(&mut exts, EXT_KEY_SHARE, &self.selected_group.to_be_bytes())?;
         }
         if !self.supported_points.is_empty() {
-            add(
+            put_extension(
                 &mut exts,
                 EXT_EC_POINT_FORMATS,
                 &vec8(self.supported_points)?,
             )?;
         }
         if !self.encrypted_client_hello.is_empty() {
-            add(&mut exts, EXT_ECH, self.encrypted_client_hello)?;
+            put_extension(&mut exts, EXT_ECH, self.encrypted_client_hello)?;
         }
         if self.server_name_ack {
-            add(&mut exts, EXT_SERVER_NAME, &[])?;
+            put_extension(&mut exts, EXT_SERVER_NAME, &[])?;
         }
         if self.random.len() != 32 {
             return Err(invalid_data("REALITY: ServerHello random"));
@@ -182,32 +185,15 @@ impl<'a> ServerHelloMsg<'a> {
         body.extend_from_slice(&self.cipher_suite.to_be_bytes());
         body.push(self.compression_method);
         if !exts.is_empty() {
-            body.extend_from_slice(&vec16(&exts)?);
+            put_vec16(&mut body, &exts)?;
         }
-        let mut message = vec![HS_SERVER_HELLO];
-        put_u24(&mut message, body.len());
-        message.extend_from_slice(&body);
-        Ok(message)
+        Ok(handshake_message(HS_SERVER_HELLO, &body))
     }
-}
-
-fn add(exts: &mut Vec<u8>, kind: u16, data: &[u8]) -> io::Result<()> {
-    exts.extend_from_slice(&kind.to_be_bytes());
-    put_len16(exts, data.len())?;
-    exts.extend_from_slice(data);
-    Ok(())
 }
 
 fn vec8(data: &[u8]) -> io::Result<Vec<u8>> {
     let len = u8::try_from(data.len()).map_err(|_| invalid_data("REALITY: field too long"))?;
     let mut out = vec![len];
-    out.extend_from_slice(data);
-    Ok(out)
-}
-
-fn vec16(data: &[u8]) -> io::Result<Vec<u8>> {
-    let mut out = Vec::with_capacity(data.len() + 2);
-    put_len16(&mut out, data.len())?;
     out.extend_from_slice(data);
     Ok(out)
 }

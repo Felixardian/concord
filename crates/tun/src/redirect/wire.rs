@@ -210,31 +210,29 @@ pub(crate) fn docker_rule(message: &[u8]) -> Option<FilterRule> {
 }
 
 /// Whether a datagram of nftables notifications speaks of `DOCKER-USER` or of its table.
-pub(crate) fn touches_docker(mut bytes: &[u8]) -> bool {
-    while let Some(header) = bytes.first_chunk::<16>() {
-        let [a, b, c, d, e, f, ..] = *header;
-        let length = u32::from_ne_bytes([a, b, c, d]) as usize;
-        let kind = u16::from_ne_bytes([e, f]);
-        let Some(message) = bytes.get(16..length) else {
-            return false;
-        };
+pub(crate) fn touches_docker(bytes: &[u8]) -> bool {
+    messages(bytes).any(|(kind, message)| {
         let ip = matches!(message.first(), Some(&(NFPROTO_IPV4 | NFPROTO_IPV6)));
-        if ip && kind >> 8 == SUBSYSTEM && names(message, 1, DOCKER_TABLE) {
-            let relevant = match kind & 0xff {
+        ip && kind >> 8 == SUBSYSTEM
+            && names(message, 1, DOCKER_TABLE)
+            && match kind & 0xff {
                 NEWTABLE | DELTABLE => true,
                 NEWCHAIN | DELCHAIN => names(message, 3, DOCKER_CHAIN),
                 NEWRULE | DELRULE => names(message, 2, DOCKER_CHAIN),
                 _ => false,
-            };
-            if relevant {
-                return true;
             }
-        }
-        bytes = bytes
-            .get(length.next_multiple_of(4).max(16)..)
-            .unwrap_or_default();
-    }
-    false
+    })
+}
+
+/// The type and the body of each netlink message in a datagram, the last one as far as it was read.
+pub(super) fn messages(mut bytes: &[u8]) -> impl Iterator<Item = (u16, &[u8])> {
+    std::iter::from_fn(move || {
+        let [a, b, c, d, e, f, ..] = *bytes.first_chunk::<16>()?;
+        let length = (u32::from_ne_bytes([a, b, c, d]) as usize).min(bytes.len());
+        let message = bytes.get(16..length)?;
+        bytes = bytes.get(length.next_multiple_of(4)..).unwrap_or_default();
+        Some((u16::from_ne_bytes([e, f]), message))
+    })
 }
 
 /// One nfnetlink batch: the kernel applies all of its messages or none.

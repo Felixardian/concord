@@ -621,7 +621,10 @@ fn geoip_reads_the_mmdb_or_the_dat() {
     let kit = Kit::new();
     let line = ["GEOIP,CN,CN", "MATCH,W"];
     let missing = compile_err(&kit, &line, &[]);
-    assert_eq!(missing.missing_geo_file(), Some(GeoFile::Mmdb));
+    assert_eq!(
+        GeoFault::of(&missing),
+        Some(GeoFault::Missing(GeoFile::Mmdb))
+    );
     assert!(matches!(missing, CompileError::Geo { .. }));
 
     let country = Value::map(vec![(
@@ -812,8 +815,8 @@ fn geosite_reads_the_dat() {
     let kit = Kit::new();
     let line = ["GEOSITE,cn,CN", "MATCH,W"];
     assert_eq!(
-        compile_err(&kit, &line, &[]).missing_geo_file(),
-        Some(GeoFile::GeoSite)
+        GeoFault::of(&compile_err(&kit, &line, &[])),
+        Some(GeoFault::Missing(GeoFile::GeoSite))
     );
     std::fs::write(
         kit.dir.path().join("GeoSite.dat"),

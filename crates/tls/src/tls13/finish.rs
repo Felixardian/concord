@@ -10,7 +10,6 @@ use super::schedule::{
     CT_ALERT, CT_APPLICATION_DATA, CT_CHANGE_CIPHER_SPEC, CT_HANDSHAKE, MAX_PLAINTEXT, RecordKey,
     Suite, TAG_LEN,
 };
-use super::stream::Tls13Stream;
 use super::wire::{
     CLOSE_NOTIFY, HS_CERTIFICATE, HS_FINISHED, MAX_CERTIFICATE_MESSAGE, MAX_HANDSHAKE, TLS12,
 };
@@ -57,7 +56,7 @@ impl Finished {
         client: BoxStream,
         suite: Suite,
         alpn: Option<Vec<u8>>,
-    ) -> io::Result<Tls13Stream> {
+    ) -> io::Result<RecordStream> {
         let keys = tls13_keys(
             suite,
             self.secrets.server,
@@ -66,8 +65,7 @@ impl Finished {
             0,
         )?;
         let io = RecordIo::resume(client, &mut self.leftover);
-        let records = RecordStream::new(io, keys, alpn, self.leftover, Vec::new());
-        Ok(Tls13Stream::new(records.serving()))
+        Ok(RecordStream::new(io, keys, alpn, self.leftover, Vec::new()).serving())
     }
 }
 

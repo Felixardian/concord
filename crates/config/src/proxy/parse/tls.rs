@@ -1,5 +1,6 @@
 use super::*;
 use base64::engine::{DecodePaddingMode, GeneralPurpose, GeneralPurposeConfig};
+use concord_common::plugin::ShadowTlsVersion;
 
 const ECH_BASE64: GeneralPurpose = GeneralPurpose::new(
     &base64::alphabet::STANDARD,
@@ -122,7 +123,7 @@ pub(super) fn shadow_tls_layer(f: &mut Fields<'_>) -> R<Option<Option<ShadowTlsL
         return Ok(Some(None));
     }
     let version = if version == 0 { 2 } else { version };
-    let Some(version) = u8::try_from(version).ok().filter(|v| (1..=3).contains(v)) else {
+    let Some(version) = ShadowTlsVersion::from_number(version) else {
         return reject(format!("shadow-tls: unknown protocol version: {version}"));
     };
     Ok(Some(Some(ShadowTlsLayer { password, version })))

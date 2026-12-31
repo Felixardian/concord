@@ -1,3 +1,4 @@
+use concord_common::plugin::ShadowTlsVersion;
 use concord_common::xhttp::{
     DataPlacement, IdPlacement, PaddingPlacement, XhttpClientOptions, XhttpReuse,
 };
@@ -239,7 +240,7 @@ fn network_transport(f: &mut Fields<'_>, network: &str) -> R<Transport> {
 pub(super) fn shadow_tls_opts(mut o: Fields<'_>, node: &str) -> R<ShadowTlsOpts> {
     let host = o.req_string("host")?;
     let version = o.opt_u16("version")?.unwrap_or(2);
-    let Some(version) = u8::try_from(version).ok().filter(|v| (1..=3).contains(v)) else {
+    let Some(version) = ShadowTlsVersion::from_number(version.into()) else {
         return unavailable(format!("{node} shadow-tls version error: {version}"));
     };
     let opts = ShadowTlsOpts {

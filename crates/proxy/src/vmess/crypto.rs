@@ -9,7 +9,7 @@ use rand::RngExt;
 use shake::{ExtendableOutput, Shake128, Shake128Reader, XofReader};
 use tokio::io::ReadBuf;
 
-use super::cfb::{CfbDecryptor, CfbEncryptor};
+use super::cfb::CfbEncryptor;
 use super::header::Request;
 #[cfg(test)]
 pub(crate) use super::one_shot::one_shot_seal;
@@ -573,12 +573,9 @@ impl BodyDecoder {
     }
 }
 
-pub(crate) fn legacy_response_decryptor(key: &[u8; 16], iv: &[u8; 16]) -> io::Result<CfbDecryptor> {
-    CfbDecryptor::new(key, iv)
-}
-
 #[cfg(test)]
 mod tests {
+    use super::super::cfb::CfbDecryptor;
     use super::*;
 
     #[test]
@@ -613,7 +610,7 @@ mod tests {
         let request = Request::new(security, target, options);
         let encoder = BodyEncoder::new(&request, &request.key, &request.nonce).unwrap();
         let cfb = (security == Security::Legacy)
-            .then(|| legacy_response_decryptor(&request.key, &request.nonce).unwrap());
+            .then(|| CfbDecryptor::new(&request.key, &request.nonce).unwrap());
         let decoder = BodyDecoder::new(&request, &request.key, &request.nonce).unwrap();
         (encoder, decoder, cfb)
     }

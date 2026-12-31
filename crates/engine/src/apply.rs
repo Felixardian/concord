@@ -86,8 +86,7 @@ fn dns_geo_fault(err: &DnsError) -> Option<GeoFault> {
     let mut source = std::error::Error::source(err);
     while let Some(err) = source {
         match err.downcast_ref::<GeoError>() {
-            Some(GeoError::Missing { file, .. }) => return Some(GeoFault::Missing(*file)),
-            Some(geo) => return geo.invalid_file().map(GeoFault::Invalid),
+            Some(geo) => return GeoFault::from_geo(geo),
             None => source = err.source(),
         }
     }

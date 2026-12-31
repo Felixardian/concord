@@ -14,7 +14,7 @@ string-errors crates/proxy 15
 string-errors crates/rules 3
 string-errors crates/tls 1
 string-errors crates/tunnel 1
-string-errors tools/bench 84
+string-errors tools/bench 83
 test-only crates/common 6
 test-only crates/config 2
 test-only crates/dns 2
@@ -22,13 +22,13 @@ test-only crates/engine 9
 test-only crates/group 44
 test-only crates/inbound 2
 test-only crates/mesh 14
-test-only crates/mitm 58
+test-only crates/mitm 29
 test-only crates/net 1
 test-only crates/netstack 7
 test-only crates/platform 2
 test-only crates/proxy 20
 test-only crates/rules 15
-test-only crates/tls 9
+test-only crates/tls 8
 test-only crates/transport 12
 test-only crates/tun 1
 test-only crates/tunnel 11

@@ -16,7 +16,9 @@ use tokio::sync::mpsc::error::TrySendError;
 use tokio::sync::{Notify, Semaphore, mpsc};
 use tokio_util::sync::CancellationToken;
 
-use crate::envelope::{Envelope, error_response, id_key, reply_within, result_room};
+use crate::envelope::{
+    Envelope, error_response, id_key, protocol_error, reply_within, result_room,
+};
 use crate::pump::Pump;
 use crate::server::ServerConfig;
 use crate::service::{Call, Reply, Service, StreamReply};
@@ -161,7 +163,7 @@ impl<S: Service> Session<S> {
                     concord_proto::ErrorData::InvalidParams { path: None },
                     format!("parse error: {err}"),
                 );
-                return Some(raw_error(concord_proto::PARSE_ERROR, None, &error));
+                return Some(protocol_error(concord_proto::PARSE_ERROR, None, &error));
             }
         };
         let Some(name) = envelope.method.as_deref() else {
@@ -170,7 +172,7 @@ impl<S: Service> Session<S> {
                 concord_proto::ErrorData::InvalidParams { path: None },
                 "a request needs a method",
             );
-            let answer = |id| raw_error(concord_proto::INVALID_REQUEST, id, &error);
+            let answer = |id| protocol_error(concord_proto::INVALID_REQUEST, id, &error);
             return Some(match id {
                 Some(id) => self.unadmitted(&id, || answer(Some(&id))),
                 None => answer(None),
@@ -430,24 +432,12 @@ impl<S: Service> Session<S> {
     }
 }
 
-fn raw_error(code: i32, id: Option<&str>, error: &ApiError) -> Vec<u8> {
-    let mut object = error.to_object();
-    object.code = code;
-    let mut out = Vec::with_capacity(160);
-    out.extend_from_slice(br#"{"jsonrpc":"2.0","id":"#);
-    out.extend_from_slice(id.unwrap_or("null").as_bytes());
-    out.extend_from_slice(br#","error":"#);
-    out.extend_from_slice(&serde_json::to_vec(&object).unwrap_or_default());
-    out.push(b'}');
-    out
-}
-
 fn still_in_flight(id: &str) -> Vec<u8> {
     let error = ApiError::new(
         concord_proto::ErrorData::InvalidParams { path: None },
         format!("request id {id} is still in flight"),
     );
-    raw_error(concord_proto::INVALID_REQUEST, None, &error)
+    protocol_error(concord_proto::INVALID_REQUEST, None, &error)
 }
 
 #[cfg(test)]

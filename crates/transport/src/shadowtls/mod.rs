@@ -10,6 +10,7 @@ use std::sync::{Arc, Mutex};
 use std::task::Poll;
 
 use concord_common::BoxStream;
+use concord_common::plugin::ShadowTlsVersion;
 use concord_common::sync::lock;
 use concord_tls::{DecoyHandshake, TlsConnector, TlsOptions, TrustStore};
 use rand::RngExt;
@@ -18,12 +19,12 @@ use tokio::io::{AsyncRead, ReadBuf};
 use self::conn::{HMAC_SIZE, new_hmac, v2_conn, v3_conn};
 pub use self::server::{
     Accepted, Dial, HandshakeTarget, ShadowTlsServer, ShadowTlsServerOptions, ShadowTlsUser,
-    ShadowTlsVersion, WildcardSni,
+    WildcardSni,
 };
 use self::tap::{HashingRead, Lent, V3State, V3Tap};
 use crate::http1::invalid;
 
-pub const DEFAULT_ALPN: [&str; 2] = ["h2", "http/1.1"];
+const DEFAULT_ALPN: [&str; 2] = ["h2", "http/1.1"];
 pub const WS_ALPN: [&str; 1] = ["http/1.1"];
 
 const SESSION_ID_OFFSET: usize = 39;
@@ -32,9 +33,8 @@ const SESSION_ID_LEN: usize = 32;
 #[derive(Clone, Debug)]
 pub struct ShadowTlsOptions {
     pub password: String,
-    /// 0 selects version 2, as mihomo does.
-    pub version: u8,
-    /// `server_name` is the decoy host and `alpn` defaults to [`DEFAULT_ALPN`].
+    pub version: ShadowTlsVersion,
+    /// `server_name` is the decoy host and an empty `alpn` offers HTTP/2 and HTTP/1.1.
     pub tls: TlsOptions,
 }
 
@@ -58,14 +58,9 @@ impl ShadowTlsClient {
         // mihomo strips X25519MLKEM768 from v2's hello only; v2 does not work with it.
         let decoy = |hybrid| DecoyHandshake::new(&tls, trust.clone(), hybrid);
         let handshake = match options.version {
-            1 => TlsConnector::tls12_only(tls, trust).map(Handshake::V1),
-            0 | 2 => decoy(false).map(Handshake::V2),
-            3 => decoy(true).map(Handshake::V3),
-            version => {
-                return Err(invalid(format!(
-                    "shadow-tls: unknown protocol version: {version}"
-                )));
-            }
+            ShadowTlsVersion::V1 => TlsConnector::tls12_only(tls, trust).map(Handshake::V1),
+            ShadowTlsVersion::V2 => decoy(false).map(Handshake::V2),
+            ShadowTlsVersion::V3 => decoy(true).map(Handshake::V3),
         }
         .map_err(io::Error::other)?;
         Ok(ShadowTlsClient {

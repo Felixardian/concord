@@ -131,15 +131,11 @@ pub(crate) fn read(home: &HomeDir, dir: &Path) -> Result<Option<Stored>, StoreEr
 }
 
 fn replace(home: &HomeDir, path: &Path, bytes: &[u8]) -> Result<(), StoreError> {
-    match home.replace_private(path, bytes) {
-        Ok(()) => Ok(()),
-        // Lost to a power cut, this leaves a shorter chain, which the next sync completes.
-        Err(ReplaceError::Unsynced(err)) => {
-            tracing::warn!("{}: directory not synced: {err}", path.display());
-            Ok(())
-        }
-        Err(ReplaceError::Kept(err)) => Err(failed(path)(err)),
-    }
+    // Lost to a power cut, this leaves a shorter chain, which the next sync completes.
+    ReplaceError::settled(home.replace_private(path, bytes), |err| {
+        tracing::warn!("{}: directory not synced: {err}", path.display());
+    })
+    .map_err(failed(path))
 }
 
 fn new_file(update: &Aum, now: i64) -> Vec<u8> {

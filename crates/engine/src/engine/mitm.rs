@@ -297,10 +297,6 @@ impl MitmService {
             .await
     }
 
-    pub(crate) async fn finish_post_commit(&self, work: PostCommitWork) {
-        work.finish().await;
-    }
-
     /// `mitm.moduleStatus`: the modules of the profile in force, in the order it names them.
     pub fn module_status(&self) -> Result<Vec<ModuleStatus>, Failure> {
         let active = self.active()?;

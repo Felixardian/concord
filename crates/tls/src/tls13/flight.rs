@@ -8,9 +8,13 @@ use super::schedule::{
 };
 use super::wire::{
     HS_CERTIFICATE, HS_CERTIFICATE_VERIFY, HS_ENCRYPTED_EXTENSIONS, HS_FINISHED,
-    certificate_verify_message, put_len16, put_u24,
+    certificate_verify_message, handshake_message, put_u24, put_vec16,
 };
 use crate::error::invalid_data;
+
+pub(crate) fn finished_message(hash: Hash, secret: &[u8], transcript: &[u8]) -> Vec<u8> {
+    handshake_message(HS_FINISHED, &finished_verify_data(hash, secret, transcript))
+}
 
 /// Signs the TLS 1.3 `CertificateVerify` payload with its wire `SignatureScheme`.
 pub(crate) trait ServerSigner {
@@ -75,8 +79,7 @@ impl ServerFlight {
         signer: &S,
     ) -> io::Result<([Vec<u8>; 4], AwaitingFinished)> {
         let mut body = Vec::with_capacity(extensions.len() + 2);
-        put_len16(&mut body, extensions.len())?;
-        body.extend_from_slice(extensions);
+        put_vec16(&mut body, extensions)?;
         let encrypted_extensions = self.message(HS_ENCRYPTED_EXTENSIONS, &body);
         let mut entries = Vec::with_capacity(der.len() + 5);
         put_u24(&mut entries, der.len());
@@ -90,8 +93,7 @@ impl ServerFlight {
             &self.hash.digest(&self.transcript),
         ))?;
         let mut body = signer.scheme().to_be_bytes().to_vec();
-        put_len16(&mut body, signature.len())?;
-        body.extend_from_slice(&signature);
+        put_vec16(&mut body, &signature)?;
         let verify = self.message(HS_CERTIFICATE_VERIFY, &body);
         let verify_data = finished_verify_data(self.hash, &self.secrets.server, &self.transcript);
         let finished = self.message(HS_FINISHED, &verify_data);
@@ -102,9 +104,7 @@ impl ServerFlight {
     }
 
     fn message(&mut self, kind: u8, body: &[u8]) -> Vec<u8> {
-        let mut message = vec![kind];
-        put_u24(&mut message, body.len());
-        message.extend_from_slice(body);
+        let message = handshake_message(kind, body);
         self.transcript.extend_from_slice(&message);
         message
     }
@@ -140,10 +140,7 @@ impl AwaitingFinished {
             transcript,
             ..
         } = self.0;
-        let expected = finished_verify_data(hash, &secrets.client, &transcript);
-        let mut wanted = vec![HS_FINISHED];
-        put_u24(&mut wanted, expected.len());
-        wanted.extend_from_slice(&expected);
+        let wanted = finished_message(hash, &secrets.client, &transcript);
         verify_slices_are_equal(&wanted, message)
             .map_err(|_| invalid_data("TLS 1.3: client Finished does not verify"))?;
         let (client, server) = application_secrets(hash, &secrets.master, &transcript);

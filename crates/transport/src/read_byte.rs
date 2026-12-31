@@ -39,3 +39,25 @@ pub(crate) fn poll_within<R: AsyncRead + Unpin + ?Sized>(
     *left -= got;
     Poll::Ready(Ok(()))
 }
+
+/// False is an end of stream before the first byte of `buf`; a later one is an error.
+pub(crate) fn poll_fill<R: AsyncRead + Unpin + ?Sized>(
+    io: &mut R,
+    cx: &mut Context<'_>,
+    buf: &mut [u8],
+    have: &mut usize,
+) -> Poll<io::Result<bool>> {
+    while let Some(rest) = buf.get_mut(*have..).filter(|rest| !rest.is_empty()) {
+        let mut window = ReadBuf::new(rest);
+        ready!(Pin::new(&mut *io).poll_read(cx, &mut window))?;
+        let got = window.filled().len();
+        if got == 0 {
+            return Poll::Ready(match *have {
+                0 => Ok(false),
+                _ => Err(io::ErrorKind::UnexpectedEof.into()),
+            });
+        }
+        *have += got;
+    }
+    Poll::Ready(Ok(true))
+}

@@ -718,6 +718,7 @@ fn parse_shadowquic(f: &mut Fields<'_>) -> R<ShadowQuicOpts> {
 
 #[cfg(test)]
 mod tests {
+    use concord_common::plugin::ShadowTlsVersion;
     use serde_json::json;
 
     use super::*;
@@ -1312,12 +1313,17 @@ mod tests {
         };
         for kind in ["vmess", "vless", "trojan", "anytls"] {
             let tls = tls_of(opts(kind, json!({"password": "s", "version": 3})));
-            assert_eq!(tls.shadow_tls, layer("s", 3), "{kind}");
+            assert_eq!(tls.shadow_tls, layer("s", ShadowTlsVersion::V3), "{kind}");
         }
-        assert_eq!(
-            tls_of(opts("vmess", json!({"password": "s"}))).shadow_tls,
-            layer("s", 2)
-        );
+        for unset in [
+            json!({"password": "s"}),
+            json!({"password": "s", "version": 0}),
+        ] {
+            assert_eq!(
+                tls_of(opts("vmess", unset)).shadow_tls,
+                layer("s", ShadowTlsVersion::V2)
+            );
+        }
         assert_eq!(tls_of(opts("vmess", json!({}))).shadow_tls, None);
         assert!(
             error(
@@ -1350,7 +1356,7 @@ mod tests {
         assert_eq!(xhttp(json!({"shadow-tls-opts": {}})), Some(Some(None)));
         assert_eq!(
             xhttp(json!({"shadow-tls-opts": {"password": "d", "version": 1}})),
-            Some(Some(layer("d", 1)))
+            Some(Some(layer("d", ShadowTlsVersion::V1)))
         );
     }
 

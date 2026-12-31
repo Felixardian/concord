@@ -293,12 +293,16 @@ pub(crate) fn words(text: &str) -> Vec<String> {
 }
 
 pub(crate) fn run(program: &str, args: &[String]) -> Result<(), String> {
+    capture(program, args).map(drop)
+}
+
+pub(crate) fn capture(program: &str, args: &[String]) -> Result<String, String> {
     let out = std::process::Command::new(program)
         .args(args)
         .output()
         .map_err(|e| format!("{program}: {e}"))?;
     if out.status.success() {
-        Ok(())
+        Ok(String::from_utf8_lossy(&out.stdout).into_owned())
     } else {
         Err(format!(
             "{program} {}: {}",

@@ -24,8 +24,8 @@ use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
 pub use self::bbr::{BbrProfile, factory as bbr_factory};
 pub use self::congestion::{Brutal, SwitchFactory};
-pub use self::obfs::GeckoRange;
 use self::obfs::{Gecko, Salamander, WeChat, XPlus};
+pub use self::obfs::{GeckoOptions, GeckoRange};
 pub use self::release::{Released, release_endpoint};
 pub use self::session_socket::SessionSocket;
 pub use self::sessions::{Fragment, Inbox, Registration, Sessions};
@@ -139,11 +139,7 @@ pub enum ObfsSpec {
     Salamander(Vec<u8>),
     XPlus(Vec<u8>),
     WeChat(Option<Vec<u8>>),
-    Gecko {
-        password: Vec<u8>,
-        min: usize,
-        max: usize,
-    },
+    Gecko(GeckoOptions),
 }
 
 impl ObfsSpec {
@@ -153,17 +149,7 @@ impl ObfsSpec {
             ObfsSpec::Salamander(password) => Obfs::Seal(Box::new(Salamander::new(password))),
             ObfsSpec::XPlus(key) => Obfs::Seal(Box::new(XPlus::new(key))),
             ObfsSpec::WeChat(key) => Obfs::Seal(Box::new(WeChat::new(key.as_deref()))),
-            ObfsSpec::Gecko { password, min, max } => match Gecko::new(password, *min, *max) {
-                Ok(gecko) => Obfs::Gecko(Mutex::new(gecko)),
-                Err(_) => Obfs::None,
-            },
-        }
-    }
-
-    pub fn check(&self) -> Result<(), GeckoRange> {
-        match self {
-            ObfsSpec::Gecko { password, min, max } => Gecko::new(password, *min, *max).map(drop),
-            _ => Ok(()),
+            ObfsSpec::Gecko(options) => Obfs::Gecko(Mutex::new(Gecko::new(options))),
         }
     }
 }

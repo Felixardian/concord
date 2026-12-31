@@ -7,7 +7,7 @@ pub const GEO_RETRY_CAP: Duration = Duration::from_secs(24 * 3600);
 /// The wait before the next fetch of a provider that has failed `failures` times, as mihomo's
 /// resource fetcher backs off: from `min(10 s, interval)`, doubling, up to the interval. A
 /// provider with `interval: 0` is not retried at all, as in mihomo, so callers skip it.
-pub fn provider_backoff(failures: u32, interval: Duration) -> Duration {
+fn provider_backoff(failures: u32, interval: Duration) -> Duration {
     let min = MIN_BACKOFF.min(interval);
     min.saturating_mul(2u32.saturating_pow(failures))
         .min(interval)
@@ -16,7 +16,6 @@ pub fn provider_backoff(failures: u32, interval: Duration) -> Duration {
 /// Retries an initial load after each backoff until it loads. Cancellation interrupts
 /// the wait, while an in-flight load keeps its caller's policy. So does a network change, which
 /// ends the future `moved` made before it, unless the last retry was one a change brought on.
-#[cfg(feature = "io")]
 pub async fn retry_until_loaded<F, M>(
     interval: Duration,
     stop: &tokio_util::sync::CancellationToken,
@@ -56,7 +55,6 @@ where
 /// lies ahead of the clock, with one at once before it when `force` is set, and each later
 /// one an interval after the pull before it, or after the backoff while pulls fail. `pull`
 /// answers how many pulls in a row have failed.
-#[cfg(feature = "io")]
 pub async fn keep_fresh<F>(
     interval: Duration,
     updated_at: Option<std::time::SystemTime>,
@@ -85,13 +83,10 @@ pub async fn keep_fresh<F>(
 
 #[cfg(test)]
 mod tests {
-    #[cfg(feature = "io")]
     use std::future::pending;
-    #[cfg(feature = "io")]
     use std::time::SystemTime;
 
     use super::*;
-    #[cfg(feature = "io")]
     use tokio_util::sync::CancellationToken;
 
     #[test]
@@ -114,7 +109,6 @@ mod tests {
         assert_eq!(provider_backoff(40, day), day);
     }
 
-    #[cfg(feature = "io")]
     #[tokio::test(start_paused = true)]
     async fn initial_load_retries_follow_the_backoff_until_success() {
         let stop = CancellationToken::new();
@@ -130,7 +124,6 @@ mod tests {
         assert_eq!(waits, [10, 30, 70, 110]);
     }
 
-    #[cfg(feature = "io")]
     #[tokio::test(start_paused = true)]
     async fn a_network_change_retries_at_once_and_the_next_ones_wait_for_the_backoff() {
         let stop = CancellationToken::new();
@@ -155,7 +148,6 @@ mod tests {
         assert_eq!(at, [10, 13, 23, 30, 40]);
     }
 
-    #[cfg(feature = "io")]
     #[tokio::test(start_paused = true)]
     async fn a_zero_interval_and_cancellation_end_initial_retries() {
         let stop = CancellationToken::new();
@@ -191,13 +183,11 @@ mod tests {
 
     /// The times `keep_fresh` pulled at, each pull answering the next of `outcomes`, for a
     /// resource updated `age` seconds ago.
-    #[cfg(feature = "io")]
     async fn pulls(age: u64, force: bool, outcomes: &[u32]) -> Vec<u64> {
         let updated_at = SystemTime::now() - Duration::from_secs(age);
         pulls_since(Some(updated_at), force, outcomes).await
     }
 
-    #[cfg(feature = "io")]
     async fn pulls_since(
         updated_at: Option<SystemTime>,
         force: bool,
@@ -218,7 +208,6 @@ mod tests {
         at
     }
 
-    #[cfg(feature = "io")]
     #[tokio::test(start_paused = true)]
     async fn a_failed_pull_is_retried_after_the_backoff_and_a_loaded_one_after_the_interval() {
         let outcomes = [0, 1, 2, 0, 0];
@@ -228,7 +217,6 @@ mod tests {
         );
     }
 
-    #[cfg(feature = "io")]
     #[tokio::test(start_paused = true)]
     async fn a_forced_pull_runs_at_once_and_keeps_the_wait_the_age_left() {
         assert_eq!(pulls(600, true, &[0, 0]).await, [0, 3000]);
@@ -238,7 +226,6 @@ mod tests {
         assert_eq!(pulls(600, true, &[0]).await, [0]);
     }
 
-    #[cfg(feature = "io")]
     #[tokio::test(start_paused = true)]
     async fn the_first_pull_is_timed_from_the_update_whatever_its_time() {
         assert_eq!(pulls(600, false, &[0]).await, [3000]);
@@ -248,7 +235,6 @@ mod tests {
         assert_eq!(pulls_since(Some(ahead), false, &[0]).await, [3600]);
     }
 
-    #[cfg(feature = "io")]
     #[tokio::test(start_paused = true)]
     async fn stopping_ends_the_wait_for_the_next_pull() {
         let stop = CancellationToken::new();

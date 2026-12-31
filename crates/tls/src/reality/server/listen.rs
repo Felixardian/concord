@@ -10,8 +10,8 @@ use super::auth::{RealityAuth, RealityReplays};
 use super::cert::RealityCert;
 use super::limit::FallbackLimit;
 use super::serve::{RealityServer, serve};
+use crate::record::RecordStream;
 use crate::server::ServeOutcome;
-use crate::tls13::stream::Tls13Stream;
 
 /// What a listener's `reality-config` builds (`listener/reality/reality.go:37-86`).
 pub struct RealityServerOptions {
@@ -56,7 +56,7 @@ impl RealityServer {
         client: BoxStream,
         dest: BoxStream,
         decided: oneshot::Sender<()>,
-    ) -> io::Result<ServeOutcome<Tls13Stream>> {
+    ) -> io::Result<ServeOutcome<RecordStream>> {
         serve(client, dest, self, decided).await
     }
 }

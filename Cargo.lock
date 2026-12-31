@@ -1096,6 +1096,7 @@ dependencies = [
 name = "concord-controller"
 version = "0.1.1"
 dependencies = [
+ "aws-lc-rs",
  "bytes",
  "concord-api",
  "concord-common",
@@ -7618,6 +7619,7 @@ version = "0.1.1"
 dependencies = [
  "concord-config",
  "concord-proto",
+ "hex",
  "idna",
  "proc-macro2",
  "quote",

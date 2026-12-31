@@ -24,10 +24,7 @@ fn built(dir: &Path) -> Built {
 }
 
 fn hash(bytes: &str) -> String {
-    Sha256::digest(bytes)
-        .iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect()
+    hex::encode(Sha256::digest(bytes))
 }
 
 fn manifest(out: &Path) -> Value {

@@ -603,10 +603,7 @@ impl Builder {
                 match items {
                     Sequence::Values(items) => items.push(value),
                     Sequence::Rules(prior) => {
-                        let mut expanded: Vec<Value> = prior
-                            .iter()
-                            .map(|line| Value::String(line.to_string()))
-                            .collect();
+                        let mut expanded = prior.to_values();
                         expanded.push(value);
                         *items = Sequence::Values(expanded);
                     }

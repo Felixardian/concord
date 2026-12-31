@@ -93,13 +93,9 @@ pub async fn commit_cache(
             "cache commit task failed (disk state unknown): {err}"
         ))
     })?;
-    match written {
-        Ok(()) => {}
-        Err(ReplaceError::Unsynced(err)) => {
-            tracing::warn!("[Provider] {provider} cache replaced but directory sync failed: {err}")
-        }
-        Err(ReplaceError::Kept(err)) => return Err(err),
-    }
+    ReplaceError::settled(written, |err| {
+        tracing::warn!("[Provider] {provider} cache replaced but directory sync failed: {err}");
+    })?;
     Ok(gate)
 }
 

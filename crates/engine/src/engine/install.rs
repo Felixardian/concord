@@ -207,7 +207,7 @@ impl Live {
         if engine.is_running() {
             engine.reconcile_tun(&mut state.tun, applied).await;
         }
-        engine.mitm.finish_post_commit(self.mitm).await;
+        self.mitm.finish().await;
         if let Some(old) = self.retiring {
             old.cancel();
         }

@@ -63,6 +63,35 @@ pub(crate) fn put_len16(out: &mut Vec<u8>, len: usize) -> Result<(), TlsError> {
     Ok(())
 }
 
+pub(crate) fn put_vec16(out: &mut Vec<u8>, data: &[u8]) -> Result<(), TlsError> {
+    put_len16(out, data.len())?;
+    out.extend_from_slice(data);
+    Ok(())
+}
+
+pub(crate) fn put_extension(out: &mut Vec<u8>, kind: u16, data: &[u8]) -> Result<(), TlsError> {
+    out.extend_from_slice(&kind.to_be_bytes());
+    put_vec16(out, data)
+}
+
+pub(crate) fn put_vec16_extension(
+    out: &mut Vec<u8>,
+    kind: u16,
+    data: &[u8],
+) -> Result<(), TlsError> {
+    out.extend_from_slice(&kind.to_be_bytes());
+    put_len16(out, data.len() + 2)?;
+    put_vec16(out, data)
+}
+
+pub(crate) fn handshake_message(kind: u8, body: &[u8]) -> Vec<u8> {
+    let mut message = Vec::with_capacity(4 + body.len());
+    message.push(kind);
+    put_u24(&mut message, body.len());
+    message.extend_from_slice(body);
+    message
+}
+
 pub(crate) fn certificate_verify_message(transcript_hash: &[u8]) -> Vec<u8> {
     let mut message = vec![0x20u8; 64];
     message.extend_from_slice(b"TLS 1.3, server CertificateVerify\0");

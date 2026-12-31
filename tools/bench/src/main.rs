@@ -303,7 +303,10 @@ fn main() -> ExitCode {
             run(*args)
         }
         #[cfg(target_os = "linux")]
-        Command::GroupFaults(args) => groupfault::run(*args),
+        Command::GroupFaults(args) => {
+            env::arm_sigterm();
+            groupfault::run(*args)
+        }
         Command::MasqueServer { listen } => masque::serve(listen),
         Command::Compare(args) => compare(args),
         Command::List => {

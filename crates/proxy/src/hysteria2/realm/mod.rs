@@ -3,10 +3,10 @@ pub(crate) mod punch;
 pub(crate) mod stun;
 
 use std::io;
-use std::net::{IpAddr, SocketAddr};
+use std::net::SocketAddr;
 
 use concord_common::error::context;
-use concord_common::{Address, DialCx, Initiator, IpVersion, SockOpts};
+use concord_common::{DialCx, SockOpts};
 use concord_config::proxy::{Hysteria2Realm, TlsOpts};
 use concord_tls::TlsConnector;
 use futures_util::stream::{FuturesUnordered, StreamExt};
@@ -19,7 +19,7 @@ use crate::ctx::{BuildCtx, BuildError};
 use crate::node::Egress;
 use crate::tlsmap::{TlsSpec, check_identity, connector};
 
-pub(crate) const DEFAULT_STUN_PORT: u16 = 3478;
+const DEFAULT_STUN_PORT: u16 = 3478;
 
 /// How a hysteria2 node finds a server that sits behind a NAT: the control
 /// server introduces both ends and each side punches a hole toward the other.
@@ -81,29 +81,11 @@ impl Realm {
     }
 
     async fn stun_servers(&self, cx: &DialCx<'_>) -> io::Result<Vec<SocketAddr>> {
+        let resolver = Some(&*cx.env.resolver);
         let lookups = self.stun.iter().map(|server| async move {
-            let (host, port) = match Address::parse(server) {
-                Some(Address::Socket(addr)) => return Ok(vec![addr]),
-                Some(Address::Domain(host, port)) => (host.to_string(), port),
-                None => (server.clone(), DEFAULT_STUN_PORT),
-            };
-            if let Ok(ip) = host.trim_matches(['[', ']']).parse::<IpAddr>() {
-                return Ok(vec![SocketAddr::new(ip.to_canonical(), port)]);
-            }
-            let found = cx
-                .env
-                .resolver
-                .lookup(&host, IpVersion::Dual, Initiator::Proxy)
+            stun::resolve(server, resolver)
                 .await
-                .map_err(|err| context(err, format!("resolve STUN server: {server}")))?;
-            Ok::<_, io::Error>(
-                found
-                    .v4
-                    .into_iter()
-                    .chain(found.v6)
-                    .map(|ip| SocketAddr::new(ip, port))
-                    .collect(),
-            )
+                .map_err(|err| context(err, format!("resolve STUN server: {server}")))
         });
         let mut all = Vec::new();
         for resolved in futures_util::future::join_all(lookups).await {
@@ -278,7 +260,7 @@ async fn race(
 mod tests {
     use std::sync::Arc;
 
-    use concord_common::{DialCx, Initiator};
+    use concord_common::{Initiator, IpVersion};
     use concord_config::proxy::CommonOpts;
     use concord_platform::HomeDir;
     use concord_tls::TrustStore;

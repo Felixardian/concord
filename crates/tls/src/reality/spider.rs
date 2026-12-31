@@ -5,7 +5,7 @@ use concord_common::{BoxStream, Tasks};
 use rustls_pki_types::ServerName;
 use tokio_util::task::AbortOnDropHandle;
 
-use crate::tls13::stream::Tls13Stream;
+use crate::record::RecordStream;
 
 /// How a client whose peer turned out to be the cover site browses it.
 #[derive(Clone)]
@@ -16,7 +16,7 @@ pub(crate) struct Browser {
 
 impl Browser {
     /// Browses briefly rather than hang up at once.
-    pub(crate) fn spawn(&self, stream: Tls13Stream, host: String) {
+    pub(crate) fn spawn(&self, stream: RecordStream, host: String) {
         let tasks = self.tasks.clone();
         let user_agent = self.user_agent;
         tasks.clone().spawn(async move {
@@ -24,7 +24,7 @@ impl Browser {
         });
     }
 
-    pub(crate) async fn jls_fallback(&self, stream: Tls13Stream, name: &ServerName<'_>) {
+    pub(crate) async fn jls_fallback(&self, stream: RecordStream, name: &ServerName<'_>) {
         jls_fallback(
             stream,
             bracketed(&name.to_str()).to_string(),
@@ -38,7 +38,7 @@ impl Browser {
 async fn browse(
     user_agent: &'static str,
     tasks: &Tasks,
-    stream: Tls13Stream,
+    stream: RecordStream,
     host: String,
 ) -> Option<()> {
     let stream: BoxStream = Box::new(stream);
@@ -61,14 +61,14 @@ async fn browse(
 }
 
 async fn jls_fallback(
-    mut stream: Tls13Stream,
+    mut stream: RecordStream,
     host: String,
     user_agent: &'static str,
     tasks: &Tasks,
 ) {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     let padding = "0".repeat(rand::random_range(30..62usize));
-    if stream.negotiated_alpn() == Some(b"h2") {
+    if stream.alpn() == Some(b"h2") {
         let stream: BoxStream = Box::new(stream);
         let Ok((sender, connection)) = h2::client::handshake(stream).await else {
             return;

@@ -6,12 +6,13 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use concord_common::BoxStream;
+use concord_common::plugin::ShadowTlsVersion;
 use concord_common::sync::lock;
 use concord_test_support::tcp_pair;
 use concord_tls::{TlsOptions, TrustStore};
 use concord_transport::{
     HandshakeTarget, Layer, ShadowTlsAccepted, ShadowTlsClient, ShadowTlsOptions, ShadowTlsServer,
-    ShadowTlsServerOptions, ShadowTlsUser, ShadowTlsVersion, TransportStack, WildcardSni,
+    ShadowTlsServerOptions, ShadowTlsUser, TransportStack, WildcardSni,
 };
 use hmac::{Hmac, KeyInit, Mac};
 use rcgen::{CertificateParams, KeyPair};
@@ -146,7 +147,7 @@ async fn serve(
     Ok(Some(user))
 }
 
-fn client(version: u8, password: &str, decoy: &Decoy) -> TransportStack {
+fn client(version: ShadowTlsVersion, password: &str, decoy: &Decoy) -> TransportStack {
     let options = ShadowTlsOptions {
         password: password.into(),
         version,
@@ -162,11 +163,15 @@ fn client(version: u8, password: &str, decoy: &Decoy) -> TransportStack {
     )
 }
 
-async fn through(version: ShadowTlsVersion, client_version: u8, password: &str) -> Option<String> {
+async fn through(version: ShadowTlsVersion, password: &str) -> Option<String> {
     // A ticket that reaches a v2 client after its handshake is read as data, as by
     // sing-shadowtls `v2_client.go:13-15`; the hash of late writes is held by
     // `a_v2_client_may_hash_what_came_before_the_last_write`.
-    let tickets = if client_version == 2 { 0 } else { 2 };
+    let tickets = if version == ShadowTlsVersion::V2 {
+        0
+    } else {
+        2
+    };
     let decoy = decoy(&[&rustls::version::TLS13, &rustls::version::TLS12], tickets);
     let (near, far) = tcp_pair().await;
     let dialed = Dialed::default();
@@ -181,7 +186,7 @@ async fn through(version: ShadowTlsVersion, client_version: u8, password: &str) 
         dialed.clone(),
         oneshot::channel().0,
     ));
-    let mut io = client(client_version, password, &decoy)
+    let mut io = client(version, password, &decoy)
         .apply(Box::new(near), "decoy.test", &Default::default())
         .await
         .unwrap();
@@ -199,10 +204,10 @@ async fn through(version: ShadowTlsVersion, client_version: u8, password: &str) 
 
 #[tokio::test]
 async fn each_version_carries_the_client_past_the_handshake() {
-    assert_eq!(through(ShadowTlsVersion::V1, 1, "").await, None);
-    assert_eq!(through(ShadowTlsVersion::V2, 2, "pw").await, None);
+    assert_eq!(through(ShadowTlsVersion::V1, "").await, None);
+    assert_eq!(through(ShadowTlsVersion::V2, "pw").await, None);
     assert_eq!(
-        through(ShadowTlsVersion::V3, 3, "two").await.as_deref(),
+        through(ShadowTlsVersion::V3, "two").await.as_deref(),
         Some("bob")
     );
 }
@@ -246,7 +251,7 @@ async fn a_v3_client_with_another_password_reaches_only_the_handshake_server() {
         Dialed::default(),
         oneshot::channel().0,
     ));
-    let applied = client(3, "three", &decoy)
+    let applied = client(ShadowTlsVersion::V3, "three", &decoy)
         .apply(Box::new(near), "decoy.test", &Default::default())
         .await;
     assert!(applied.is_err());

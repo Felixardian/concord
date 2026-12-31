@@ -39,11 +39,10 @@ use std::sync::Arc;
 
 use concord_common::serve::{HANDSHAKE_TIMEOUT, OnUdp, Protocol, StreamService};
 use concord_common::{BoxStream, ClockOffset, HostResolver, InboundKind, Tasks};
-use concord_config::listener::{ListenerKind, SimpleObfsMode};
+use concord_config::listener::ListenerKind;
 use concord_platform::HomeDir;
 use concord_tls::TrustStore;
 use concord_tls::server::{JlsReplays, RealityReplays, ServerTlsError};
-use concord_transport::ObfsMode;
 use tokio::io::BufReader;
 
 use self::certs::TlsSetup;
@@ -301,13 +300,6 @@ fn unread(buffered: BufReader<BoxStream>) -> BoxStream {
 /// A request's user as `IN-USER` matches it; a nameless one matches none.
 fn user(name: &str) -> Option<Arc<str>> {
     (!name.is_empty()).then(|| Arc::from(name))
-}
-
-fn obfs_mode(mode: SimpleObfsMode) -> ObfsMode {
-    match mode {
-        SimpleObfsMode::Http => ObfsMode::Http,
-        SimpleObfsMode::Tls => ObfsMode::Tls,
-    }
 }
 
 /// Bounds reading a request header, as the listener bounds the front.

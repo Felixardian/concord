@@ -15,6 +15,7 @@ use std::path::Path;
 
 use crate::module_marks::{ALLOWED_LINKS, LINK_RULE, MARK_RULE, is_reserved, marks, module_links};
 use crate::public_tree::tracked;
+use crate::sources::quoted;
 
 const SPELLED_OUT: &[&str] = &["xtask/src/mitm_fixtures.rs", "xtask/src/module_marks.rs"];
 /// Tracked empty; a release build downloads Mozilla's bundle, links and all, over it.
@@ -77,69 +78,6 @@ fn read_allowed(text: &str) -> Result<Vec<Allowed>, String> {
         }
     }
     Ok(allowed)
-}
-
-/// The string literals and comments of Rust `source`, each with the byte it starts at.
-fn rust_texts(source: &str) -> Vec<(usize, &str)> {
-    let bytes = source.as_bytes();
-    let mut texts = Vec::new();
-    let mut i = 0;
-    while i < bytes.len() {
-        let rest = &source[i..];
-        if rest.starts_with("//") {
-            let end = rest.find('\n').map_or(source.len(), |n| i + n);
-            texts.push((i, &source[i..end]));
-            i = end;
-        } else if let Some(body) = rest.strip_prefix("/*") {
-            let end = body.find("*/").map_or(source.len(), |n| i + 2 + n);
-            texts.push((i, &source[i..end]));
-            i = end + 2;
-        } else if let Some(hashes) = raw_string_hashes(source, i) {
-            let open = i + 2 + hashes;
-            let close = format!("\"{}", "#".repeat(hashes));
-            let end = source[open..]
-                .find(&close)
-                .map_or(source.len(), |n| open + n);
-            texts.push((i, &source[open..end]));
-            i = end + close.len();
-        } else if bytes[i] == b'"' {
-            let mut end = i + 1;
-            while end < bytes.len() && bytes[end] != b'"' {
-                end += if bytes[end] == b'\\' { 2 } else { 1 };
-            }
-            let end = end.min(bytes.len());
-            texts.push((i, &source[i + 1..end]));
-            i = end + 1;
-        } else if bytes[i] == b'\'' {
-            i += char_literal_len(rest).unwrap_or(1);
-        } else {
-            i += rest.chars().next().map_or(1, char::len_utf8);
-        }
-    }
-    texts
-}
-
-/// The `#`s of a raw string `r#"…"#` that starts at `at`, if one does.
-fn raw_string_hashes(source: &str, at: usize) -> Option<usize> {
-    let rest = source[at..].strip_prefix('r')?;
-    let before = source[..at].chars().next_back();
-    if before.is_some_and(|c| c.is_alphanumeric() || c == '_') {
-        return None;
-    }
-    let hashes = rest.len() - rest.trim_start_matches('#').len();
-    rest[hashes..].starts_with('"').then_some(hashes)
-}
-
-/// The length of a char literal at the start of `rest`; a lifetime is not one.
-fn char_literal_len(rest: &str) -> Option<usize> {
-    let body = &rest[1..];
-    let len = if let Some(escaped) = body.strip_prefix('\\') {
-        let first = escaped.chars().next()?.len_utf8();
-        1 + first + escaped[first..].find('\'')?
-    } else {
-        body.chars().next()?.len_utf8()
-    };
-    (body.as_bytes().get(len) == Some(&b'\'')).then_some(len + 2)
 }
 
 fn is_name_byte(byte: u8) -> bool {
@@ -244,7 +182,8 @@ fn file_problems(path: &str, source: &str, allowed: &[Allowed]) -> Vec<String> {
 fn host_problems(path: &str, source: &str, allowed: &[Allowed]) -> Vec<String> {
     let mut problems = Vec::new();
     let texts = if path.ends_with(".rs") {
-        rust_texts(source)
+        let texts = quoted(source).into_iter().filter_map(|quoted| quoted.text);
+        texts.map(|text| (text.start, &source[text])).collect()
     } else {
         vec![(0, source)]
     };
@@ -366,6 +305,8 @@ mod tests {
         );
         let grouped = problems(r#"let a = r"^https:\/\/(api|cdn)\.real\.com\/";"#).join("\n");
         assert!(grouped.contains("`api.real.com`") && grouped.contains("`cdn.real.com`"));
+        let after_a_raw_byte_string = r##"let a = br"\"; let b = "https://real.com";"##;
+        assert_eq!(problems(after_a_raw_byte_string).len(), 1);
     }
 
     #[test]

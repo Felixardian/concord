@@ -4,7 +4,7 @@
 use std::net::Ipv4Addr;
 use std::path::Path;
 
-use crate::isolate::{Link, run, words};
+use crate::isolate::{Link, capture, run, words};
 
 pub const SITES: usize = 8;
 pub const NODE_PORT: u16 = 8388;
@@ -37,22 +37,6 @@ pub struct Topology {
     pub client: String,
     pub origin: String,
     pub nodes: Vec<Node>,
-}
-
-pub fn capture(program: &str, args: &[String]) -> Result<String, String> {
-    let out = std::process::Command::new(program)
-        .args(args)
-        .output()
-        .map_err(|e| format!("{program}: {e}"))?;
-    if out.status.success() {
-        Ok(String::from_utf8_lossy(&out.stdout).into_owned())
-    } else {
-        Err(format!(
-            "{program} {}: {}",
-            args.join(" "),
-            String::from_utf8_lossy(&out.stderr).trim()
-        ))
-    }
 }
 
 /// Removes every namespace of this family, and the files that name them, left by an earlier run.

@@ -3,19 +3,21 @@ use std::io;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll, ready};
+use std::time::Duration;
 
 use bytes::Buf;
+use concord_common::plugin::SimpleObfsMode;
 use concord_common::serve::{InboundCx, Peer, ServeFuture, StreamService};
 use concord_common::{Address, BoxStream, FlowMeta, InboundKind, Network, Stream, layered};
 use concord_config::listener::SnellServer;
-use concord_transport::{ObfsMode, wrap_simple_obfs_server};
+use concord_transport::wrap_simple_obfs_server;
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::net::TcpStream;
 use tokio::sync::oneshot;
 
 use super::front::AuthFront;
 use super::salt::SaltFilter;
-use super::{ServerError, bounded, obfs_mode, packets, user};
+use super::{ServerError, bounded, packets, user};
 use crate::snell::{
     CONNECT, CONNECT_V2, Decode, Encode, Filled, Frames, MAX_CHUNK, Opener, PING, PONG, PROTOCOL,
     READ_CHUNK, REPLY_ERROR, REPLY_TUNNEL, Scheme, Sealer, SnellPackets, UDP, V6Mode, V6Opener,
@@ -24,6 +26,7 @@ use crate::snell::{
 use crate::util::invalid_data;
 
 const ERR_REMOTE_EOF: u8 = 0x65;
+const REUSE_IDLE: Duration = Duration::from_secs(30);
 
 enum CodecSpec {
     Legacy(Scheme),
@@ -34,7 +37,7 @@ pub(super) struct Snell {
     psk: Vec<u8>,
     codec: CodecSpec,
     udp: bool,
-    simple_obfs: Option<ObfsMode>,
+    simple_obfs: Option<SimpleObfsMode>,
     front: Option<AuthFront>,
     salts: Arc<SaltFilter>,
 }
@@ -61,7 +64,7 @@ pub(super) fn build(
         psk,
         codec,
         udp: server.udp,
-        simple_obfs: server.simple_obfs.map(obfs_mode),
+        simple_obfs: server.simple_obfs,
         front,
         salts: salts.clone(),
     }))
@@ -435,13 +438,13 @@ impl<E: Encode, D: Decode> SnellConn<E, D> {
             return Ok(true);
         }
         let read = poll_fn(|cx| poll_wire(&mut frames.input, cx, &mut self.io, READ_CHUNK));
-        let n = tokio::time::timeout(concord_transport::server::IDLE, read)
+        let n = tokio::time::timeout(REUSE_IDLE, read)
             .await
             .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "snell reuse idle timeout"))??;
         Ok(n > 0)
     }
 
-    /// Waits up to `IDLE` for the first wire bytes of the next reused request, then bounds
+    /// Waits up to [`REUSE_IDLE`] for the first wire bytes of the next reused request, then bounds
     /// decrypting and reading the full request header with [`HANDSHAKE_TIMEOUT`].
     async fn read_next_request(&mut self) -> io::Result<Option<Request>> {
         if !self.wait_next_wire_byte().await? {

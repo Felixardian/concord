@@ -2,7 +2,7 @@ use super::*;
 use crate::body::{BodyState, Content, WholeBody, empty};
 use crate::body_pool::BodyLease;
 use crate::limits::JqGate;
-use crate::rules::parse_body_rewrite;
+use crate::rules::testkit::parse_body_rewrite;
 use crate::shortage::Room;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};

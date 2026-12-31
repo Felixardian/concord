@@ -112,10 +112,6 @@ fn route_chains(leaf: &Leaf, groups: Hops) -> (Chain, Chain) {
     (chain.into(), provider_chain.into())
 }
 
-fn load_balancer_exit(group: &str) -> String {
-    format!("{group:?} LoadBalance ")
-}
-
 pub fn node_exit(info: &concord_common::OutboundInfo) -> String {
     format!(
         "{:?} {} {}",
@@ -378,24 +374,6 @@ impl Outbounds {
             Chains::Skip => Default::default(),
         };
         Resolved::Route(passed.route(&leaf, chains))
-    }
-
-    /// `"name" Type addr`, the identity a probe reports as the exit. A load
-    /// balancer stands for its members, so it is the exit itself.
-    pub fn exit_identity(&self, resolved: &Resolved) -> Option<String> {
-        if let Resolved::Rematch(route) = resolved {
-            return Some(node_exit(route.leaf.info()));
-        }
-        let Resolved::Route(Route {
-            leaf, exit_group, ..
-        }) = resolved
-        else {
-            return None;
-        };
-        Some(match exit_group {
-            Some(group) => load_balancer_exit(group),
-            None => node_exit(leaf.info()),
-        })
     }
 
     fn chain_group(&self, name: &str) -> Option<&Arc<Group>> {
@@ -714,7 +692,27 @@ impl NodeDialer for Outbounds {
 mod fixtures {
     use super::*;
 
+    fn load_balancer_exit(group: &str) -> String {
+        format!("{group:?} LoadBalance ")
+    }
+
     impl Outbounds {
+        pub(crate) fn exit_identity(&self, resolved: &Resolved) -> Option<String> {
+            if let Resolved::Rematch(route) = resolved {
+                return Some(node_exit(route.leaf.info()));
+            }
+            let Resolved::Route(Route {
+                leaf, exit_group, ..
+            }) = resolved
+            else {
+                return None;
+            };
+            Some(match exit_group {
+                Some(group) => load_balancer_exit(group),
+                None => node_exit(leaf.info()),
+            })
+        }
+
         /// mihomo's `exitOfChains`: read from the outermost group to meet the balancer a route stops at.
         pub(crate) fn exit_of_chains(&self, chains: &[String]) -> Option<String> {
             for name in chains.iter().skip(1).rev() {

@@ -9,7 +9,7 @@ use sha2::Digest as _;
 
 use super::{ApplyError, BuildEnv};
 use crate::error::Failure;
-use crate::ops::{LoadContext, PROFILE_FILE_LIMIT, blocking, on_parse_stack};
+use crate::ops::{LoadContext, PROFILE_FILE, PROFILE_FILE_LIMIT, blocking, on_parse_stack};
 
 /// A profile, and the text an apply of it saves once it is installed.
 type Staged = Result<(RawConfig, Option<Vec<u8>>), ApplyError>;
@@ -69,7 +69,7 @@ pub(crate) async fn read_profile(
     let ceilings = env.host.resources.mitm;
     let home = home.clone();
     on_parse_stack(move || {
-        let path = home.join("config.yaml");
+        let path = home.join(PROFILE_FILE);
         let mut saved_modules = None;
         let (staged, replaces) = match source {
             Source::Working => (working(&home, &path, host), false),
@@ -174,15 +174,11 @@ fn limits_within(
 pub(crate) async fn save_profile(home: &Arc<HomeDir>, bytes: Vec<u8>) -> Result<(), Failure> {
     let home = home.clone();
     blocking(move || {
-        let path = home.join("config.yaml");
-        match home.replace_private(&path, &bytes) {
-            Ok(()) => Ok(()),
-            Err(ReplaceError::Unsynced(err)) => {
-                tracing::warn!("the profile was saved and may not survive a power loss: {err}");
-                Ok(())
-            }
-            Err(ReplaceError::Kept(err)) => Err(Failure::core(ApplyError::Save(err).to_string())),
-        }
+        let path = home.join(PROFILE_FILE);
+        ReplaceError::settled(home.replace_private(&path, &bytes), |err| {
+            tracing::warn!("the profile was saved and may not survive a power loss: {err}");
+        })
+        .map_err(|err| Failure::core(ApplyError::Save(err).to_string()))
     })
     .await?
 }

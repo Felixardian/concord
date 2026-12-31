@@ -388,10 +388,7 @@ fn rules_entry(document: &mut ParsedDocument, edit: &Edit, marks: &mut Marks) ->
 /// Puts compact rule lines back into the mapping, for an entry that reaches inside the list.
 fn unfold_rules(document: &mut ParsedDocument) {
     if let Some(lines) = document.rules.take() {
-        let items = lines
-            .iter()
-            .map(|line| Value::String(line.to_string()))
-            .collect();
-        document.root.insert("rules".into(), Value::Array(items));
+        let items = Value::Array(lines.to_values());
+        document.root.insert("rules".into(), items);
     }
 }

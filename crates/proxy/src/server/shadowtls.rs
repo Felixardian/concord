@@ -11,8 +11,7 @@ use concord_config::listener::{
     ShadowTlsHandshake, ShadowTlsServer as ShadowTlsDef, WildcardSni as WildcardDef,
 };
 use concord_transport::{
-    HandshakeTarget, ShadowTlsServer, ShadowTlsServerOptions, ShadowTlsUser, ShadowTlsVersion,
-    WildcardSni,
+    HandshakeTarget, ShadowTlsServer, ShadowTlsServerOptions, ShadowTlsUser, WildcardSni,
 };
 use tokio::net::TcpStream;
 use tokio::sync::oneshot;
@@ -27,13 +26,8 @@ impl ShadowFront {
             server: handshake.dest.clone(),
             proxy: (!handshake.proxy.is_empty()).then(|| Arc::from(handshake.proxy.as_str())),
         };
-        let version = match def.version {
-            1 => ShadowTlsVersion::V1,
-            2 => ShadowTlsVersion::V2,
-            _ => ShadowTlsVersion::V3,
-        };
         Arc::new(ShadowFront(ShadowTlsServer::new(ShadowTlsServerOptions {
-            version,
+            version: def.version,
             password: def.password.clone(),
             users: def
                 .users
@@ -104,6 +98,7 @@ impl ShadowFront {
 mod tests {
     use std::time::Duration;
 
+    use concord_common::plugin::ShadowTlsVersion;
     use concord_common::quota::Quota;
     use concord_config::listener::{ShadowTlsHandshake, WildcardSni};
     use concord_test_support::tcp_pair;
@@ -114,7 +109,7 @@ mod tests {
     use super::super::quic_testing::{Flows, SHADOW_TLS_V1_RECORDS as RECORDS, inbound_cx};
     use super::*;
 
-    fn front(version: u8, decoy: &TcpListener) -> AuthFront {
+    fn front(version: ShadowTlsVersion, decoy: &TcpListener) -> AuthFront {
         AuthFront::ShadowTls(ShadowFront::new(&ShadowTlsDef {
             version,
             password: String::new(),
@@ -135,7 +130,7 @@ mod tests {
         let flows = Arc::new(Flows::default());
         flows.forward();
         let cx = inbound_cx(flows);
-        let front = front(2, &decoy);
+        let front = front(ShadowTlsVersion::V2, &decoy);
         let quota = Arc::new(Quota::new(1));
         let admit = |stream: TcpStream| {
             let permit = quota.try_acquire_owned(1)?;
@@ -191,7 +186,7 @@ mod tests {
         let flows = Arc::new(Flows::default());
         flows.forward();
         let cx = inbound_cx(flows);
-        let front = front(1, &decoy);
+        let front = front(ShadowTlsVersion::V1, &decoy);
         let (mut client, served) = tcp_pair().await;
         let src = served.peer_addr().unwrap();
         let (held, mut dropped) = oneshot::channel::<()>();

@@ -123,6 +123,9 @@ pub fn run(args: GroupFaultArgs) -> Result<bool, String> {
     if args.delays.len() < 2 || args.rate <= 0.0 || args.timeout <= 0.0 {
         return Err("--delays names at least two nodes; --rate and --timeout are positive".into());
     }
+    if !(1..=net::SITES).contains(&args.reject_site) {
+        return Err(format!("--reject-site is 1 to {}", net::SITES));
+    }
     for tool in [("ip", "-V"), ("tc", "-V"), ("iptables", "-V")] {
         std::process::Command::new(tool.0)
             .arg(tool.1)
@@ -142,13 +145,9 @@ pub fn run(args: GroupFaultArgs) -> Result<bool, String> {
         .build()
         .map_err(|e| e.to_string())?;
     let outcome = runtime.block_on(async {
-        let mut terminate =
-            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
-                .map_err(|e| e.to_string())?;
         tokio::select! {
             r = measure(&args, scenario, &topology, &work) => r,
-            _ = tokio::signal::ctrl_c() => Err("interrupted".to_string()),
-            _ = terminate.recv() => Err("terminated".to_string()),
+            reason = env::shutdown_signal() => Err(reason.to_string()),
         }
     });
     drop(runtime);
@@ -322,7 +321,7 @@ async fn measure(
     let watcher = watch_group(clock.clone(), recorder.clone());
     let load = Arc::new(driver::Load {
         proxy,
-        tls: driver::client_config(&authority.cert)?,
+        tls: mitm::Clients::new(&authority)?.h1(),
         timeout: Duration::from_secs_f64(args.timeout),
         nodes: topo.nodes.clone(),
     });

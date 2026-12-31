@@ -356,7 +356,7 @@ impl Engine {
     ) -> Result<Plan, Failure> {
         use crate::accepted::{Header, Kept, SavedController};
         let opener = home.clone();
-        let opens = ops::blocking(move || opener.open_read("config.yaml").is_ok()).await?;
+        let opens = ops::blocking(move || opener.open_read(ops::PROFILE_FILE).is_ok()).await?;
         if !opens {
             return Err(unreadable.failure());
         }

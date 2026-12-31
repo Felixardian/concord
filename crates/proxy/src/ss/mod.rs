@@ -7,11 +7,10 @@ use std::io;
 use std::sync::Arc;
 
 use async_trait::async_trait;
+use concord_common::plugin::SimpleObfsMode;
 use concord_common::{Address, BoxStream, DialCx, Outbound, OutboundInfo, PacketSession, Stream};
 use concord_config::proxy::{ProxyDef, SsOpts, SsPlugin, TlsOpts};
-use concord_transport::{
-    Layer, ObfsMode, ObfsOptions, TransportStack, V2rayPluginOptions, WsOptions,
-};
+use concord_transport::{Layer, ObfsOptions, TransportStack, V2rayPluginOptions, WsOptions};
 use shadowsocks::context::SharedContext;
 use shadowsocks::crypto::CipherKind;
 
@@ -115,11 +114,8 @@ fn plugin_link(def: &ProxyDef, opts: &SsOpts, ctx: &BuildCtx) -> Result<Link, Bu
     let layers = match &opts.plugin {
         None => Vec::new(),
         Some(SsPlugin::Obfs { mode, host }) => {
-            let mode = match mode.as_str() {
-                "tls" => ObfsMode::Tls,
-                "http" => ObfsMode::Http,
-                other => return Err(BuildError::invalid(format!("obfs mode error: {other}"))),
-            };
+            let mode = SimpleObfsMode::parse(mode)
+                .ok_or_else(|| BuildError::invalid(format!("obfs mode error: {mode}")))?;
             vec![Layer::SimpleObfs(ObfsOptions {
                 mode,
                 host: host.clone(),
