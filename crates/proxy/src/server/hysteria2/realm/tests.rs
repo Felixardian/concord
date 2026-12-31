@@ -337,6 +337,29 @@ async fn start_stun_responder() -> (SocketAddr, tokio::task::JoinHandle<()>) {
 }
 
 fn make_realm_config(realm_addr: SocketAddr, stun_addr: SocketAddr) -> Arc<RealmConfig> {
+    realm_config(Hysteria2Realm {
+        enable: true,
+        server_url: format!("http://{realm_addr}"),
+        token: "tok".into(),
+        realm_id: "r1".into(),
+        stun_servers: vec![stun_addr.to_string()],
+        ..Default::default()
+    })
+    .unwrap()
+}
+
+#[test]
+fn a_listener_with_half_a_client_identity_does_not_load() {
+    let opts = Hysteria2Realm {
+        server_url: "https://127.0.0.1:1".into(),
+        certificate: "cert.pem".into(),
+        ..Default::default()
+    };
+    let err = realm_config(opts).err().unwrap().to_string();
+    assert!(err.contains("without private-key"), "{err}");
+}
+
+fn realm_config(realm: Hysteria2Realm) -> Result<Arc<RealmConfig>, ServerError> {
     let dir = tempfile::tempdir().unwrap();
     let home = Arc::new(HomeDir::new(dir.path().to_path_buf()));
     let tasks = crate::testing::test_tasks();
@@ -355,23 +378,10 @@ fn make_realm_config(realm_addr: SocketAddr, stun_addr: SocketAddr) -> Arc<Realm
         resolver: None,
     };
     let cfg = Hysteria2ServerRealm {
-        realm: Hysteria2Realm {
-            enable: true,
-            server_url: format!("http://{realm_addr}"),
-            token: "tok".into(),
-            realm_id: "r1".into(),
-            stun_servers: vec![stun_addr.to_string()],
-            sni: String::new(),
-            alpn: Vec::new(),
-            skip_cert_verify: false,
-            fingerprint: String::new(),
-            certificate: String::new(),
-            private_key: String::new(),
-            name_cert_verify: String::new(),
-        },
+        realm,
         proxy: String::new(),
     };
-    RealmConfig::new(&cfg, &env).unwrap()
+    RealmConfig::new(&cfg, &env)
 }
 
 struct MockRealmState {

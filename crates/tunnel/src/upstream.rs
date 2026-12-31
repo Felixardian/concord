@@ -241,6 +241,7 @@ impl UpstreamDialer for TunnelUpstream {
         let mut record = ConnRecord::new(meta, chain.into(), Box::new([]), name, payload, false, 0);
         record.rule_index = rule.and_then(|rule| rule.index);
         record.timing = flow.timing.clone();
+        record.dns_queries = flow.dns_queries.clone().into();
         let record = Arc::new(record);
         let _ = record.decryption.set(Decryption::Decrypted);
         let conn = ConnTag::of(&record);
@@ -260,7 +261,10 @@ mod tests {
     use std::sync::Arc;
 
     use concord_common::sync::lock;
-    use concord_common::{Address, BoxStream, FlowMeta, InboundInfo, InboundKind, NullSink};
+    use concord_common::{
+        Address, BoxStream, ConnRecord, ConnTiming, CoreEvent, EventSink, FlowMeta, InboundInfo,
+        InboundKind, NullSink,
+    };
     use concord_net::LoopbackGuard;
     use tokio::io::AsyncWriteExt as _;
 
@@ -332,6 +336,44 @@ mod tests {
         client.write_all(&hello).await.unwrap();
         crate::tcp::handle(tunnel.inner().clone(), meta, Box::new(far), None, None).await;
         lock(&outbound.targets).clone()
+    }
+
+    #[derive(Default)]
+    struct Ended(std::sync::Mutex<Vec<Box<[u64]>>>);
+
+    impl EventSink for Ended {
+        fn enabled(&self) -> bool {
+            true
+        }
+
+        fn publish(&self, _event: CoreEvent) {}
+
+        fn closed(&self, record: &ConnRecord) {
+            lock(&self.0).push(record.dns_queries.clone());
+        }
+    }
+
+    #[tokio::test]
+    async fn a_connection_answered_without_a_dial_keeps_its_dns_queries() {
+        let ended = Arc::new(Ended::default());
+        let tunnel = Tunnel::with_udp_flows(
+            ConnTable::new(ended.clone(), crate::test_tasks()),
+            LoopbackGuard::new(false),
+            crate::test_tasks(),
+            None,
+        );
+        let meta = FlowMeta {
+            dscp: 0,
+            network: concord_common::Network::Tcp,
+            inbound: InboundInfo::new(InboundKind::Socks5),
+            src: "10.0.0.1:40000".parse().unwrap(),
+            dst: Address::new("named.example", 443),
+        };
+        let mut flow = InterceptFlow::to_dst(meta, ConnTiming::default());
+        flow.dns_queries = vec![7, 9];
+        let listed = tunnel.upstream_dialer().record_closed(&flow, &[], None);
+        assert!(listed.is_some());
+        assert_eq!(*lock(&ended.0), [Box::<[u64]>::from([7, 9])]);
     }
 
     #[tokio::test]

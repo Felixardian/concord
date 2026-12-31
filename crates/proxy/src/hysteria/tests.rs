@@ -11,7 +11,9 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use bytes::Bytes;
-use concord_common::{Address, DialCx, Initiator, Outbound, PacketBuf, PacketSession, send_packet};
+use concord_common::{
+    Address, CoreError, DialCx, Initiator, Outbound, PacketBuf, PacketSession, send_packet,
+};
 use concord_config::proxy::ProxyKind;
 use concord_config::{Capabilities, parse_proxy};
 use concord_quic::{ObfsSpec, wrap_socket};
@@ -360,20 +362,16 @@ async fn a_refused_request_is_reported() {
     };
     let (port, _server) = running(behavior).await;
     let tcp = tcp_echo().await;
-    let err = echo_tcp(&*client(port, json!({})).unwrap(), tcp)
-        .await
-        .unwrap_err();
-    assert!(
-        err.to_string().contains("connection rejected: nope"),
-        "{err}"
-    );
-    let err = echo_tcp(&*client(port, json!({"fast-open": true})).unwrap(), tcp)
-        .await
-        .unwrap_err();
-    assert!(
-        err.to_string().contains("connection rejected: nope"),
-        "{err}"
-    );
+    for fast_open in [false, true] {
+        let outbound = client(port, json!({"fast-open": fast_open})).unwrap();
+        let err = echo_tcp(&*outbound, tcp).await.unwrap_err();
+        assert!(
+            err.to_string().contains("connection rejected: nope"),
+            "{err}"
+        );
+        let refused = matches!(CoreError::of(&err), Some(CoreError::TargetRefused(_)));
+        assert!(refused, "fast-open {fast_open}: {err:?}");
+    }
 }
 
 #[tokio::test]

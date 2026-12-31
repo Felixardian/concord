@@ -2,8 +2,7 @@ use concord_config::mitm::LineError;
 use concord_config::mitm::text::quote;
 use time::{Date, Month, OffsetDateTime};
 
-/// A 29 February schedule waits eight years across a skipped century leap year.
-const SEARCH_HORIZON: i64 = 8 * 366 * 86_400;
+const SEARCH_HORIZON: i64 = 40 * 366 * 86_400;
 
 /// The device's local time. Rust has no zone database in this workspace, so the
 /// host supplies the offset in force at an instant.
@@ -31,8 +30,7 @@ impl From<CronError> for LineError {
     }
 }
 
-/// Five fields, or six with seconds first as Surge does. A day matching a
-/// restricted day of month or weekday fires, as in Vixie cron.
+/// Five fields, or six with seconds first as Surge does. The day fields combine as in Vixie cron.
 #[derive(Clone, Debug)]
 pub struct CronSchedule {
     second: u64,
@@ -153,7 +151,7 @@ impl CronSchedule {
     }
 
     /// The first Unix second after `after` the schedule fires in local time, or
-    /// `None` if none comes within eight years (February 30). A wall clock set back
+    /// `None` if none comes within forty years (February 30). A wall clock set back
     /// names an hour twice, so within a day this steps by elapsed time and fires
     /// only once the clock reads later than at `after`, as Vixie cron does.
     pub fn next(&self, after: i64, clock: &dyn LocalClock) -> Option<i64> {
@@ -194,9 +192,6 @@ fn local_midnight(date: Date, clock: &dyn LocalClock) -> i64 {
 
 impl Field {
     fn parse(&self, text: &str) -> Result<(u64, bool), CronError> {
-        if text == "*" || text == "?" {
-            return Ok((self.span(self.min, self.max, 1), true));
-        }
         let mut set = 0;
         for part in text.split(',') {
             let (span, step_text) = match part.split_once('/') {
@@ -229,7 +224,7 @@ impl Field {
             }
             set |= self.span(low, high, step);
         }
-        Ok((set, false))
+        Ok((set, text.starts_with(['*', '?'])))
     }
 
     fn value(&self, text: &str) -> Result<u32, CronError> {
@@ -259,6 +254,9 @@ impl Field {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::AtomicUsize;
+    use std::sync::atomic::Ordering::Relaxed;
+
     use time::macros::datetime;
 
     use super::*;
@@ -268,6 +266,16 @@ mod tests {
     impl LocalClock for Fixed {
         fn offset_at(&self, _unix: i64) -> i32 {
             self.0
+        }
+    }
+
+    #[derive(Default)]
+    struct Counted(AtomicUsize);
+
+    impl LocalClock for Counted {
+        fn offset_at(&self, _unix: i64) -> i32 {
+            self.0.fetch_add(1, Relaxed);
+            0
         }
     }
 
@@ -314,7 +322,7 @@ mod tests {
     fn next_follows_the_local_clock() {
         let shanghai = Fixed(8 * 3600);
         let kolkata = Fixed(5 * 3600 + 1800);
-        let cases: [(&str, &dyn LocalClock, &str, &str); 12] = [
+        let cases: [(&str, &dyn LocalClock, &str, &str); 16] = [
             (
                 "0 8 * * *",
                 &shanghai,
@@ -364,6 +372,30 @@ mod tests {
                 "2026-10-30 00:00:00",
             ),
             (
+                "0 9 */2 * mon",
+                &shanghai,
+                "2026-10-25 10:00:00",
+                "2026-11-09 09:00:00",
+            ),
+            (
+                "0 9 1-31/2 * mon",
+                &shanghai,
+                "2026-10-25 10:00:00",
+                "2026-10-26 09:00:00",
+            ),
+            (
+                "0 9 1 * */2",
+                &shanghai,
+                "2026-10-25 10:00:00",
+                "2026-11-01 09:00:00",
+            ),
+            (
+                "0 0 29 2 */7",
+                &shanghai,
+                "2088-03-01 00:00:00",
+                "2128-02-29 00:00:00",
+            ),
+            (
                 "0 0 * * 7",
                 &shanghai,
                 "2026-10-25 00:00:00",
@@ -395,12 +427,12 @@ mod tests {
             assert_eq!(got, at(clock, want), "{expression} after {from}");
             assert!(got > from);
         }
-        assert!(
-            CronSchedule::parse("0 0 30 2 *")
-                .unwrap()
-                .next(0, &UtcClock)
-                .is_none()
-        );
+        for expression in ["0 0 30 2 *", "0 0 30 2 */7"] {
+            let reads = Counted::default();
+            let schedule = CronSchedule::parse(expression).unwrap();
+            assert_eq!(schedule.next(0, &reads), None, "{expression}");
+            assert!(reads.0.load(Relaxed) < 10_000, "{expression}");
+        }
     }
 
     #[test]

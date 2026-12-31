@@ -39,7 +39,7 @@ pub(super) fn fast_open<S>(inner: S) -> HeadRead<S, FastOpenHead> {
     )
 }
 
-fn refused(message: &[u8]) -> io::Error {
+pub(super) fn refused(message: &[u8]) -> io::Error {
     CoreError::TargetRefused(format!(
         "connection rejected: {}",
         String::from_utf8_lossy(message)

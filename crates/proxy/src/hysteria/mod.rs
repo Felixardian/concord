@@ -24,7 +24,7 @@ use concord_quic::{
 use quinn::VarInt;
 use tokio::io::AsyncWriteExt;
 
-use self::stream::fast_open;
+use self::stream::{fast_open, refused};
 use self::udp::{Hub, Hy1Packets};
 use self::wire::{client_hello, client_request, read_server_hello, read_server_response};
 use crate::ctx::{BuildCtx, BuildError};
@@ -164,10 +164,7 @@ impl Outbound for Hysteria {
         }
         let response = read_server_response(&mut stream).await?;
         if !response.ok {
-            return Err(io::Error::other(format!(
-                "connection rejected: {}",
-                response.message
-            )));
+            return Err(refused(response.message.as_bytes()));
         }
         Ok(Box::new(stream))
     }

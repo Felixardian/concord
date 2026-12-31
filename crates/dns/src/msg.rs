@@ -35,7 +35,7 @@ pub fn rcode_name(code: ResponseCode) -> String {
         1 => "FORMERR".into(),
         2 => "SERVFAIL".into(),
         3 => "NXDOMAIN".into(),
-        4 => "NOTIMPL".into(),
+        4 => "NOTIMP".into(),
         5 => "REFUSED".into(),
         6 => "YXDOMAIN".into(),
         7 => "YXRRSET".into(),
@@ -604,7 +604,7 @@ mod tests {
         assert_eq!(qtype_name(RecordType::A), "A");
         assert_eq!(qtype_name(RecordType::Unknown(65280)), "TYPE65280");
         assert_eq!(rcode_name(ResponseCode::NXDomain), "NXDOMAIN");
-        assert_eq!(rcode_name(ResponseCode::NotImp), "NOTIMPL");
+        assert_eq!(rcode_name(ResponseCode::NotImp), "NOTIMP");
     }
 
     #[test]

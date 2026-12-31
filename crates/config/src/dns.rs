@@ -76,7 +76,7 @@ impl Upstream {
             && self.params == other.params
     }
 
-    fn is_pure_ip(&self) -> bool {
+    pub(crate) fn is_pure_ip(&self) -> bool {
         matches!(self.scheme, UpstreamScheme::System) || self.host.parse::<IpAddr>().is_ok()
     }
 }
