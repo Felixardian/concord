@@ -123,8 +123,8 @@
 - `mitm.body` takes `offset` and `length` to return a part of a body, with the `size` of the whole.
 - `rule.match` tells hosts which rule a new connection would match, without making one. `network.closeIdle` closes the
   connections of nodes that nothing uses.
-- `rule.list` and `proxy.groups` take `search` and `limit`, `proxy.groups` also the name of one group, and
-  `connection.watch` a `limit` for its first list.
+- `rule.list` and `proxy.groups` take `search` and `limit`, `rule.list` also an `offset`, `proxy.groups` also the name of
+  one group, and `connection.watch` a `limit` for its first list.
 - `NodeInfo.dialerProxy` names the proxy a node goes out through.
 - `mitm.fetchModule` takes the `url` of one file, and asks for a file only if it changed.
 - Hosts can give `selectionSeq` and `label` in `config.apply`, so that a node picked while a config is on its way is

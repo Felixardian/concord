@@ -154,7 +154,7 @@ macro_rules! with_methods {
             { kind: unary, fun: provider_get, name: "provider.get", exec: Concurrent, params: $crate::types::ProviderNameParams, result: $crate::types::ProviderInfo, event: (), policy: None, cap: None }
             { kind: unary, fun: provider_update, name: "provider.update", exec: Concurrent, params: $crate::types::ProviderNameParams, result: $crate::types::Empty, event: (), policy: None, cap: None }
             { kind: unary, fun: provider_side_load, name: "provider.sideLoad", exec: Concurrent, params: $crate::types::ProviderSideLoadParams, result: $crate::types::Empty, event: (), policy: None, cap: None }
-            { kind: unary, fun: rule_list, name: "rule.list", exec: Concurrent, params: $crate::types::ListParams, result: $crate::types::RuleList, event: (), policy: None, cap: None }
+            { kind: unary, fun: rule_list, name: "rule.list", exec: Concurrent, params: $crate::types::RuleListParams, result: $crate::types::RuleList, event: (), policy: None, cap: None }
             { kind: unary, fun: rule_match, name: "rule.match", exec: Concurrent, params: $crate::types::RuleMatchParams, result: $crate::types::RuleMatch, event: (), policy: None, cap: None }
             { kind: unary, fun: rule_set_dump, name: "ruleSet.dump", exec: Concurrent, params: $crate::types::RuleSetDumpParams, result: $crate::types::TextResult, event: (), policy: None, cap: None }
             { kind: unary, fun: rule_set_inspect, name: "ruleSet.inspect", exec: Concurrent, params: $crate::types::RuleSetCompileParams, result: $crate::types::RuleSetInfo, event: (), policy: None, cap: None }

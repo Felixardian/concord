@@ -306,7 +306,7 @@
       "kind": "unary",
       "exec": "concurrent",
       "params": {
-        "$ref": "#/$defs/ListParams"
+        "$ref": "#/$defs/RuleListParams"
       },
       "result": {
         "$ref": "#/$defs/RuleList"
@@ -3648,7 +3648,7 @@
         "data"
       ]
     },
-    "ListParams": {
+    "RuleListParams": {
       "type": "object",
       "properties": {
         "search": {
@@ -3664,9 +3664,17 @@
           ],
           "format": "uint32",
           "minimum": 0
+        },
+        "offset": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint32",
+          "minimum": 0
         }
       },
-      "description": "`search` keeps the rows with this text in any case and `limit` that many of them, with the\nrest counted in `more`. Without either the answer is whole."
+      "description": "`search` keeps the rows with this text in any case, `offset` passes over that many of them\nand `limit` keeps that many of the rest, with those after them counted in `more`. Without\nany of them the answer is whole."
     },
     "RuleList": {
       "type": "object",

@@ -19,6 +19,17 @@ dto! {
         pub limit: Option<u32>,
     }
 
+    /// `search` keeps the rows with this text in any case, `offset` passes over that many of them
+    /// and `limit` keeps that many of the rest, with those after them counted in `more`. Without
+    /// any of them the answer is whole.
+    #[derive(Default)]
+    pub struct RuleListParams {
+        #[serde(flatten)]
+        pub of: ListParams,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub offset: Option<u32>,
+    }
+
     /// A file inside the core's home directory.
     pub struct ProfileRef {
         pub path: String,

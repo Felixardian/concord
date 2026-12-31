@@ -459,7 +459,7 @@ async fn an_apply_leaves_a_config_that_loads_alone() {
     let general = control.config_general(Empty {}).await.unwrap();
     assert_eq!(general.mode, TunnelMode::Global);
     let rules = control
-        .rule_list(ListParams::default())
+        .rule_list(RuleListParams::default())
         .await
         .unwrap()
         .rules;
@@ -1040,7 +1040,7 @@ async fn a_client_that_asks_for_whole_lists_gets_the_answers_it_always_got() {
     let rig = Rig::new().await;
     rig.write_config(LISTS);
     rig.apply().await.unwrap();
-    let whole = || serde_json::from_str::<ListParams>("{}").unwrap();
+    let whole = || serde_json::from_str::<RuleListParams>("{}").unwrap();
 
     let rules = rig.control.rule_list(whole()).await.unwrap();
     assert_eq!(
@@ -1083,6 +1083,7 @@ async fn part_of_a_list_says_how_much_more_there_is_and_where_a_rule_stands() {
         limit,
     };
     let rules = async |of| {
+        let of = RuleListParams { of, offset: None };
         let list = rig.control.rule_list(of).await.unwrap();
         let rules = list.rules.into_iter();
         let rules = rules.map(|rule| (rule.index, rule.payload));
@@ -1099,6 +1100,13 @@ async fn part_of_a_list_says_how_much_more_there_is_and_where_a_rule_stands() {
         (vec![first], Some(1))
     );
     assert_eq!(rules(of(None, Some(0))).await, (vec![], Some(5)));
+    let list = rig.control.rule_list(RuleListParams {
+        of: of(None, Some(2)),
+        offset: Some(2),
+    });
+    let list = list.await.unwrap();
+    let indexes: Vec<_> = list.rules.iter().map(|rule| rule.index).collect();
+    assert_eq!((indexes, list.more), (vec![Some(2), Some(3)], Some(1)));
 
     let list = rig.control.proxy_groups(ProxyGroupsParams {
         members: of(Some("Tokyo"), Some(1)),
@@ -2875,7 +2883,11 @@ async fn a_connection_names_the_position_of_the_rule_that_decided_it() {
         );
         streams.push(stream);
     }
-    let rules = rig.control.rule_list(ListParams::default()).await.unwrap();
+    let rules = rig
+        .control
+        .rule_list(RuleListParams::default())
+        .await
+        .unwrap();
     assert_eq!(
         rules.rules[1].kind, "DstPort",
         "the index points into rule.list"

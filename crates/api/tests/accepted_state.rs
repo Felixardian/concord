@@ -143,7 +143,7 @@ async fn an_apply_0_1_1_saved_from_a_recipe_is_replayed() {
     assert_eq!(general(&control).await["mode"], json!("global"));
     assert_eq!(now(&control, "Proxy").await.as_deref(), Some("a"));
     let rules = control
-        .rule_list(ListParams::default())
+        .rule_list(RuleListParams::default())
         .await
         .unwrap()
         .rules;
