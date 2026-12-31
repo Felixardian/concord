@@ -30,7 +30,7 @@ what the case uses, the mihomo arm where it does not, and none where that arm is
 writes no sing-box client for a feature sing-box has (`openvpn`, `openvpn-tcp`, `tailscale`). With none, the comparison
 stays owed. `large` has its own line, because sing-box does not read that profile. A comparison with any other Go
 core carries `†` and decides nothing. The tool cannot tell when two models
-differ too far to compare; that call, and its `file:line`, is the review entry's.
+differ too far to compare; that call, and its `file:line`, belongs in the change's description.
 
 `concord-bench list` marks each case without a sing-box client and says what is missing. A sing-box arm
 (`NAME=singbox:PATH`) sits those cases out. Its configuration is the case's node translated field by field
@@ -49,10 +49,9 @@ only in what each core chooses for itself:
 run`: `--only hysteria2 --workloads tcp-up` measures one cell, and `--rounds 8` tightens the intervals. `concord-bench
 list` prints the cases, workloads and tiers.
 
-While you change code, run the cases your change reaches, and run nothing else on the machine while it measures. The
-full tier runs only when the maintainers ask for it; `performance.md` says what a change measures. Results go to
-`target/bench/runs/<time>/`: `report.md`, `results.json` with every trial, `logs/`, and copies of the binaries that were
-measured.
+While you change code, run the cases your change reaches, and run nothing else on the machine while it measures;
+`performance.md` says what a change measures, which is never the full tier. Results go to `target/bench/runs/<time>/`:
+`report.md`, `results.json` with every trial, `logs/`, and copies of the binaries that were measured.
 
 `concord-bench run` exits 1 when no cell completed a trial. A run in which only some cells failed exits 0, so a script
 that needs every cell reads `errors` in `results.json`.
@@ -196,30 +195,29 @@ and `--link`, because the origin has to have an address a tunnel can carry, and 
 client key and answers whichever core used it last, so the cores run one after another as with `--tun`; add
 `--fresh-cores` to start each afresh for every round.
 
-A second Linux machine on the same host may take the link-bound runs while the main VM measures: a plan whose
-`--link` sets a rate (`lossy`, `wan`, or `rate=` of at most 300 Mbit/s) and that runs only `tcp-down`, `tcp-up`,
-`tcp-multi`, `tcp-rr`, `tcp-crr`, `udp-stream` and `udp-rr`. Loopback, a plain or `ts=usec` veth, `idle`, `startup`
-and `large`, and any run read for CPU per GB at full speed stay on the main VM and keep it to themselves. In a
-calibration with the main VM alternating between measuring and idle, such a run moved neither the VM's arm ratios
-nor its single arms, and its own link metrics (throughput, RR p50, transactions per second) and arm ratios
-did not move either. Its CPU per transaction and per GB, though, dropped by a quarter to a third for every arm
-while the VM measured. So on the second machine:
+Link-bound runs in one Linux VM may share the host with a measurement in another: a plan whose `--link` sets a rate
+(`lossy`, `wan`, or `rate=` of at most 300 Mbit/s) and that runs only `tcp-down`, `tcp-up`, `tcp-multi`, `tcp-rr`,
+`tcp-crr`, `udp-stream` and `udp-rr`. Loopback, a plain or `ts=usec` veth, `idle`, `startup` and `large`, and any run
+read for CPU per GB at full speed need the host to themselves apart from such runs. In a calibration with the other VM
+alternating between measuring and idle, a link-bound run moved neither that VM's arm ratios nor its single arms, and its
+own link metrics (throughput, RR p50, transactions per second) and arm ratios did not move either. Its CPU per
+transaction and per GB, though, dropped by a quarter to a third for every arm while the other VM measured. So in a
+link-bound run that shares its host:
 
 - read link metrics (throughput, RR p50, transactions per second) as same-run ratios;
-- read CPU metrics as same-run ratios only when the main VM measured for none or all of the run, and otherwise
-  only as a diagnostic, rerunning when a decision needs them;
-- do not decide on RR p99 or p999 there; RR tails are decided on the main VM. A p99 decision on the second machine
-  needs that case qualified there first.
+- read CPU metrics as same-run ratios only when the other VM measured for none or all of the run, and otherwise only as
+  a diagnostic, rerunning when a decision needs them;
+- do not decide on RR p99 or p999.
 
-The RR rule comes from a shadow of a twelve-round Hysteria2 Brutal `lossy` `tcp-rr` series, run on the second machine
-with the main VM's binaries and order while the VM was busy, idle or mixed. RR p50 and transactions per second were as
-steady as on the VM (run-to-run CV at most 1.6% against 1.5%), and their verdicts against `main` and mihomo agreed with
-the VM's. RR p99 did not hold: one round's mihomo p99 was 93.6 ms against 202.8-212.6 ms in the other eleven (mihomo p99
-CV 16.0% against 1.5%), and the candidate against `main` came out better there, 0.956 [0.787, 1.000], where the VM's
+The RR rule comes from a twelve-round Hysteria2 Brutal `lossy` `tcp-rr` series run in both VMs with the same binaries
+and order, the second while the first was busy, idle or mixed. RR p50 and transactions per second were as steady in the
+second as in the first (run-to-run CV at most 1.6% against 1.5%), and their verdicts against `main` and mihomo agreed.
+RR p99 did not hold: one round's mihomo p99 was 93.6 ms against 202.8-212.6 ms in the other eleven (mihomo p99 CV 16.0%
+against 1.5%), and the candidate against `main` came out better there, 0.956 [0.787, 1.000], where the first VM's
 interval spanned one.
 
-The two machines differ in kernel, scheduler and CPU count, so never compare numbers across them, and keep a series
-on the machine it started on.
+Machines differ in kernel, scheduler and CPU count, so never compare numbers across them, and keep a series on the
+machine it started on.
 
 macOS has no CPU affinity, so every process competes for the same CPUs. There, compare CPU cost per byte rather than
 throughput ceilings, and check `wait_share` and the `*_cores` columns. The harness warns when you are on battery or the
@@ -265,10 +263,11 @@ and paced runs, run both passes, and report both.
 
 CPU efficiency against the reference core is read with both cores held to the same rate (`performance.md`): `--link
 rate=1000mbit` with no added delay, `tcp-down` and `tcp-up`, `--duration 30`, at least 6 rounds, `--fresh-cores
---net-counters`, on the main VM, with a same-run reference arm. Read the core's and the server's CPU per GB there. It is
-a reading of its own, not the full-speed one scaled down: through SOCKS the core runs at 0.03 to 0.4 of a CPU and pays
-per small batch and per wakeup. The cap is on the far leg, so the two directions differ too: a download reaches the core
-packet by packet as netem releases it, and an upload is read from an uncapped near leg and written into the capped link.
+--net-counters`, with a same-run reference arm and nothing else on the host at full speed. Read the core's and the
+server's CPU per GB there. It is a reading of its own, not the full-speed one scaled down: through SOCKS the core runs
+at 0.03 to 0.4 of a CPU and pays per small batch and per wakeup. The cap is on the far leg, so the two directions differ
+too: a download reaches the core packet by packet as netem releases it, and an upload is read from an uncapped near leg
+and written into the capped link.
 
 A cell is valid when both arms' on-link rate is at least 95% of the cap and their payload rates differ by under 1%.
 netem counts bytes on the wire, headers and the protocol's framing included, so read the on-link rate from the link
@@ -315,10 +314,10 @@ is read against a same-run arm instead. `main` is never a fixed reference: it mo
 as another core across runs.
 
 No group of sing-box has been collected. The one group there is comes from mihomo arms, and sing-box has Hysteria2, so
-it is a diagnostic and decides nothing: Hysteria2 Brutal `tcp-rr` on `lossy`, on the main VM (one bench build, mihomo
+it is a diagnostic and decides nothing: Hysteria2 Brutal `tcp-rr` on `lossy`, on one Linux VM (one bench build, mihomo
 `v1.19.33` as client and server, kernel 7.0.0-42, the RR series' plan shape), from six runs over 244 minutes: p99 209.78
 ms, p50 86.70 ms, 11.191 transactions per second, 949.4 us of CPU per transaction, each with a run-to-run CV of at most
-2.45% and a drift of at most 1.61%. The same case on the second machine is a separate group and is not usable.
+2.45% and a drift of at most 1.61%.
 
 ## Workloads
 
@@ -397,8 +396,8 @@ core's.
 | memory | `phys_footprint`, its lifetime peak, RSS | PSS (`smaps_rollup`), `VmHWM`, RSS | private working set, peak and current working set |
 | open files | `proc_pidinfo` | `/proc/<pid>/fd` | handle count |
 
-Virtual machines usually expose no hardware counters, so instructions and cycles are missing in the Parallels macOS
-VM and the Android emulator.
+Virtual machines usually expose no hardware counters, so instructions and cycles are missing in a macOS VM and the
+Android emulator.
 
 The report omits a counter the platform does not provide rather than showing it as zero.
 
@@ -486,7 +485,7 @@ widen the range with `sudo sysctl net.inet.ip.portrange.first=10000`.
 
 ## Windows
 
-Build in the VM with the toolchain `commands.md` lists for Windows, then run as on the other platforms:
+Build with the toolchain `commands.md` lists for Windows, then run as on the other platforms:
 
 ```bat
 cargo build --release -p concord-desktop -p bench
@@ -507,7 +506,7 @@ timers, awake, and its own fine-grained timers wake the system more often. A cli
 neither, so the same server fires the same timers later. In one run, the server's 100 µs sleep averaged 1.1 ms under
 mihomo as the client and 2.3 ms under Concord. For the QUIC cases, the server with a fine clock described further down
 decides. Before reading a Windows gap on mieru as the core's own cost, rerun with an idle-priority busy loop pinned to
-CPU 0. In our runs that cut Concord's deficit on mieru and the QUIC cases from about 50% to 5-20%. What remained still
+CPU 0. That cut Concord's deficit on mieru and the QUIC cases from about 50% to 5-20%. What remained still
 showed up in the server's per-chunk sleep and pacer queue, not in the core:
 
 ```bat
@@ -533,8 +532,8 @@ has no context switch counts on Windows, so the pass with `--keep-awake` was che
 not for the batching the Linux loops can cause.
 
 A background process does what the loop does, to whichever arm it lands on: in windows where one used 0.2 to 1 vCPU,
-every role's CPU per GB fell to between a third and a half. The VM therefore has Defender's real-time protection,
-Windows Update, search indexing and telemetry switched off. In one pass before that 10 of 12 pairs missed the 1% rate
+every role's CPU per GB fell to between a third and a half. Switch off Defender's real-time protection, Windows
+Update, search indexing and telemetry in a VM that measures. In one pass before that 10 of 12 pairs missed the 1% rate
 match; in one after it 5 of 6 matched.
 
 Measure `tuic`, `hysteria2` and `hysteria2-brutal` against a server with a fine clock. The Go runtime reads time on
@@ -574,8 +573,8 @@ Its results do not compare with ones taken against a stock server, which holds b
 Connection-rate cases exhaust the VM's ephemeral ports on Windows defaults: 16 384 dynamic ports from 49152, TIME_WAIT
 held 120 s, and no loopback reuse such as Linux's `tcp_tw_reuse=2` (the Linux VM has 28 232 ports, 32768-60999, and a
 fixed 60 s TIME_WAIT). A tcp-crr window opens about 3 300 connections, and the core's own leg to the server can leave a
-TIME_WAIT for each, so later cells in a round failed with `early eof` whichever core ran there. The Windows VM's
-dynamic TCP range is therefore 41100-65534:
+TIME_WAIT for each, so later cells in a round failed with `early eof` whichever core ran there. Widen the
+dynamic TCP range to 41100-65534:
 
 ```bat
 netsh int ipv4 set dynamicport tcp start=41100 num=24435
@@ -585,8 +584,8 @@ It starts above the harness's server ports, which begin at 21000 + 10 × (pid mo
 (`tools/bench/src/runner.rs`), so they fall in 21000-40990 plus the case count and must stay outside the dynamic
 range. The setting persists across reboots; `start=49152 num=16384` restores the default.
 
-The Windows VM runs with PMU virtualization on. Absolute numbers taken with it off are not comparable with these. CPU
-sampling still fails there (`PROFILE` kernel sessions return 0x32), so there are no CPU profiles from this VM.
+Absolute numbers taken with the VM's PMU virtualization on and off do not compare; those here were taken with it on. CPU
+sampling fails there all the same (`PROFILE` kernel sessions return 0x32), so there are no CPU profiles from the VM.
 `xperf -pmcsources` lists only the timer, and a process's cycle count stays at 2.9 to 3.4 billion per CPU second
 whether a window is cheap or dear, so cycles per byte there is CPU time in another unit, not a second measurement.
 

@@ -48,21 +48,18 @@ drops `/EHsc`.
 
 Size every run to the change; none of the steps below runs the full gate.
 
-- While editing and for each review round, run `cargo fmt --check`, then `cargo check` and clippy with `-p` for the
-  crates you changed; never `--workspace`. Write no new test and run none, except one or two related ones
-  (`cargo test -p <crate>` with `--test <file>` or a test name) where reading the code cannot settle a question. Make
-  an existing test that the change stops from compiling compile again in the same round.
+- While editing, run `cargo fmt --check`, then `cargo check` and clippy with `-p` for the crates you changed; never
+  `--workspace`. Run one or two related tests (`cargo test -p <crate>` with `--test <file>` or a test name) where
+  reading the code cannot settle a question.
 - A migration, or any other change that rewrites data a user already has, is tested as it is written.
-- Write the tests once the review has accepted the change, on the change's own base; do not sync with the target branch
-  for it. Landing merges once and compiles, and reruns tests only in the crates where the merge conflicted. So run, once,
-  on the final commit, `cargo fmt --check`, then clippy and `cargo test` with `-p` for every changed crate, every crate
-  that depends on one, and `xtask`, whose source checks hold every change. Add each `cargo xtask` check the change
-  touches: `schema --check` for config or the API, `check-layers` and `cargo deny check` for a `Cargo.toml`. This run
-  also takes `cargo xtask check-commits <base>..HEAD` and `cargo xtask check-comments <base>...HEAD`; the latter diffs
-  `dev...HEAD` when given no range (`rules.md`, Comments And Docs).
-  A changed crate with default features also runs both with `--no-default-features`: the workspace build turns
-  those features on, so only a crate built alone shows what they gate. xtask's `default_features` test holds this
-  loop to the members that have them:
+- When the change is finished, write its tests and run, once, on the final commit, `cargo fmt --check`, then clippy and
+  `cargo test` with `-p` for every changed crate, every crate that depends on one, and `xtask`, whose source checks hold
+  every change. Add each `cargo xtask` check the change touches: `schema --check` for config or the API, `check-layers`
+  and `cargo deny check` for a `Cargo.toml`. This run also takes `cargo xtask check-commits <base>..HEAD` and `cargo
+  xtask check-comments <base>...HEAD`; the latter diffs `dev...HEAD` when given no range (`rules.md`, Comments And
+  Docs). A changed crate with default features also runs both with `--no-default-features`: the workspace build turns
+  those features on, so only a crate built alone shows what they gate. xtask's `default_features` test holds this loop
+  to the members that have them:
 
   ```sh
   for crate in concord-common concord-engine concord-mitm; do
@@ -73,8 +70,7 @@ Size every run to the change; none of the steps below runs the full gate.
 
   `concord-proxy` has no default features, but the workspace build turns its `server` on too, so CI also runs
   `cargo clippy -p concord-proxy --all-targets -- -D warnings`.
-- When that run fails, a repair that touches only tests reruns those tests. One that touches product code goes back to
-  review, and once accepted reruns only the tests it affects.
+- After a repair, rerun only the tests it affects.
 - A test holds behaviour a user would notice, or a severe outcome: traffic that bypasses the proxy or takes the wrong
   node, lost or damaged data, a leak, a crash or a hang. One behaviour gets one test, not one for each input, and no
   test holds an internal detail.
@@ -90,7 +86,7 @@ Size every run to the change; none of the steps below runs the full gate.
   Use every affected platform only where a fault is hard for a user to undo: lost data, traffic that bypasses the proxy
   or takes the wrong node, a network left broken after exit, or an install that does not start. That is also when a
   test that only runs on another platform (a `cfg(target_os = ...)` test, the Windows tests) is run on a machine of
-  that platform before a merge.
+  that platform.
 - When a Linux container or VM gets the tree as an archive made on macOS, create it with `COPYFILE_DISABLE=1 tar` and
   extract with `tar -xm`. Otherwise the AppleDouble `._*` files break the golden tests and old mtimes make cargo reuse
   stale artifacts.
@@ -194,7 +190,7 @@ failure means bump `rust-toolchain.toml`, and `bench-smoke.yaml`'s numbers are n
 
 ```sh
 cargo xtask bench --quick --base <ref before the change> --mihomo <mihomo> --sing-box <sing-box>   # while changing code
-cargo xtask bench --full  --base <ref before the change> --mihomo <mihomo> --sing-box <sing-box>   # only when the user asks
+cargo xtask bench --full  --base <ref before the change> --mihomo <mihomo> --sing-box <sing-box>   # every tiered case
 ```
 
 The quick tier is the SOCKS part of the representative set (`direct`, `ss-aes128`, `trojan-tls`, `vmess-grpc-tls`,
@@ -220,7 +216,7 @@ Run nothing else on the machine while a bench measures, and a full run only on a
   worktree builds. Before a gate, also touch `xtask/**/*.rs`, and confirm by name that the new tests ran.
 - A comparison whose arms must not share artifacts builds each arm under a cfg no other build uses; `xtask bench
   --base` builds the base into `target/bench/rev-target`.
-- Do not give a worktree, a crate or an agent a target of its own: every dependency compiles again, in a tree that
+- Do not give a worktree or a crate a target of its own: every dependency compiles again, in a tree that
   already passes 10 GB.
 - Build only what the step needs: `-p` the packages it uses, and for a release measurement `-p concord-desktop` or the
   binary measured. Clippy for another platform (the Android ABIs, Windows) covers the crates the change touches and
@@ -231,8 +227,8 @@ Run nothing else on the machine while a bench measures, and a full run only on a
   two most recent per package and delete the rest, and clear `target/debug/incremental`. Find a binary through
   cargo's JSON messages or the copy cargo places in `target/debug/`, not by its path under `build/`.
   First check that no one else is building in this checkout (`pgrep -f "cargo (test|build|clippy|check)"`).
-- Keep that target warm between builds, also on a measurement VM: prune hashes no recent build used rather than
-  deleting the tree. Delete the whole target when the toolchain changes or the disk is short.
+- Keep that target warm between builds: prune hashes no recent build used rather than deleting the tree. Delete the
+  whole target when the toolchain changes or the disk is short.
 - Delete scratch worktrees, extracted trees and probe binaries when they are no longer needed, and stop any process you
   started by its pid.
 - Errors that name a symbol the source plainly has (stale metadata after parallel edits in one target): confirm the
@@ -241,12 +237,10 @@ Run nothing else on the machine while a bench measures, and a full run only on a
 
 ### Preparing A Release
 
-Use Python 3.11 or newer and a clean checkout of the public `main` branch. Rehearse in a separate clone
-with its own tags and the candidate checked out as `main`. Keep development history on `dev` separate.
-Review the handwritten `## Unreleased` section, then run `tool/release.sh 0.1.2` with the next version.
-It archives those notes in CHANGELOG.md, commits that file and creates an annotated local tag. Inspect
-the commit and tag before using the printed atomic push command. If a Git operation fails, inspect the
-worktree and refs before retrying. The script never resets changes. Carry the changelog back to dev.
+Use Python 3.11 or newer and a clean checkout of `main`. Review the handwritten `## Unreleased` section, then run
+`tool/release.sh 0.1.2` with the next version. It archives those notes in CHANGELOG.md, commits that file and creates an
+annotated local tag. Inspect the commit and tag before using the printed atomic push command. If a Git operation fails,
+inspect the worktree and refs before retrying. The script never resets changes.
 
 A push of `vX.Y.Z` publishes after all builds and checksums pass. Each version needs its own nonempty
 changelog section. For a rebuild, create an annotated tag such as `v0.1.1+2` on a commit with the

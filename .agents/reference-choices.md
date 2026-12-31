@@ -142,8 +142,8 @@ Tokio and crypto versions differ, so this compares whole implementations rather 
 
 ## Deviations To Resolve
 
-Each is a value, write pattern or structure Concord reasoned out where the references settled it differently.
-Resolve by adopting the reference, or by arguing in the review entry why Concord's model changes the trade-off and
+Each is a value, write pattern or structure Concord reasoned out where the references settled it differently. Resolve by
+adopting the reference, or by arguing in the change's description why Concord's model changes the trade-off and
 confirming it with a run.
 
 | Area | Kind | Concord | References | Owner |

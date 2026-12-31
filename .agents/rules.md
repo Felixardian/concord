@@ -55,7 +55,7 @@
   isolate.
 - Secondary metrics count. A fix that wins its headline but costs server CPU, fairness, RR p99 or memory against
   `main` is not done; fix the side effect or show why it is not Concord's. Diagnostics such as context switches and
-  p999 are reported and explained in the review entry, not a veto on their own (`performance.md`).
+  p999 are reported and explained with the change, not a veto on their own (`performance.md`).
 - A change that makes the implementation more idiomatic (fewer copies, faithful trait forwarding, plain tokio) is worth
   landing for a small gain, as long as it meets the landing gate in `performance.md`.
 
@@ -87,11 +87,11 @@ A key added to the parser, or a default that changes, goes into `docs/config.yam
   and flush points, thresholds, buffers, queue depths) follow sing-box, with sing and the libraries it pins. Where it
   has no counterpart they follow mihomo. Where the two differ, sing-box's choice is the one adopted, and the entry in
   `reference-choices.md` records how mihomo does it; mihomo's mechanism may stay only as a fallback.
-- Read the choice and its reason in their code, record it in the review entry, and adopt it. Where neither has a
-  counterpart, start from the kernel, the RFC or the defaults of rustls, quinn or tokio. Deviate only where Concord's
-  model changes the trade-off (async tasks instead of goroutines, a different ownership split), argued from the code and
-  confirmed by a run. Reasoning out a new value or sweeping measurements does not replace reading them.
-  `reference-choices.md` keeps what has been read; extend it rather than searching again.
+- Read the choice and its reason in their code and adopt it. Where neither has a counterpart, start from the kernel, the
+  RFC or the defaults of rustls, quinn or tokio. Deviate only where Concord's model changes the trade-off (async tasks
+  instead of goroutines, a different ownership split), argued from the code and confirmed by a run. Reasoning out a new
+  value or sweeping measurements does not replace reading them. `reference-choices.md` keeps what has been read; extend
+  it rather than searching again.
 - A choice is runtime-bound when the reference made it for a reason specific to Go's runtime (cheap goroutines, the
   garbage collector, the netpoller, IOCP completion I/O), and language-neutral otherwise. Language-neutral choices
   (whether state is cached or queried on every use, whether a monitor or a timer invalidates it, which layer owns it and
@@ -109,11 +109,11 @@ A key added to the parser, or a default that changes, goes into `docs/config.yam
 ## Citing A Reference
 
 - Entries in `reference-choices.md` and the files it links follow its Entry Shape, which xtask's `reference_choices`
-  test holds. It checks form, not the design; the reviewer still opens a citation.
-- A plan or review entry that says what a reference does cites `file:line` in the version `reference-choices.md`
-  pins, from the reference that table names for the area, and says whether that path is the one the reference takes
-  by default. A claim without a citation, or about a fallback or optional variant, does not justify a change; the
-  reviewer opens at least one citation before accepting.
+  test holds. It checks form, not the design, so open the citation too.
+- A plan or a change's description that says what a reference does cites `file:line` in the version
+  `reference-choices.md` pins, from the reference that table names for the area, and says whether that path is the one
+  the reference takes by default. A claim without a citation, or about a fallback or optional variant, does not justify
+  a change.
 
 ## Tunables
 
@@ -139,7 +139,7 @@ A key added to the parser, or a default that changes, goes into `docs/config.yam
 - When no requirement and no analogue fixes a value of Concord's own, the simple choice is to remove the knob: no
   cap, no timer, or a depth of one with backpressure. A row for what remains says "no requirement: knob removed".
   Picking an integer is not a basis; such an item stays in the ratchet.
-- A number chosen because a screen or a benchmark on our machines liked it is not a basis, and neither is "Concord's
+- A number chosen because a screen or a benchmark liked it is not a basis, and neither is "Concord's
   own" or a comment that names only a direction. A measurement tests a prediction written before the run; it does
   not pick a constant.
 - A value that differs by platform or shape follows from a condition derived from the mechanism and written where
@@ -150,7 +150,7 @@ A key added to the parser, or a default that changes, goes into `docs/config.yam
   value updates its row and basis in the same commit. `xtask/tunables.txt` lists the tunables still without a basis;
   it only shrinks, except when retracting an unsupported basis (values unchanged, naming the retracted items in the
   same change), and a new tunable without a basis fails at once. A literal inside an expression is not gated; the
-  rule covers it and review enforces it.
+  rule covers it all the same.
 
 ## Vendored Crates
 
@@ -168,12 +168,13 @@ replays the list on the new release.
 - Keep standalone comment lines, doc comments included, well under 5% of the lines a change adds:
   `cargo xtask check-comments <range>` fails a Rust file past 5% once it adds 20 lines. Delete commented-out code and
   stale notes in files you touch. Lint directives, license headers and vendored upstream comments are exempt.
-- Docs in this repository hold rules and facts, not narratives: no session history, conversation dates or agent names.
+- Docs in this repository hold rules and facts, not narratives: no dates and no account of how the work went.
   A measured number carries its platform, case and the commit or run it came from.
-- Nothing tracked and no commit message names the project's own coordination (working directories and notes, run or
-  branch names, work-line codes); a test vector says which upstream, version and call produced it. No tracked file
-  carries a published third-party module or names its author or channel, and MITM samples are written for the test on
-  reserved hosts. The `public_tree` and `mitm_fixtures` tests and `check-commits` hold these and name the allowlists.
+- Nothing tracked and no commit message names a private note, working directory, run or branch; a test vector says which
+  upstream, version and call produced it. No tracked file carries a published third-party module or names its author or
+  channel, and MITM samples are written for the test on reserved hosts. The `public_tree` and `mitm_fixtures` tests and
+  `check-commits` hold these and name the allowlists; private names they know only in a checkout that has the
+  git-ignored list of them.
 
 ## Commits
 
@@ -181,4 +182,3 @@ replays the list on the new release.
   (`docs(agents): …`) and no trailer that credits or links a coding agent. One concern per commit.
 - No machine-local identifiers in anything committed: home directories, user names, absolute checkout paths, host
   names, personal emails. Use a path relative to the repository, `$HOME` or a placeholder.
-- Never push. Pushing Concord, and FlClash's pointer to it, is the user's step.
