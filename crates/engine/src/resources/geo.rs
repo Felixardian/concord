@@ -2,7 +2,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
 
 use arc_swap::ArcSwap;
-use concord_common::backoff::{Attempt, GEO_RETRY_CAP, retry_until_loaded};
+use concord_common::backoff::{GEO_RETRY_CAP, retry_until_loaded};
 use concord_common::budget::DEFAULT_GEO_LIMIT;
 use concord_common::resets::Resets;
 use concord_common::sync::lock;
@@ -356,16 +356,16 @@ impl GeoUpdater {
                 let urls = self.urls.load_full();
                 if let Err(err) = self.fetch_missing(file, &urls, fetcher).await {
                     tracing::warn!("[GEO] {err}");
-                    return Attempt::Retry;
+                    return false;
                 }
             }
-            Attempt::Loaded
+            true
         };
         let moved = || {
             let ticket = self.network.ticket();
             async move { ticket.reset().await }
         };
-        if matches!(load().await, Attempt::Retry) {
+        if !load().await {
             retry_until_loaded(GEO_RETRY_CAP, stop, moved, load).await;
         }
     }

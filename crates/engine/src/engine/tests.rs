@@ -2994,7 +2994,7 @@ proxy-groups: [{name: g, type: select, use: [p]}]
     engine.host_setup(setup_request()).await.unwrap();
     let out = engine.outbounds().unwrap();
     let provider = out.provider("p").unwrap();
-    provider.initial().await.unwrap();
+    concord_group::Contents::initial(&*provider).await.unwrap();
     let winner = out.node("same").unwrap();
     assert_eq!(winner.provider().map(AsRef::as_ref), Some("p"));
     assert_eq!(winner.type_name(), "ZeroTier");

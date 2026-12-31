@@ -3,6 +3,8 @@ use std::io;
 use concord_common::budget::BudgetExceeded;
 use concord_download::FetchError;
 
+use crate::resource::Fault;
+
 #[derive(Debug, thiserror::Error)]
 pub enum GroupError {
     #[error("{0}")]
@@ -62,5 +64,15 @@ impl ProviderError {
             .and_then(|status| status.canonical_reason())
             .unwrap_or("");
         ProviderError::Status(format!("{code} {reason}").trim_end().to_string())
+    }
+}
+
+impl From<Fault> for ProviderError {
+    fn from(fault: Fault) -> Self {
+        match fault {
+            Fault::Io(err) => ProviderError::from_io(err),
+            Fault::Fetch(err) => ProviderError::Fetch(err),
+            Fault::Status(code) => ProviderError::status(code),
+        }
     }
 }

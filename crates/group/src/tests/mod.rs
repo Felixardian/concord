@@ -66,6 +66,22 @@ impl ProxyProvider {
         };
         self.definition_at(snapshot, index).await.map(Some)
     }
+
+    pub async fn initial(&self) -> Result<bool, ProviderError> {
+        crate::Contents::initial(self).await
+    }
+
+    pub async fn scheduled_pull(&self) -> bool {
+        self.resource.scheduled_pull(self).await
+    }
+
+    pub async fn update_with_log(&self) -> bool {
+        self.resource.update_with_log(self).await
+    }
+
+    pub fn failure_count(&self) -> u32 {
+        self.resource.failures.load(Ordering::Relaxed)
+    }
 }
 
 pub struct Behavior {

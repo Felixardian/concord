@@ -64,7 +64,7 @@ impl FetchFailure {
                 },
                 None,
             ),
-            ResourceError::Load(_) | ResourceError::Other(_) => (FailureReason::Other, None),
+            ResourceError::Load(_) => (FailureReason::Other, None),
         };
         let detail = err.to_string();
         FetchFailure {

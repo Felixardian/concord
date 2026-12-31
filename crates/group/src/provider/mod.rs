@@ -1,38 +1,30 @@
 mod nodes;
-mod schedule;
 
-use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, Weak};
-use std::time::{Duration, SystemTime};
+use std::time::SystemTime;
 
 use arc_swap::ArcSwap;
-use concord_common::budget::ByteBudget;
+use concord_common::ResourceKind;
 use concord_common::sync::lock;
-use concord_common::{CoreEvent, Fetch, Refresh, ResourceKind, ResourcePhase, ResourceUpdate};
 use concord_config::LoadReport;
-use concord_config::provider::{
-    HttpSource, ProxyProviderDef, ProxySource, parse_provider_content_bounded,
-};
+use concord_config::provider::{ProxyProviderDef, ProxySource, parse_provider_content_bounded};
 pub use concord_config::subscription::SubscriptionInfo;
 use concord_config::subscription::{INFO_LIMIT, info_file};
+use concord_download::FetchHead;
 use md5::{Digest, Md5};
 use serde_json::{Map, Value};
 
 use nodes::Content;
 pub use nodes::ProviderNodes;
-pub(crate) use schedule::run;
 
-use crate::cache::{
-    CacheGate, CacheGuard, Payload, Response, Revalidation, commit_cache, confine_source, is_stale,
-    warn_unusable_cache, with_cache_gate,
-};
+use crate::cache::{Payload, confine_source};
 use crate::check::{Check, CheckParams, Source};
 use crate::deps::NodeFactory;
 use crate::error::{GroupError, ProviderError};
 use crate::health::StatusRanges;
 use crate::node::{Leaf, Node};
 use crate::outbounds::Outbounds;
+use crate::resource::{Claim, Contents, Context, Resource};
 use crate::shared::Shared;
 use concord_platform::HomeDir;
 
@@ -57,27 +49,11 @@ impl VehicleType {
     }
 }
 
-enum Vehicle {
-    File { path: PathBuf },
-    Http { source: HttpSource, path: PathBuf },
-    Inline,
-}
-
-#[derive(Default)]
-struct State {
-    updated_at: Option<SystemTime>,
-    info: Option<SubscriptionInfo>,
-    failures: u32,
-}
-
 pub struct ProxyProvider {
-    name: Arc<str>,
+    pub(crate) resource: Resource,
     def: Arc<ProxyProviderDef>,
-    vehicle: Vehicle,
     nodes: ArcSwap<ProviderNodes>,
-    state: Mutex<State>,
-    gate: Arc<CacheGate>,
-    updating: Arc<AtomicBool>,
+    info: Mutex<Option<SubscriptionInfo>>,
     check: Arc<Check>,
     shared: Arc<Shared>,
 }
@@ -157,7 +133,6 @@ impl ProxyProvider {
         def: &ProxyProviderDef,
         shared: Arc<Shared>,
     ) -> Result<Arc<ProxyProvider>, GroupError> {
-        let name: Arc<str> = Arc::from(def.name.as_str());
         let fail = |message: String| GroupError::Provider {
             provider: def.name.clone(),
             message,
@@ -165,26 +140,20 @@ impl ProxyProvider {
         let confine = |path: &str| {
             confine_source(&shared.home, path).map_err(|err| fail(format!("{err}: {path}")))
         };
-        let vehicle = match &def.source {
-            ProxySource::File { path } => Vehicle::File {
-                path: confine(path)?,
-            },
-            ProxySource::Http(http) => {
-                let path = if http.path.is_empty() {
-                    confine(&format!(
-                        "proxies/{}",
-                        hex::encode(md5(http.url.as_bytes()))
-                    ))?
-                } else {
-                    confine(&http.path)?
-                };
-                Vehicle::Http {
-                    source: http.clone(),
-                    path,
-                }
-            }
-            ProxySource::Inline { .. } => Vehicle::Inline,
+        let path = match &def.source {
+            ProxySource::File { path } => Some(confine(path)?),
+            ProxySource::Http(http) if http.path.is_empty() => Some(confine(&format!(
+                "proxies/{}",
+                hex::encode(md5(http.url.as_bytes()))
+            ))?),
+            ProxySource::Http(http) => Some(confine(&http.path)?),
+            ProxySource::Inline { .. } => None,
         };
+        let kind = ResourceKind::ProxyProvider;
+        let resource = Resource::new(kind, &def.name, path, def.interval, def.limit());
+        if resource.path.is_none() {
+            resource.set_updated_at(SystemTime::now());
+        }
         let payload = def.initial_payload();
         let initial = if payload.is_empty() {
             Content::default()
@@ -193,7 +162,7 @@ impl ProxyProvider {
                 def,
                 shared.factory.as_ref(),
                 &shared.home,
-                &name,
+                &resource.name,
                 payload.to_vec(),
             )
             .map_err(fail)?
@@ -208,17 +177,10 @@ impl ProxyProvider {
         };
         Ok(Arc::new_cyclic(|weak: &Weak<ProxyProvider>| {
             ProxyProvider {
-                name,
+                resource,
                 def: Arc::new(def.clone()),
-                vehicle,
                 nodes: ArcSwap::from_pointee(ProviderNodes::new(0, initial)),
-                state: Mutex::new(State {
-                    updated_at: matches!(def.source, ProxySource::Inline { .. })
-                        .then(SystemTime::now),
-                    ..State::default()
-                }),
-                gate: Arc::default(),
-                updating: Arc::default(),
+                info: Mutex::default(),
                 check: Check::new(params, Source::provider(weak.clone())),
                 shared,
             }
@@ -226,14 +188,14 @@ impl ProxyProvider {
     }
 
     pub fn name(&self) -> &Arc<str> {
-        &self.name
+        &self.resource.name
     }
 
     pub fn vehicle_type(&self) -> VehicleType {
-        match self.vehicle {
-            Vehicle::File { .. } => VehicleType::File,
-            Vehicle::Http { .. } => VehicleType::Http,
-            Vehicle::Inline => VehicleType::Inline,
+        match self.def.source {
+            ProxySource::File { .. } => VehicleType::File,
+            ProxySource::Http(_) => VehicleType::Http,
+            ProxySource::Inline { .. } => VehicleType::Inline,
         }
     }
 
@@ -275,53 +237,37 @@ impl ProxyProvider {
     }
 
     pub fn path(&self) -> String {
-        match &self.vehicle {
-            Vehicle::File { path } | Vehicle::Http { path, .. } => {
-                path.to_string_lossy().into_owned()
-            }
-            Vehicle::Inline => String::new(),
-        }
+        self.resource.path_text()
     }
 
     pub fn updated_at(&self) -> Option<SystemTime> {
-        self.state().updated_at
+        self.resource.updated_at()
     }
 
     pub fn subscription_info(&self) -> Option<SubscriptionInfo> {
-        self.state().info
-    }
-
-    fn state(&self) -> std::sync::MutexGuard<'_, State> {
-        lock(&self.state)
-    }
-
-    fn file_path(&self) -> Option<&PathBuf> {
-        match &self.vehicle {
-            Vehicle::File { path } | Vehicle::Http { path, .. } => Some(path),
-            Vehicle::Inline => None,
-        }
+        *lock(&self.info)
     }
 
     fn save_info(&self, userinfo: &str) {
         let Some(info) = SubscriptionInfo::read(userinfo.as_bytes()) else {
             tracing::warn!(
                 "[Provider] {} ignore a subscription-userinfo of {} bytes",
-                self.name,
+                self.name(),
                 userinfo.len()
             );
             return;
         };
-        self.state().info = Some(info);
-        if let Some(path) = self.file_path() {
+        *lock(&self.info) = Some(info);
+        if let Some(path) = &self.resource.path {
             let kept = (self.shared.home).write_atomic(info_file(path), userinfo.as_bytes());
             if let Err(err) = kept {
-                tracing::debug!("[Provider] {} keep subscription info: {err}", self.name);
+                tracing::debug!("[Provider] {} keep subscription info: {err}", self.name());
             }
         }
     }
 
     fn restore_info(&self) {
-        let Some(path) = self.file_path() else {
+        let Some(path) = &self.resource.path else {
             return;
         };
         let bytes = match (self.shared.home).read_bounded(info_file(path), INFO_LIMIT) {
@@ -330,221 +276,23 @@ impl ProxyProvider {
             Err(err) => {
                 tracing::warn!(
                     "[Provider] {} ignore unreadable subscription info: {err}",
-                    self.name
+                    self.name()
                 );
                 return;
             }
         };
-        let mut state = self.state();
-        state.info = state.info.or_else(|| SubscriptionInfo::read(&bytes));
-    }
-
-    async fn parse_source(&self, source: Arc<Payload>) -> Result<Content, ProviderError> {
-        let (def, factory, home, name, limit) = (
-            self.def.clone(),
-            self.shared.factory.clone(),
-            self.shared.home.clone(),
-            self.name.clone(),
-            self.def.limit(),
-        );
-        blocking(move || {
-            parse_provider_source(&source, &def, factory.as_ref(), &home, &name, limit)
-        })
-        .await?
-    }
-
-    fn apply(&self, content: Content) {
-        let version = self.nodes.load().version().wrapping_add(1);
-        self.nodes
-            .store(Arc::new(ProviderNodes::new(version, content)));
-        if let Some(owner) = self.shared.outbounds() {
-            for group in owner.groups() {
-                group.refresh_provider(self);
-            }
-        }
-        self.check.nodes_loaded();
-        self.shared.route.moved();
-        self.shared.request_refresh();
-    }
-
-    async fn load_source(&self, source: Payload) -> Result<Refresh, ProviderError> {
-        let gate = self.gate.clone().lock_owned().await;
-        self.load_source_locked(gate, source, None).await
-    }
-
-    async fn load_source_locked(
-        &self,
-        gate: CacheGuard,
-        source: Payload,
-        updated_at: Option<SystemTime>,
-    ) -> Result<Refresh, ProviderError> {
-        let source = Arc::new(source);
-        let digest = source.sha256();
-        let content = if *gate == Some(digest) {
-            None
-        } else {
-            Some(self.parse_source(source.clone()).await?)
-        };
-        let mut gate = commit_cache(&self.name, gate, &self.shared.home, source)
-            .await
-            .map_err(ProviderError::from_io)?;
-        let refresh = match content {
-            None => {
-                self.state().updated_at = Some(SystemTime::now());
-                Refresh::Unchanged
-            }
-            Some(content) => {
-                self.apply(content);
-                self.state().updated_at = Some(updated_at.unwrap_or_else(SystemTime::now));
-                Refresh::Updated
-            }
-        };
-        *gate = Some(digest);
-        Ok(refresh)
-    }
-
-    async fn pull(&self) -> Result<Refresh, ProviderError> {
-        let Vehicle::File { path } = &self.vehicle else {
-            return self.revalidate().await;
-        };
-        let gate = self.gate.clone().lock_owned().await;
-        let (home, path, limit) = (self.shared.home.clone(), path.clone(), self.def.limit());
-        let (gate, res) = with_cache_gate(gate, move || home.read_bounded(&path, limit))
-            .await
-            .map_err(|err| ProviderError::Io(err.to_string()))?;
-        let bytes = res.map_err(ProviderError::from_io)?;
-        self.load_source_locked(gate, Payload::Read(bytes), None)
-            .await
-    }
-
-    async fn revalidate(&self) -> Result<Refresh, ProviderError> {
-        let Vehicle::Http { source, path } = &self.vehicle else {
-            return Err(ProviderError::Io(
-                "only a remote provider is fetched".into(),
-            ));
-        };
-        let home = &self.shared.home;
-        Revalidation::read(
-            home,
-            path,
-            &source.url,
-            self.def.limit(),
-            self.shared.etag_support,
-        )
-        .await
-        .run(
-            &self.gate,
-            home,
-            |condition| async move { self.download(source, &condition).await },
-            |gate, payload| self.load_source_locked(gate, payload, None),
-            || self.state().updated_at = Some(SystemTime::now()),
-            ProviderError::from_io,
-        )
-        .await
-    }
-
-    async fn download(
-        &self,
-        source: &HttpSource,
-        condition: &Revalidation,
-    ) -> Result<Response, ProviderError> {
-        let (head, response) = condition
-            .download(&*self.shared.fetcher, source, &self.shared.home)
-            .await
-            .map_err(ProviderError::Fetch)?;
-        if let Some(userinfo) = head
-            .header("subscription-userinfo")
-            .filter(|text| !text.is_empty())
-        {
-            self.save_info(userinfo);
-        }
-        response.map_err(ProviderError::status)
-    }
-
-    /// Reads and publishes the local cache under `gate`. True means it is due for an update.
-    async fn load_local_initial(
-        &self,
-        gate: CacheGuard,
-        path: PathBuf,
-    ) -> Result<bool, ProviderError> {
-        let (home, limit) = (self.shared.home.clone(), self.def.limit());
-        let (gate, local) =
-            with_cache_gate(gate, move || home.read_bounded_with_mtime(&path, limit))
-                .await
-                .map_err(|err| ProviderError::Io(err.to_string()))?;
-        let (bytes, modified) = local.map_err(ProviderError::from_io)?;
-        let refresh = self
-            .load_source_locked(gate, Payload::Read(bytes), modified)
-            .await?;
-        Ok(matches!(refresh, Refresh::Updated) && is_stale(modified, self.interval()))
-    }
-
-    async fn initial_once(&self) -> Result<bool, ProviderError> {
-        if let Some(path) = self.file_path().cloned() {
-            let gate = self.gate.clone().lock_owned().await;
-            if self.updated_at().is_some() {
-                return Ok(false);
-            }
-            self.restore_info();
-            match self.load_local_initial(gate, path.clone()).await {
-                Ok(stale) => return Ok(stale),
-                Err(err) => {
-                    warn_unusable_cache(&self.name, &path, &err);
-                    if matches!(self.vehicle, Vehicle::File { .. }) {
-                        return Err(err);
-                    }
-                }
-            }
-        }
-        let Vehicle::Http { source, path } = &self.vehicle else {
-            return Err(ProviderError::Io("no remote to load from".into()));
-        };
-        let condition = Revalidation::new(
-            path,
-            &source.url,
-            self.def.limit(),
-            self.shared.etag_support,
-        );
-        let Response::Body { body, etag } = self.download(source, &condition).await? else {
-            return Err(ProviderError::status(304));
-        };
-        let digest = body.sha256();
-        let payload = Payload::Downloaded(body, path.clone(), None);
-        let gate = self.gate.clone().lock_owned().await;
-        if self.updated_at().is_none() {
-            self.load_source_locked(gate, payload, None).await?;
-            condition.remember(&self.shared.home, digest, etag).await;
-        }
-        Ok(false)
-    }
-
-    /// Loads what is on disk, then the network if there is nothing usable.
-    /// True means the file is older than the update interval.
-    pub async fn initial(&self) -> Result<bool, ProviderError> {
-        if matches!(self.vehicle, Vehicle::Inline) {
-            return Ok(false);
-        }
-        let outcome = self.initial_once().await;
-        self.record_outcome(&outcome);
-        outcome
-    }
-
-    pub fn interval(&self) -> Duration {
-        Duration::from_secs(u64::from(self.def.interval))
+        let mut info = lock(&self.info);
+        *info = info.or_else(|| SubscriptionInfo::read(&bytes));
     }
 
     /// The manual update the host asks for. Two at once are refused.
     pub async fn update(&self) -> Result<(), ProviderError> {
         let _claim = self.claim()?;
-        self.reported(async {
-            if let Vehicle::Inline = self.vehicle {
-                self.state().updated_at = Some(SystemTime::now());
-                return Ok(Refresh::Unchanged);
-            }
-            self.pull().await
-        })
-        .await
-        .map(|_| ())
+        let events = &*self.shared.events;
+        self.resource
+            .reported(events, self.resource.pull(self))
+            .await?;
+        Ok(())
     }
 
     pub async fn side_load(
@@ -552,51 +300,11 @@ impl ProxyProvider {
         data: impl AsRef<[u8]> + Into<Vec<u8>>,
     ) -> Result<(), ProviderError> {
         let _claim = self.claim()?;
-        let Some(dest) = self.file_path().cloned() else {
-            return Err(ProviderError::Io(
-                "an inline provider takes no side load".into(),
-            ));
-        };
-        let limit = self.def.limit();
-        self.reported(async {
-            ByteBudget::ensure_len(data.as_ref().len(), limit)?;
-            self.load_source(Payload::SideLoad(data.into(), dest)).await
-        })
-        .await
-        .map(|_| ())
-    }
-
-    fn report(&self, phase: ResourcePhase) {
-        self.shared.emit(|| {
-            CoreEvent::Resource(ResourceUpdate {
-                kind: ResourceKind::ProxyProvider,
-                name: self.name.clone(),
-                phase,
-            })
-        });
-    }
-
-    fn record_outcome<T>(&self, outcome: &Result<T, ProviderError>) {
-        let mut state = self.state();
-        match outcome {
-            Ok(_) => state.failures = 0,
-            Err(_) => state.failures = state.failures.saturating_add(1),
-        }
-    }
-
-    async fn reported(
-        &self,
-        work: impl Future<Output = Result<Refresh, ProviderError>>,
-    ) -> Result<Refresh, ProviderError> {
-        let fetch = Fetch::start(|phase| self.report(phase));
-        let outcome = work.await;
-        self.record_outcome(&outcome);
-        fetch.finish(ResourcePhase::of(&outcome));
-        outcome
+        self.resource.side_load(self, data).await
     }
 
     fn claim(&self) -> Result<Claim, ProviderError> {
-        Claim::take(&self.updating).ok_or(ProviderError::Updating)
+        self.resource.claim().ok_or(ProviderError::Updating)
     }
 
     pub(crate) async fn definition_at(
@@ -605,7 +313,7 @@ impl ProxyProvider {
         index: usize,
     ) -> Result<Map<String, Value>, ProviderError> {
         let digest = {
-            let gate = self.gate.lock().await;
+            let gate = self.resource.gate.lock().await;
             if !Arc::ptr_eq(&snapshot, &self.current_nodes()) {
                 return Err(ProviderError::Updating);
             }
@@ -616,7 +324,7 @@ impl ProxyProvider {
         let def = self.def.clone();
         let limit = self.def.limit();
         let home = self.shared.home.clone();
-        let path = self.file_path().cloned();
+        let path = self.resource.path.clone();
         blocking(move || {
             let maps = if let Some(digest) = digest {
                 let path = path.ok_or(ProviderError::NotFound)?;
@@ -644,50 +352,69 @@ impl ProxyProvider {
         })
         .await?
     }
+}
 
-    /// A pull on the schedule, left out while another update holds the claim.
-    pub(crate) async fn scheduled_pull(&self) -> bool {
-        let Ok(_claim) = self.claim() else {
-            return false;
-        };
-        self.update_with_log().await
-    }
+impl Contents for ProxyProvider {
+    type Parsed = Content;
+    type Error = ProviderError;
 
-    /// True when the content was loaded.
-    pub(crate) async fn update_with_log(&self) -> bool {
-        match self.reported(self.pull()).await {
-            Ok(Refresh::Unchanged) => {
-                tracing::debug!("[Provider] {}'s content doesn't change", self.name);
-                true
-            }
-            Ok(Refresh::Updated) => {
-                tracing::info!("[Provider] {}'s content update", self.name);
-                true
-            }
-            Err(err) => {
-                tracing::warn!("[Provider] {} pull error: {err}", self.name);
-                false
-            }
+    fn context(&self) -> Context<'_> {
+        Context {
+            events: &*self.shared.events,
+            home: &self.shared.home,
+            fetcher: &*self.shared.fetcher,
+            etag_support: self.shared.etag_support,
+            http: match &self.def.source {
+                ProxySource::Http(http) => Some(http),
+                _ => None,
+            },
         }
     }
 
-    /// How many updates in a row have failed.
-    pub(crate) fn failure_count(&self) -> u32 {
-        self.state().failures
+    fn network_left(&self) -> impl Future<Output = ()> + Send {
+        let network = &self.shared.network;
+        network.left(network.current())
     }
-}
 
-/// Holds a source's update flag, so that a second update is refused while this one runs.
-pub struct Claim(Arc<AtomicBool>);
-
-impl Claim {
-    pub fn take(updating: &Arc<AtomicBool>) -> Option<Self> {
-        (!updating.swap(true, Ordering::AcqRel)).then(|| Claim(updating.clone()))
+    async fn initial(&self) -> Result<bool, ProviderError> {
+        self.resource
+            .load_first(self, |_| self.restore_info())
+            .await
     }
-}
 
-impl Drop for Claim {
-    fn drop(&mut self) {
-        self.0.store(false, Ordering::Release);
+    fn responded(&self, head: &FetchHead) {
+        let userinfo = head.header("subscription-userinfo");
+        if let Some(userinfo) = userinfo.filter(|text| !text.is_empty()) {
+            self.save_info(userinfo);
+        }
+    }
+
+    async fn parse(&self, body: Arc<Payload>, _: [u8; 32]) -> Result<Content, ProviderError> {
+        let (def, factory, home, name, limit) = (
+            self.def.clone(),
+            self.shared.factory.clone(),
+            self.shared.home.clone(),
+            self.name().clone(),
+            self.def.limit(),
+        );
+        blocking(move || parse_provider_source(&body, &def, factory.as_ref(), &home, &name, limit))
+            .await?
+    }
+
+    fn publish(&self, _: [u8; 32], parsed: Option<Content>) {
+        let Some(content) = parsed else {
+            return;
+        };
+        let version = self.nodes.load().version().wrapping_add(1);
+        self.nodes
+            .store(Arc::new(ProviderNodes::new(version, content)));
+        if let Some(owner) = self.shared.outbounds() {
+            for group in owner.groups() {
+                group.refresh_provider(self);
+            }
+        }
+        self.check.nodes_loaded();
+        self.shared.route.moved();
+        self.shared.request_refresh();
     }
 }

@@ -28,7 +28,7 @@ use crate::error::{GroupError, ProviderError};
 use crate::first_write::FirstWrite;
 use crate::group::{Group, Touch};
 use crate::node::{Leaf, Node};
-use crate::provider::{self, ProviderNodes, ProxyProvider};
+use crate::provider::{ProviderNodes, ProxyProvider};
 use crate::shared::Shared;
 
 use self::references::Referenced;
@@ -512,7 +512,7 @@ impl Outbounds {
     }
 
     /// `answered` holds back the outcome of each provider's first load; see
-    /// `provider::run`.
+    /// `Resource::run`.
     pub fn start_background(
         self: &Arc<Self>,
         stop: CancellationToken,
@@ -553,11 +553,10 @@ impl Outbounds {
             }
         });
         for provider in &self.providers {
-            self.shared.tasks.spawn(provider::run(
-                Arc::downgrade(provider),
-                stop.child_token(),
-                answered.clone(),
-            ));
+            let (provider, stop, answered) = (provider.clone(), stop.clone(), answered.clone());
+            self.shared.tasks.spawn(async move {
+                provider.resource.run(&*provider, &answered, &stop).await;
+            });
         }
         for check in &self.checks {
             if let Some(period) = check.period() {

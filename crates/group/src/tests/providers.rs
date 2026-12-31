@@ -1,5 +1,6 @@
 use std::time::Duration;
 
+use concord_common::SUPERSEDED;
 use concord_common::sync::lock;
 use tokio_util::sync::CancellationToken;
 
@@ -303,10 +304,8 @@ proxy-groups:
     );
     assert_eq!(names(&rig, "g"), ["n1"]);
     let provider = rig.out.provider("p").unwrap();
-    assert!(matches!(
-        provider.side_load(b"proxies: []").await,
-        Err(ProviderError::Io(_))
-    ));
+    let refused = provider.side_load(b"proxies: []").await.unwrap_err();
+    assert_eq!(refused.to_string(), "an inline provider takes no side load");
     assert_eq!(provider.vehicle_type(), VehicleType::Inline);
 }
 
@@ -624,6 +623,35 @@ async fn a_provider_s_task_ends_when_the_engine_stops() {
     assert!(!tracker.is_empty());
     engine_stop.cancel();
     assert!(ended_within(&tracker, Duration::from_secs(1)).await);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_download_still_running_when_the_config_is_replaced_is_dropped() {
+    let (tasks, tracker, _engine_stop) = tracked();
+    let rig = Rig::tracked(HTTP_PROVIDER, tasks);
+    write_file(&rig, &list(&["n1"]));
+    let held = rig
+        .fetcher
+        .serve_held("http://sub.test/list", &list(&["n2"]));
+    let stop = CancellationToken::new();
+    rig.out.start_background(stop.clone(), answered());
+    held.entered.notified().await;
+    assert_eq!(phases(&rig).last(), Some(&ResourcePhase::Updating));
+
+    stop.cancel();
+    let ended = ended_within(&tracker, Duration::from_secs(1)).await;
+    held.release.notify_one();
+    assert!(ended, "the provider's task outlived its config");
+    assert_eq!(
+        phases(&rig).last(),
+        Some(&ResourcePhase::Failed(SUPERSEDED.to_string()))
+    );
+    let provider = rig.out.provider("p").unwrap();
+    assert_eq!(
+        std::fs::read_to_string(provider.path()).unwrap(),
+        list(&["n1"])
+    );
+    assert_eq!(names(&rig, "g"), ["n1"]);
 }
 
 #[tokio::test(start_paused = true)]

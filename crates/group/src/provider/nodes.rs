@@ -6,7 +6,7 @@ use concord_config::LoadReport;
 use crate::node::{Leaf, Node};
 
 #[derive(Default)]
-pub(crate) struct Content {
+pub struct Content {
     pub nodes: Vec<Node>,
     pub report: LoadReport,
 }
