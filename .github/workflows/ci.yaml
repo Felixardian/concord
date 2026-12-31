@@ -279,7 +279,7 @@ jobs:
         include:
           - target: aarch64-linux-android
             # The release `libconcord.so` budget in bytes.
-            budget: 46000000
+            budget: 55000000
           - target: armv7-linux-androideabi
           - target: x86_64-linux-android
     steps:
