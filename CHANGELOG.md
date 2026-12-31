@@ -24,6 +24,12 @@
   `external-controller`, `secret`, `external-controller-cors`, `external-ui` and `external-ui-name` were taken out of
   the saved copy before. They still have no effect in a host's profile, but a file that has them is saved with them, so
   take them out before the apply.
+- `mitm.query` filters by `hosts` and `text` only, and no longer counts by status, method, kind, app or second. Its
+  `statuses`, `methods`, `kinds`, `apps`, `rewritten`, `slowMs`, `from` and `to` filters, its `facets` and `rateFrom`,
+  and `facets`, `rate` and `median-duration` in its answer are gone. A request that still sends one is answered as if
+  it had not.
+- Connections no longer have `mitmRefused`. Read `decryption` instead, whose `outcome` is `failed` and whose `reason` is
+  `refused` in that case.
 - `ConcordIosOptions` no longer has `in_app`.
 - EasyTier is part of every build, which makes the core larger. The separate EasyTier library and
   `cargo xtask dist --easytier` are gone, and a library left beside the core is not read.
@@ -55,10 +61,11 @@
   rules, and is dialed at the address Tailscale answered. Such connections were refused before.
 - `external-controller: :9090`, with no address before the port, now listens on IPv6 as well as IPv4. Set a `secret` if
   other machines can reach the port.
-- XHTTP nodes and listeners with an unknown placement value are left out, with a warning that names the key. They loaded
-  before, and what the key places was missing from every request. Set `session-placement` and `seq-placement` to `path`,
-  `query`, `header` or `cookie`, `uplink-data-placement` to `body`, `auto`, `header` or `cookie`, and
-  `x-padding-placement` to `queryInHeader`, `header`, `cookie` or `query`, or remove the key to use its default.
+- An XHTTP node with an unknown placement value fails the profile, and a listener with one stays closed, with a
+  warning that names the key. They loaded before, and what the key places was missing from every request. Set
+  `session-placement` and `seq-placement` to `path`, `query`, `header` or `cookie`, `uplink-data-placement` to `body`,
+  `auto`, `header` or `cookie`, and `x-padding-placement` to `queryInHeader`, `header`, `cookie` or `query`, or remove
+  the key to use its default.
 - After a restart, a select group whose saved node Concord cannot run refuses connections until another node is picked.
   A standalone core sent them through another node before.
 - With no `exit-node` set under `mesh.tailscale`, the `GLOBAL` group that Concord adds no longer lists `TAILSCALE`,
@@ -71,6 +78,13 @@
   accepted and taken as `2`.
 - When the memory watchdog of `memory-limit` arms, two margins below the limit, only scripts stop. Body rewrites and
   captured bodies stopped there too, and now go on until it triggers.
+- A node that Concord cannot run, of a type it does not know, or written wrong in a way mihomo only meets when it
+  connects, now stays in its groups as unavailable. Everything sent through it fails with the reason. It was taken out
+  of its groups before, and traffic could go direct instead.
+- Node, listener and `tun` values that mihomo rejects while loading now fail the profile, such as a malformed
+  `fingerprint` on a Hysteria 2 node, a `mieru` listener without users or an unknown `tun.stack`. Before, the node or
+  listener was left out, or the value ignored. `docs/compatibility.md` lists them.
+- `dns.query` fails with the kind `timeout` instead of `internal` when the query ran out of time.
 
 ### Features
 
@@ -133,6 +147,9 @@
   kept.
 - `tun.start` takes `refuseIpv6`, for a host whose system lets apps go around a tunnel over IPv6. IPv6 that reaches the
   inherited device is refused at once, so that apps can go on over IPv4. It is off unless the host sets it.
+- `proxy.list` and `/proxies` give the reason a node cannot work in `unavailable`.
+- `dns.query` names the response code and the record types beside their numbers, and `dns.watch` marks a query that
+  ran out of time with `timedOut`.
 
 ### Fixes
 
@@ -262,6 +279,24 @@
 - The log no longer carries the values in the query of a URL, nor the debug lines of the libraries Concord uses.
 - Applying a config takes less memory at its highest, and rule providers whose files did not change are not parsed
   again.
+- On Android, iOS and HarmonyOS, a Tailscale subnet route that overlaps the Wi-Fi, Ethernet or hotspot network of the
+  device no longer takes the traffic to it.
+- When a device joins or leaves a network, Tailscale subnet routes are judged again, even if the host reported no
+  change.
+- A node picked while a standalone core reloads its profile is kept.
+- A node picked by hand in a group that chooses by tests is no longer dropped, while it is still being tested, by the
+  end of the test of an earlier pick.
+- Port hopping works for nodes behind a `dialer-proxy`.
+- An IP4P server address works for UDP over a SOCKS5 node behind a `dialer-proxy`.
+- An IPv4 and an IPv6 UDP connection that share a port no longer disturb each other when they go out directly.
+- A Hysteria v1 server that cannot reach a target no longer makes a `smart` group count it against the node.
+- With `ntp.write-to-system`, the clock is set to the current time, and the offset is not added to it a second time.
+- A module's DNS server that cannot be read is left out with the reason, and one written as `udp://1.1.1.1` works.
+  Either failed the whole profile before.
+- Of two modules with one name, the first runs with its own file. It ran the second one's text before.
+- A cron step in a day field, such as `*/2`, together with a weekday runs only when both match.
+- A regular expression with deeply nested brackets, a very large `ttl` from a DNS script and an XHTTP reuse time out
+  of range no longer crash Concord.
 
 ## 0.1.1
 

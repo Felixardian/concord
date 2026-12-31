@@ -604,15 +604,7 @@ async fn mitm_captures_the_exchanges_of_a_decrypted_connection() {
     let list = list.unwrap();
     assert_eq!((list.list.capturing, list.closed), (true, false));
     let exchange_id = list.list.exchanges[0].id;
-    let answer = rig
-        .engine
-        .mitm()
-        .query(&ExchangeQuery {
-            facets: true,
-            rate_from_ms: Some(0),
-            ..ExchangeQuery::default()
-        })
-        .unwrap();
+    let answer = rig.engine.mitm().query(&ExchangeQuery::default()).unwrap();
     let page = answer
         .exchanges
         .iter()
@@ -623,7 +615,7 @@ async fn mitm_captures_the_exchanges_of_a_decrypted_connection() {
         ("mitm.test", "/page", StatusClass::Success)
     );
     assert_eq!(page.connection_id, Some(decrypted.seq));
-    assert_eq!(answer.facets.unwrap().method.get("GET"), Some(&2));
+    assert_eq!(answer.matched, 2);
     let found = rig.engine.mitm().exchange(exchange_id).unwrap().unwrap();
     assert_eq!(found.connection, id);
     assert_eq!(found.summary.status, 200);

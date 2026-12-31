@@ -138,8 +138,6 @@ dto! {
         pub special_proxy: Option<String>,
         #[serde(default)]
         pub mitm: bool,
-        #[serde(default)]
-        pub mitm_refused: bool,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pub decryption: Option<ConnectionDecryption>,
         /// The exit first.

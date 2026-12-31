@@ -3261,18 +3261,12 @@ async fn the_capture_query_answers_in_its_typed_shape_and_refuses_a_page_of_none
     let rig = Rig::new().await;
     let answer = rig
         .control
-        .mitm_query(MitmQueryParams {
-            facets: true,
-            rate_from: Some(0),
-            ..MitmQueryParams::default()
-        })
+        .mitm_query(MitmQueryParams::default())
         .await
         .unwrap();
     assert!(!answer.capturing);
     assert!(answer.exchanges.is_empty() && answer.next.is_none());
     assert_eq!((answer.held, answer.matched), (0, 0));
-    assert_eq!(answer.facets, Some(MitmFacets::default()));
-    assert_eq!(answer.rate, Some(Vec::new()));
     let refused = rig
         .control
         .mitm_query(MitmQueryParams {

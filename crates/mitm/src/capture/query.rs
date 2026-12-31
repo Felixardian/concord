@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashSet};
+use std::collections::HashSet;
 use std::sync::atomic::Ordering;
 
 use crate::capture::{ContentKind, ExchangeFilter, ExchangeQuery, StatusClass, ask};
@@ -25,22 +25,6 @@ pub struct QueryAnswer {
     pub next: Option<i64>,
     /// Changed since `since` and no longer matching, so a client drops them.
     pub unmatched: Vec<i64>,
-    pub facets: Option<Facets>,
-    pub rate: Option<Vec<RateBucket>>,
-    /// Of the finished matches, in milliseconds.
-    pub median_duration: Option<i64>,
-}
-
-/// Each dimension counts the exchanges every other part of the filter lets through, so a
-/// view can offer the other values of a dimension it already narrowed.
-#[derive(Debug, Default)]
-pub struct Facets {
-    pub status: BTreeMap<&'static str, usize>,
-    /// Keyed in upper case.
-    pub method: BTreeMap<String, usize>,
-    pub kind: BTreeMap<&'static str, usize>,
-    /// Keyed by process; `""` holds the exchanges of no known app.
-    pub app: BTreeMap<String, usize>,
 }
 
 /// The process behind the connection an exchange went out on, kept after that connection is gone.
@@ -49,15 +33,6 @@ pub struct App {
     pub process: String,
     pub process_path: String,
     pub uid: Option<u32>,
-}
-
-#[derive(Debug, PartialEq, Eq)]
-pub struct RateBucket {
-    /// The second's start, in Unix milliseconds.
-    pub t: i64,
-    pub requests: usize,
-    /// Failed, or answered 4xx or 5xx.
-    pub errors: usize,
 }
 
 /// An exchange as the filter reads it, borrowed while its record is locked.
@@ -85,46 +60,39 @@ impl View<'_> {
     fn app(&self) -> &str {
         self.conn.map_or("", |conn| conn.process.as_str())
     }
-
-    fn start_ms(&self) -> i64 {
-        unix_millis(self.exchange.summary.start)
-    }
-}
-
-fn unix_millis(at: OffsetDateTime) -> i64 {
-    i64::try_from(at.unix_timestamp_nanos() / 1_000_000).unwrap_or(i64::MAX)
 }
 
 struct CompiledFilter {
-    statuses: HashSet<StatusClass>,
-    methods: HashSet<String>,
-    kinds: HashSet<ContentKind>,
     hosts: HashSet<String>,
-    apps: HashSet<String>,
-    rewritten: Option<bool>,
-    slow_ms: Option<i64>,
-    from_ms: Option<i64>,
-    to_ms: Option<i64>,
     needle: Option<Needle>,
 }
 
 impl CompiledFilter {
     fn new(filter: &ExchangeFilter) -> Self {
-        let fold = |items: &[String]| -> HashSet<String> {
-            items.iter().map(|item| item.to_ascii_lowercase()).collect()
-        };
         CompiledFilter {
-            statuses: filter.statuses.iter().copied().collect(),
-            methods: fold(&filter.methods),
-            kinds: filter.kinds.iter().copied().collect(),
-            hosts: fold(&filter.hosts),
-            apps: fold(&filter.apps),
-            rewritten: filter.rewritten,
-            slow_ms: filter.slow_ms,
-            from_ms: filter.from_ms,
-            to_ms: filter.to_ms,
+            hosts: filter
+                .hosts
+                .iter()
+                .map(|host| host.to_ascii_lowercase())
+                .collect(),
             needle: filter.text.as_deref().and_then(Needle::new),
         }
+    }
+
+    fn passes(&self, view: &View<'_>) -> bool {
+        let summary = &view.exchange.summary;
+        matches_ci(&self.hosts, &summary.host)
+            && self.needle.as_ref().is_none_or(|needle| {
+                [
+                    summary.url.as_str(),
+                    summary.method.as_str(),
+                    summary.content_type.as_str(),
+                    summary.error.as_str(),
+                    view.app(),
+                ]
+                .iter()
+                .any(|hay| needle.found_in(hay))
+            })
     }
 }
 
@@ -136,51 +104,6 @@ fn matches_ci(set: &HashSet<String>, value: &str) -> bool {
         set.contains(&value.to_ascii_lowercase())
     } else {
         set.contains(value)
-    }
-}
-
-/// Which parts of the filter one exchange passes: the four that have counts apart from the rest.
-struct Passes {
-    status: bool,
-    method: bool,
-    kind: bool,
-    app: bool,
-    rest: bool,
-}
-
-impl Passes {
-    fn of(filter: &CompiledFilter, view: &View<'_>) -> Self {
-        let summary = &view.exchange.summary;
-        let start = view.start_ms();
-        let rest = matches_ci(&filter.hosts, &summary.host)
-            && filter
-                .rewritten
-                .is_none_or(|wanted| wanted == view.exchange.rewritten())
-            && filter.slow_ms.is_none_or(|slow| view.duration >= slow)
-            && filter.from_ms.is_none_or(|from| start >= from)
-            && filter.to_ms.is_none_or(|to| start < to)
-            && filter.needle.as_ref().is_none_or(|needle| {
-                [
-                    summary.url.as_str(),
-                    summary.method.as_str(),
-                    summary.content_type.as_str(),
-                    summary.error.as_str(),
-                    view.app(),
-                ]
-                .iter()
-                .any(|hay| needle.found_in(hay))
-            });
-        Passes {
-            status: filter.statuses.is_empty() || filter.statuses.contains(&view.status()),
-            method: matches_ci(&filter.methods, &summary.method),
-            kind: filter.kinds.is_empty() || filter.kinds.contains(&view.kind()),
-            app: matches_ci(&filter.apps, view.app()),
-            rest,
-        }
-    }
-
-    fn all(&self) -> bool {
-        self.status && self.method && self.kind && self.app && self.rest
     }
 }
 
@@ -207,41 +130,6 @@ impl Needle {
     }
 }
 
-impl Facets {
-    fn count(&mut self, view: &View<'_>, passes: &Passes) {
-        if !passes.rest {
-            return;
-        }
-        if passes.method && passes.kind && passes.app {
-            *self
-                .status
-                .entry(ask::status_name(view.status()))
-                .or_default() += 1;
-        }
-        if passes.status && passes.kind && passes.app {
-            bump(
-                &mut self.method,
-                &view.exchange.summary.method.to_ascii_uppercase(),
-            );
-        }
-        if passes.status && passes.method && passes.app {
-            *self.kind.entry(ask::kind_name(view.kind())).or_default() += 1;
-        }
-        if passes.status && passes.method && passes.kind {
-            bump(&mut self.app, view.app());
-        }
-    }
-}
-
-fn bump(counts: &mut BTreeMap<String, usize>, key: &str) {
-    match counts.get_mut(key) {
-        Some(count) => *count += 1,
-        None => {
-            counts.insert(key.to_string(), 1);
-        }
-    }
-}
-
 impl CaptureStore {
     pub fn query(&self, query: &ExchangeQuery) -> QueryAnswer {
         let compiled = CompiledFilter::new(&query.filter);
@@ -260,22 +148,11 @@ impl CaptureStore {
             exchanges: Vec::new(),
             next: None,
             unmatched: Vec::new(),
-            facets: query.facets.then(Facets::default),
-            rate: None,
-            median_duration: None,
         };
-        let mut rate = query
-            .rate_from_ms
-            .map(|_| BTreeMap::<i64, (usize, usize)>::new());
-        let mut durations = Vec::new();
         for capture in inner.records.iter().rev() {
             capture.view(|view| {
-                let passes = Passes::of(&compiled, view);
-                if let Some(facets) = &mut answer.facets {
-                    facets.count(view, &passes);
-                }
                 let changed = query.since.is_none_or(|since| view.changed > since);
-                if !passes.all() {
+                if !compiled.passes(view) {
                     if changed && query.since.is_some() {
                         answer.unmatched.push(view.id());
                     }
@@ -285,17 +162,6 @@ impl CaptureStore {
                 // with `since` gets every exchange in progress each time.
                 let fresh = changed || view.exchange.summary.pending;
                 answer.matched += 1;
-                if !view.exchange.summary.pending {
-                    durations.push(view.duration);
-                }
-                if let (Some(rate), Some(from)) = (&mut rate, query.rate_from_ms) {
-                    let start = view.start_ms();
-                    if start >= from {
-                        let bucket = rate.entry(start - start.rem_euclid(1000)).or_default();
-                        bucket.0 += 1;
-                        bucket.1 += usize::from(ask::is_error(view.status()));
-                    }
-                }
                 if !fresh || query.before.is_some_and(|before| view.id() >= before) {
                     return;
                 }
@@ -310,20 +176,6 @@ impl CaptureStore {
                 }
                 answer.exchanges.push(capture.summary_of(view));
             });
-        }
-        answer.rate = rate.map(|buckets| {
-            buckets
-                .into_iter()
-                .map(|(t, (requests, errors))| RateBucket {
-                    t,
-                    requests,
-                    errors,
-                })
-                .collect()
-        });
-        if !durations.is_empty() {
-            let middle = durations.len() / 2;
-            answer.median_duration = Some(*durations.select_nth_unstable(middle).1);
         }
         answer
     }
@@ -404,13 +256,10 @@ pub(super) fn mime_of(value: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use std::collections::BTreeMap;
     use std::sync::Arc;
-    use std::time::Duration;
 
     use crate::capture::{ContentKind, ExchangeFilter, ExchangeQuery, StatusClass};
     use concord_common::intercept::ConnTag;
-    use concord_common::sync::lock;
 
     use super::QueryAnswer;
     use crate::capture::{Cap, CaptureStore};
@@ -455,14 +304,6 @@ mod tests {
         }
         cap.finish();
         cap
-    }
-
-    /// Sets how long a finished exchange took, which the store reads off the clock.
-    fn took(cap: &Cap, millis: i64) {
-        lock(&cap.capture.as_ref().unwrap().record)
-            .exchange
-            .summary
-            .duration = millis;
     }
 
     fn query(store: &CaptureStore, query: ExchangeQuery) -> QueryAnswer {
@@ -539,7 +380,7 @@ mod tests {
             "application/json",
         );
         let wanted = filtered(ExchangeFilter {
-            statuses: vec![StatusClass::Pending, StatusClass::Success],
+            hosts: vec!["a.test".into()],
             ..ExchangeFilter::default()
         });
         let before = query(&store, wanted.clone());
@@ -553,6 +394,7 @@ mod tests {
         );
         assert_eq!(urls(&unchanged), ["/slow"], "only the one in progress");
 
+        pending.retargeted("https://b.test/slow");
         pending.responded(503, || header("text/plain"));
         pending.finish();
         exchange(
@@ -573,7 +415,7 @@ mod tests {
         assert_eq!(
             after.unmatched,
             [before.exchanges[1].id],
-            "the slow one finished as a 503"
+            "the slow one went to another host"
         );
         assert!(after.version > before.version);
     }
@@ -601,15 +443,6 @@ mod tests {
             .attach(Some(&app(2, "safari")));
         let failed = exchange(&store, "GET", "https://api.test/notifications", 0, "");
         failed.attach(Some(&app(2, "safari")));
-        let rewritten = exchange(
-            &store,
-            "GET",
-            "https://cdn.test/app.js",
-            304,
-            "text/javascript",
-        );
-        rewritten.note("url-rewrite", "", "", None);
-
         let paths = |filter: ExchangeFilter| {
             query(&store, filtered(filter))
                 .exchanges
@@ -619,46 +452,10 @@ mod tests {
         };
         assert_eq!(
             paths(ExchangeFilter {
-                statuses: vec![StatusClass::ServerError, StatusClass::Failed],
-                ..Default::default()
-            }),
-            ["/notifications", "/graphql"]
-        );
-        assert_eq!(
-            paths(ExchangeFilter {
-                methods: vec!["post".into()],
-                ..Default::default()
-            }),
-            ["/graphql"]
-        );
-        assert_eq!(
-            paths(ExchangeFilter {
-                kinds: vec![ContentKind::Image, ContentKind::Script],
-                ..Default::default()
-            }),
-            ["/app.js", "/a.png"]
-        );
-        assert_eq!(
-            paths(ExchangeFilter {
                 hosts: vec!["API.test".into()],
                 ..Default::default()
             }),
             ["/notifications", "/graphql", "/users?id=1"]
-        );
-        assert_eq!(
-            paths(ExchangeFilter {
-                apps: vec!["".into()],
-                ..Default::default()
-            }),
-            ["/app.js"],
-            "no connection, no app"
-        );
-        assert_eq!(
-            paths(ExchangeFilter {
-                rewritten: Some(true),
-                ..Default::default()
-            }),
-            ["/app.js"]
         );
         assert_eq!(
             paths(ExchangeFilter {
@@ -678,98 +475,29 @@ mod tests {
         assert_eq!(
             paths(ExchangeFilter {
                 hosts: vec!["api.test".into()],
-                apps: vec!["chrome".into()],
-                statuses: vec![StatusClass::Success],
-                kinds: vec![ContentKind::Json],
-                ..Default::default()
+                text: Some("chrome".into()),
             }),
-            ["/users?id=1"]
-        );
-        assert_eq!(
-            paths(ExchangeFilter {
-                slow_ms: Some(60_000),
-                ..Default::default()
-            }),
-            Vec::<String>::new()
-        );
-        assert_eq!(
-            paths(ExchangeFilter {
-                from_ms: Some(i64::MAX),
-                ..Default::default()
-            }),
-            Vec::<String>::new()
-        );
-        assert_eq!(
-            paths(ExchangeFilter {
-                to_ms: Some(i64::MAX),
-                ..Default::default()
-            })
-            .len(),
-            5
+            ["/graphql", "/users?id=1"],
+            "the app is searched too"
         );
     }
 
     #[test]
-    fn a_summary_carries_its_app_and_connection_and_the_facets_count_around_their_own_choice() {
+    fn a_summary_carries_its_app_and_connection() {
         let store = store();
-        let first = exchange(&store, "get", "https://a.test/1", 200, "application/json");
-        first.attach(Some(&app(7, "chrome")));
-        took(&first, 10);
-        exchange(&store, "GET", "https://a.test/2", 404, "text/html")
+        exchange(&store, "GET", "https://a.test/1", 200, "application/json")
             .attach(Some(&app(7, "chrome")));
-        let third = exchange(&store, "POST", "https://a.test/3", 200, "application/json");
-        third.attach(Some(&app(8, "curl")));
-        took(&third, 30);
-        exchange(&store, "PUT", "https://a.test/4", 201, "image/png");
-        let fifth = exchange(&store, "GET", "https://a.test/5", 200, "application/json");
-        fifth.attach(Some(&app(8, "curl")));
-        took(&fifth, 50);
-
-        let answer = query(
-            &store,
-            ExchangeQuery {
-                filter: ExchangeFilter {
-                    statuses: vec![StatusClass::Success],
-                    kinds: vec![ContentKind::Json],
-                    ..Default::default()
-                },
-                facets: true,
-                rate_from_ms: Some(0),
-                ..ExchangeQuery::default()
-            },
-        );
-        assert_eq!(urls(&answer), ["/5", "/3", "/1"]);
-        let third = &answer.exchanges[1];
+        exchange(&store, "POST", "https://a.test/2", 200, "application/json")
+            .attach(Some(&app(8, "curl")));
+        let answer = query(&store, ExchangeQuery::default());
+        assert_eq!(urls(&answer), ["/2", "/1"]);
+        let last = &answer.exchanges[0];
         assert_eq!(
-            (third.connection_id, third.status_class, third.kind),
+            (last.connection_id, last.status_class, last.kind),
             (Some(8), StatusClass::Success, ContentKind::Json)
         );
-        let app = third.app.as_ref().unwrap();
+        let app = last.app.as_ref().unwrap();
         assert_eq!((app.process.as_str(), app.uid), ("curl", Some(10_008)));
-        let facets = answer.facets.unwrap();
-        let counts = |pairs: &[(&str, usize)]| {
-            pairs
-                .iter()
-                .map(|(key, count)| (key.to_string(), *count))
-                .collect::<BTreeMap<_, _>>()
-        };
-        assert_eq!(
-            facets.status,
-            BTreeMap::from([("2xx", 3)]),
-            "the kinds chosen narrow the statuses: the 404 was html"
-        );
-        assert_eq!(facets.method, counts(&[("GET", 2), ("POST", 1)]));
-        assert_eq!(
-            facets.kind,
-            BTreeMap::from([("image", 1), ("json", 3)]),
-            "the statuses chosen narrow the kinds, not the kinds themselves"
-        );
-        assert_eq!(facets.app, counts(&[("chrome", 1), ("curl", 2)]));
-        let rate = answer.rate.unwrap();
-        assert_eq!(rate.iter().map(|bucket| bucket.requests).sum::<usize>(), 3);
-        assert_eq!(rate.iter().map(|bucket| bucket.errors).sum::<usize>(), 0);
-        assert!(rate.iter().all(|bucket| bucket.t % 1000 == 0));
-        assert_eq!(answer.median_duration, Some(30));
     }
 
     #[test]
@@ -906,7 +634,7 @@ mod tests {
     }
 
     #[test]
-    fn text_is_found_without_case_in_any_script_and_slow_finds_what_took_long() {
+    fn text_is_found_without_case_in_any_script() {
         let store = store();
         exchange(
             &store,
@@ -915,10 +643,7 @@ mod tests {
             200,
             "text/html",
         );
-        let slow = exchange(&store, "GET", "https://a.test/slow", 200, "text/html");
-        took(&slow, 1500);
-        let waiting = store.begin("GET", "https://a.test/waiting", "HTTP/1.1", HeaderList::new);
-        std::thread::sleep(Duration::from_millis(30));
+        exchange(&store, "GET", "https://a.test/other", 200, "text/html");
         let paths = |filter: ExchangeFilter| {
             urls(&query(&store, filtered(filter)))
                 .into_iter()
@@ -935,27 +660,10 @@ mod tests {
                 "{text}"
             );
         }
-        assert_eq!(
-            paths(ExchangeFilter {
-                slow_ms: Some(1000),
-                ..Default::default()
-            }),
-            ["/slow"]
-        );
-        assert_eq!(
-            paths(ExchangeFilter {
-                slow_ms: Some(20),
-                statuses: vec![StatusClass::Pending],
-                ..Default::default()
-            }),
-            ["/waiting"],
-            "one in progress counts how long it has waited"
-        );
-        drop(waiting);
     }
 
     #[test]
-    fn large_filter_lists_match_case_insensitively_through_hash_sets() {
+    fn a_large_host_list_matches_case_insensitively_through_a_hash_set() {
         let store = store();
         exchange(
             &store,
@@ -963,29 +671,21 @@ mod tests {
             "https://Target.Example.Test/hit",
             201,
             "application/json",
-        )
-        .attach(Some(&app(1, "Safari")));
+        );
         exchange(
             &store,
             "GET",
             "https://other.example.test/miss",
             200,
             "text/html",
-        )
-        .attach(Some(&app(2, "Curl")));
+        );
         let mut hosts: Vec<String> = (0..500).map(|i| format!("h{i}.example.test")).collect();
         hosts.push("TARGET.example.test".into());
         hosts.push("target.example.test".into());
-        let mut methods: Vec<String> = (0..100).map(|i| format!("X-M{i}")).collect();
-        methods.push("post".into());
-        let mut apps: Vec<String> = (0..200).map(|i| format!("App{i}")).collect();
-        apps.push("SAFARI".into());
         let answer = query(
             &store,
             filtered(ExchangeFilter {
                 hosts,
-                methods,
-                apps,
                 ..Default::default()
             }),
         );
@@ -1016,11 +716,9 @@ mod tests {
                 ["chrome", "curl", "Telegram"][i % 3],
             )));
         }
-        let page = |filter: ExchangeFilter, facets: bool| ExchangeQuery {
+        let page = |filter: ExchangeFilter| ExchangeQuery {
             filter,
             limit: Some(64),
-            facets,
-            rate_from_ms: facets.then_some(0),
             ..ExchangeQuery::default()
         };
         let text = |text: &str| ExchangeFilter {
@@ -1028,13 +726,9 @@ mod tests {
             ..ExchangeFilter::default()
         };
         for (name, query) in [
-            ("a page", page(ExchangeFilter::default(), false)),
-            (
-                "a page with facets and rate",
-                page(ExchangeFilter::default(), true),
-            ),
-            ("text, facets and rate", page(text("items/19"), true)),
-            ("non-ASCII text and facets", page(text("搜索"), true)),
+            ("a page", page(ExchangeFilter::default())),
+            ("text", page(text("items/19"))),
+            ("non-ASCII text", page(text("搜索"))),
         ] {
             let mut took: Vec<_> = (0..200)
                 .map(|_| {

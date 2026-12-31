@@ -6,10 +6,10 @@ pub use concord_config::mitm::module::{
 pub use concord_config::mitm::modules::{ModuleProblem, RefusedRule};
 pub use concord_mitm::{
     Action, AnsweredBy, App, Body, BodyPart, BodyReplacementView, BodyRewriteView, CertificateInfo,
-    ContentKind, Exchange, ExchangeFilter, ExchangeList, ExchangeQuery, ExchangeSummary, Facets,
+    ContentKind, Exchange, ExchangeFilter, ExchangeList, ExchangeQuery, ExchangeSummary,
     HeaderAction, HeaderRewriteView, HeaderView, HostEntryView, HostsView, IgnoredView, Issue,
-    LineEntry, LineView, MapLocalView, ModuleView, Phase, QueryAnswer, RateBucket, RouteNote,
-    RuleView, ScriptOutput, ScriptView, ScriptViewKind, SourceEntryView, SourcesView, StatusClass,
+    LineEntry, LineView, MapLocalView, ModuleView, Phase, QueryAnswer, RouteNote, RuleView,
+    ScriptOutput, ScriptView, ScriptViewKind, SourceEntryView, SourcesView, StatusClass,
     UrlRewriteView, Validation,
 };
 

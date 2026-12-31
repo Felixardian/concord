@@ -1,15 +1,11 @@
-use std::collections::BTreeMap;
-
 use base64::Engine as _;
 use concord_engine::mitm_types::{
     Action as MitmAction, App as MitmApp, Body as EngineBody, CertificateInfo, ConnectionExchanges,
-    Exchange as EngineExchange, ExchangeSummary, Facets as EngineFacets, QueryAnswer, RateBucket,
-    RouteNote,
+    Exchange as EngineExchange, ExchangeSummary, QueryAnswer, RouteNote,
 };
 use concord_proto::types::{
     MitmAction as WireAction, MitmApp as WireApp, MitmBody, MitmCertificateInfo, MitmExchange,
-    MitmExchangeList, MitmExchangeSummary, MitmFacets, MitmQueryAnswer, MitmRateBucket,
-    MitmRouteNote,
+    MitmExchangeList, MitmExchangeSummary, MitmQueryAnswer, MitmRouteNote,
 };
 use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
@@ -89,30 +85,6 @@ project_struct! {
     }
 }
 
-fn counts<K: Into<String>>(counts: BTreeMap<K, usize>) -> BTreeMap<String, u64> {
-    counts
-        .into_iter()
-        .map(|(key, value)| (key.into(), count(value)))
-        .collect()
-}
-
-project_struct! {
-    fn facets(EngineFacets) -> MitmFacets {
-        status: counts(status),
-        method: counts(method),
-        kind: counts(kind),
-        app: counts(app),
-    }
-}
-
-project_struct! {
-    fn rate_bucket(RateBucket) -> MitmRateBucket {
-        t,
-        requests: count(requests),
-        errors: count(errors),
-    }
-}
-
 project_struct! {
     pub fn query_answer(QueryAnswer) -> MitmQueryAnswer {
         capturing,
@@ -122,9 +94,6 @@ project_struct! {
         matched: count(matched),
         exchanges: summaries(exchanges),
         next, unmatched,
-        facets: facets.map(self::facets),
-        rate: rate.map(|buckets| buckets.into_iter().map(rate_bucket).collect()),
-        median_duration,
     }
 }
 
@@ -239,15 +208,6 @@ mod tests {
                 json!({"data":expected})
             );
         }
-        let bucket = RateBucket {
-            t: 0,
-            requests: 1,
-            errors: 0,
-        };
-        assert_eq!(
-            wire(rate_bucket(bucket)),
-            json!({"t":0,"requests":1,"errors":0})
-        );
     }
 
     #[test]
@@ -368,20 +328,6 @@ mod tests {
                 exchanges: vec![summary_with(full)],
                 next: full.then_some(6),
                 unmatched: if full { vec![3] } else { Vec::new() },
-                facets: full.then(|| EngineFacets {
-                    status: [("2xx", 1)].into(),
-                    method: [("GET".to_string(), 2)].into(),
-                    kind: [("json", 1)].into(),
-                    app: [(String::new(), 1)].into(),
-                }),
-                rate: full.then(|| {
-                    vec![RateBucket {
-                        t: 1_000,
-                        requests: 2,
-                        errors: 1,
-                    }]
-                }),
-                median_duration: full.then_some(40),
             };
             let mut expected = json!({
                 "capturing": true, "version": 9, "oldest": 1, "held": 5, "matched": 2,
@@ -390,10 +336,6 @@ mod tests {
             if full {
                 let extra = json!({
                     "since": "2026-11-23T00:00:00Z", "next": 6, "unmatched": [3],
-                    "facets": {"status": {"2xx": 1}, "method": {"GET": 2}, "kind": {"json": 1},
-                        "app": {"": 1}},
-                    "rate": [{"t": 1000, "requests": 2, "errors": 1}],
-                    "median-duration": 40,
                 });
                 merge(&mut expected, extra);
             }

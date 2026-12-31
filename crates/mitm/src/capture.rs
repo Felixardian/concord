@@ -21,7 +21,7 @@ mod ask;
 mod query;
 mod wire;
 
-pub use query::{App, Facets, QueryAnswer, RateBucket};
+pub use query::{App, QueryAnswer};
 use query::{mime_of, split_url};
 pub use wire::{
     Action, Body, BodyPart, Exchange, ExchangeList, ExchangeSummary, MemoryShort, RouteNote,

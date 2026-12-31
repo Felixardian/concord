@@ -5,7 +5,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use concord_common::{
     Change, ConnEnd, ConnFailure, ConnRecord, ConnStep, ConnTiming, Decryption, DnsRecord,
     EndReason, Excerpt, FailureKind, FindProcessMode as EngineLookup, LogLevel as EngineLevel,
-    Network as EngineNetwork, Origin, StateChange, TunnelMode as EngineMode, Undecrypted,
+    Network as EngineNetwork, Origin, StateChange, TunnelMode as EngineMode,
 };
 use concord_engine::{
     DelayRecord as EngineDelay, Failure, GeneralView, MatchedRule, Need, NodeStateView,
@@ -315,7 +315,6 @@ pub fn connection_info(record: &ConnRecord) -> ConnectionInfo {
         special_rules: some(&meta.special_rules),
         special_proxy: some(&meta.special_proxy),
         mitm: record.is_decrypted(),
-        mitm_refused: record.decryption.get() == Some(&Decryption::Failed(Undecrypted::Refused)),
         decryption: record.decryption.get().map(connection_decryption),
         chains: record.chains.iter().map(ToString::to_string).collect(),
         provider_chains: record
@@ -718,7 +717,7 @@ mod tests {
     use std::sync::Arc;
 
     use concord_common::{
-        ConnMeta, DnsMode, Host, InboundInfo, InboundKind, Network as CommonNetwork,
+        ConnMeta, DnsMode, Host, InboundInfo, InboundKind, Network as CommonNetwork, Undecrypted,
     };
     use serde_json::json;
 
@@ -799,26 +798,23 @@ mod tests {
     }
 
     #[test]
-    fn a_decryption_is_told_with_its_reason_and_beside_the_older_flags() {
-        for (decryption, told, mitm, refused) in [
-            (None, json!(null), false, false),
+    fn a_decryption_is_told_with_its_reason_and_beside_the_older_flag() {
+        for (decryption, told, mitm) in [
+            (None, json!(null), false),
             (
                 Some(Decryption::Decrypted),
                 json!({"outcome": "decrypted"}),
                 true,
-                false,
             ),
             (
                 Some(Decryption::Relayed(Undecrypted::ServerFirst)),
                 json!({"outcome": "relayed", "reason": "server_first"}),
-                false,
                 false,
             ),
             (
                 Some(Decryption::Failed(Undecrypted::Refused)),
                 json!({"outcome": "failed", "reason": "refused"}),
                 false,
-                true,
             ),
         ] {
             let record = record("example.com", None);
@@ -828,7 +824,6 @@ mod tests {
             let value = serde_json::to_value(connection_info(&record)).unwrap();
             assert_eq!(value["decryption"], told);
             assert_eq!(value["mitm"] == json!(true), mitm, "{told}");
-            assert_eq!(value["mitmRefused"] == json!(true), refused, "{told}");
         }
     }
 
